@@ -55,8 +55,9 @@ Stop it and delete the two folders: `stemcell-blood` and `~/.stem-panel`. In you
 
 ## Tell me what broke
 
-https://github.com/xamresor/stemcell/issues
+https://github.com/xamresor/stemcell-blood/issues
 
 ## Terms
 
-Free to download, run and pass on unchanged, at work too. It is a test version and comes without any warranty. Parts by others: `NOTICES.md`.
+AGPL-3.0-or-later: https://github.com/xamresor/stemcell-blood holds the source and the license. It is a test version and comes without any warranty.
+Parts by others: `NOTICES.md`.
