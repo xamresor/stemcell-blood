@@ -8,7 +8,7 @@ Early alpha, 0.1.0. [Stem Cell](https://stemcell.sereda.lv/blood/) written again
 |---|---|
 | `panel/` | a program you can run: what waits, what gave up, failed steps, money, keys, a journal of who pressed what |
 | `stem/` | the message queue, the same file and the same rules as `medium/src/spool.ts` |
-| `race/` | Blood and Node on one queue file at the same time |
+| `race/` | Blood and Node on one queue file at the same time; `peak.py` measures how many tasks a second and how many at once each carries |
 
 Not here yet: the doorbell that wakes a worker at once, and the cells themselves.
 

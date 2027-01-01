@@ -1,5 +1,6 @@
 /// `stem put DB CELL PREFIX N` puts N messages in; `stem work DB CELL WHO` takes and settles them until the queue has
-/// been empty for two seconds, and prints a line for each; `stem depth DB CELL`.
+/// been empty for two seconds, and prints a line for each: number, worker, attempt, settled, when taken, when done. With
+/// HOLD it keeps each message that many milliseconds, as a worker that waits for a model. `stem depth DB CELL`.
 namespace stem
 
 priv const IDLE_MS: i64 = 2000
@@ -7,7 +8,7 @@ priv const IDLE_MS: i64 = 2000
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { sql.Error, NewerSchema, std.sys.IoError, std.Malformed, std.Overflow } {
     let a = std.os.args()
     if a.len() < 3 {
-        std.sys.Stdio.eprintln("usage: stem put DB CELL PREFIX N | work DB CELL WHO | depth DB CELL")
+        std.sys.Stdio.eprintln("usage: stem put DB CELL PREFIX N | work DB CELL WHO [HOLD] | depth DB CELL")
         return 2
     }
     provide { std.sys.Host, sql.sqlite.Open(a[1], .{ busy_ms: 20_000 }), Now.Live } {
@@ -16,7 +17,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { sql.Error, Newe
         migrate()?
         match a[0] {
             "put" => put(a[2], a[3], std.num.parse_i64(a[4])?)?
-            "work" => work(a[2], a[3])?
+            "work" => work(a[2], a[3], if a.len() > 4 { std.num.parse_i64(a[4])? } else { 0 })?
             _ => std.sys.Stdio.write_out("${Spool {}.depth(a[2])?}\n")?
         }
     }
@@ -30,13 +31,15 @@ priv fn put(cell: str, prefix: str, n: i64) needs { sql.Db, Now } fails { sql.Er
     }
 }
 
-priv fn work(cell: str, who: str) needs { sql.Db, Now, std.sys.Stdio, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+priv fn work(cell: str, who: str, hold: i64) needs { sql.Db, Now, std.sys.Stdio, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
     let bus = Spool {}
     let last = Now.ms()
     while Now.ms() - last < IDLE_MS {
         if bus.claim_next(cell, .None)? is .Some(c) {
+            let taken = Now.ms()
+            if hold > 0 { std.time.sleep(std.time.millis(hold)) }
             let settled = bus.complete(c.seq, c.attempts)?
-            std.sys.Stdio.write_out("${c.seq} $who ${c.attempts} $settled\n")?
+            std.sys.Stdio.write_out("${c.seq} $who ${c.attempts} $settled $taken ${Now.ms()}\n")?
             last = Now.ms()
         } else {
             std.time.sleep(std.time.millis(5))
