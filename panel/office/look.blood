@@ -1,0 +1,98 @@
+/// The look of the admin pages: one sheet of style, the frame around every page, tables and bars. Everything goes through
+/// html"...", which escapes each value where it stands.
+namespace office
+
+pub const STYLE: str = """
+:root{color-scheme:dark;--bg:#0e1113;--bg2:#14181b;--line:#2a3137;--text:#e9edf0;--muted:#a3aeb7;--steel:#b8c7d2;--red:#d2323a;--bad:#f0797f}
+@media (prefers-color-scheme:light){:root{color-scheme:light;--bg:#eceff1;--bg2:#f7f9fa;--line:#c6ced5;--text:#15191c;--muted:#52606b;--steel:#34495a;--red:#c02a32;--bad:#a81f27}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Manrope,ui-sans-serif,system-ui,sans-serif}
+a{color:var(--steel)}:focus-visible{outline:2px solid var(--steel);outline-offset:2px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;padding:12px 24px;background:var(--bg2);border-bottom:1px solid var(--line)}
+header b{padding-left:10px;border-left:4px solid var(--red)}header nav{display:flex;flex-wrap:wrap;gap:4px;flex:1}
+header nav a{padding:7px 12px;border-radius:5px;color:var(--muted);text-decoration:none}header nav a:hover{color:var(--text)}
+header nav a[aria-current]{color:var(--text);background:var(--bg);box-shadow:inset 0 -2px var(--red)}
+header form{display:flex;align-items:center;gap:12px;margin:0;color:var(--muted)}
+main{max-width:1180px;margin:0 auto;padding:28px 24px 70px}
+h1{margin:0 0 20px;font-size:26px;line-height:1.2}h2{margin:38px 0 12px;font-size:18px}
+p{max-width:75ch}.muted{color:var(--muted)}.bad{color:var(--bad)}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;margin:0;border:1px solid var(--line);border-radius:6px;background:var(--line);overflow:hidden}
+.tiles div{padding:14px 16px;background:var(--bg2)}.tiles dt{color:var(--muted);font-size:13px}.tiles dd{margin:2px 0 0;font-size:22px;font-weight:600;font-variant-numeric:tabular-nums}
+.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:6px;background:var(--bg2)}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:9px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}tr:last-child td{border-bottom:0}
+th{color:var(--muted);font-weight:500;font-size:13px;white-space:nowrap}td.n,th.n{text-align:right;white-space:nowrap}td.t{white-space:nowrap}
+td.w{min-width:170px;max-width:420px;overflow-wrap:anywhere}td svg.bar{margin-top:7px}summary{cursor:pointer}td form{display:inline}
+input,select,button{min-height:38px;padding:6px 12px;border:1px solid var(--line);border-radius:5px;background:var(--bg);color:var(--text);font:inherit}
+input[type=checkbox]{min-height:0;width:17px;height:17px;margin:0 8px 0 0;vertical-align:-3px;accent-color:var(--steel)}
+button{cursor:pointer;white-space:nowrap;background:var(--bg2)}button:hover{border-color:var(--steel)}button.main{background:var(--steel);border-color:var(--steel);color:var(--bg);font-weight:600}a.main{display:block;text-align:center;text-decoration:none;padding:10px 14px;border-radius:6px;background:var(--steel);color:var(--bg);font-weight:600}.or{text-align:center;margin:14px 0}button.stop{border-color:var(--red)}
+form.row{display:flex;flex-wrap:wrap;align-items:end;gap:12px;margin:0 0 18px}form.row label span{display:flex;align-items:center;min-height:38px;font-size:15px}form.row label,form.stack label.f{display:grid;gap:4px;color:var(--muted);font-size:13px}
+form.stack{display:grid;gap:16px;max-width:560px}fieldset{margin:0;padding:12px 16px;border:1px solid var(--line);border-radius:5px}legend{padding:0 6px;color:var(--muted);font-size:13px}fieldset label{display:block;padding:4px 0}
+.note{margin:0 0 22px;padding:12px 16px;border:1px solid var(--line);border-left:4px solid var(--steel);border-radius:5px;background:var(--bg2)}.note.bad{border-left-color:var(--red);color:var(--text)}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}pre{margin:0;padding:14px 16px;white-space:pre-wrap;overflow-wrap:anywhere}
+svg.bar{display:block;width:100%;min-width:90px;height:10px}svg.bar rect{fill:var(--steel)}svg.bar .b{fill:var(--red)}
+.login{max-width:380px;margin:12vh auto 0;padding:0 24px}.login h1{padding-left:12px;border-left:4px solid var(--red)}.login form{display:grid;gap:14px}
+.pages{display:flex;gap:16px;margin-top:16px}
+@media (max-width:700px){.tiles{grid-template-columns:1fr 1fr}header{padding:10px 16px 0;justify-content:space-between}header nav{order:3;flex-basis:100%;flex-wrap:nowrap;overflow-x:auto;margin:0 -8px}header nav a{padding:10px 8px;white-space:nowrap}main{padding:22px 16px 60px}th,td{padding:8px 10px}}
+"""
+
+pub struct Tab { pub path: str, pub name: str }
+
+/// A page for somebody who is in. `form`: the word that proves a form came from our own page.
+pub fn page(title: str, product: str, tabs: [Tab], now: str, leave: str, who: str, form: str, move body: html.Html) -> html.Html {
+    let nav: Vec<html.Html> = []
+    for t in tabs {
+        let href = t.path.clone()
+        let name = t.name.clone()
+        nav.push(if t.path == now { html"<a href=\"$href\" aria-current=\"page\">$name</a>" } else { html"<a href=\"$href\">$name</a>" })
+    }
+    let css = "${tabs[0].path}/style.css"
+    html"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>$title · $product</title><link rel=\"stylesheet\" href=\"$css\"></head><body><header><b>$product</b><nav aria-label=\"Pages\">$nav</nav><form method=\"post\" action=\"$leave\"><input type=\"hidden\" name=\"form\" value=\"$form\"><span>$who</span><button>Sign out</button></form></header><main><h1>$title</h1>$body</main></body></html>"
+}
+
+pub fn tile(name: str, value: str) -> html.Html { html"<div><dt>$name</dt><dd>$value</dd></div>" }
+
+pub fn note(text: str, bad: bool) -> html.Html { if text.is_empty() { html"" } else if bad { html"<p class=\"note bad\" role=\"alert\">$text</p>" } else { html"<p class=\"note\" role=\"status\">$text</p>" } }
+
+/// A bar of `part` of `whole`, the last `bad` of it in red.
+pub fn bar(part: i64, bad: i64, whole: i64) -> html.Html {
+    let all = std.num.max(whole, 1)
+    let good = (part - bad) * 1000 / all
+    let red = if bad > 0 { std.num.max(bad * 1000 / all, 6) } else { 0 }
+    html"<svg class=\"bar\" viewBox=\"0 0 1000 10\" preserveAspectRatio=\"none\" aria-hidden=\"true\"><rect width=\"$good\" height=\"10\"/><rect class=\"b\" x=\"$good\" width=\"$red\" height=\"10\"/></svg>"
+}
+
+/// `2027-01-01T18:13:28.797Z` -> `01 Jan 18:13:28`, still UTC.
+pub fn short_time(at: str) -> str {
+    if at.len() < 19 { return at.clone() }
+    let m = whole_of(at[5..7])
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    if m < 1 || m > 12 { return at.clone() }
+    "${at[8..10]} ${names[m - 1]} ${at[11..19]}"
+}
+
+priv fn whole_of(s: view str) -> u64 {
+    let n: Option<i64> = try std.num.parse_i64(s.to_owned())
+    std.num.max(n ?? 0, 0).to_u64()
+}
+
+/// The median and the 95th of a hundred.
+pub fn middle(all: [i64]) -> (i64, i64) {
+    if all.is_empty() { return (0, 0) }
+    let v = all.to_vec()
+    v.sort()
+    (v[v.len() / 2], v[std.num.min(v.len() * 95 / 100, v.len() - 1)])
+}
+
+/// One cell of a CSV file. A spreadsheet would run a cell that begins like a formula.
+pub fn csv_cell(s: str) -> str {
+    let risky = s.starts_with("=") || s.starts_with("+") || s.starts_with("-") || s.starts_with("@") || s.starts_with("\t") || s.starts_with("\r")
+    "\"${if risky { "'" } else { "" }}${s.replace("\"", "\"\"")}\""
+}
+
+test "times, middles and cells" {
+    assert short_time("2027-01-09T18:13:28.797Z") == "09 Jan 18:13:28"
+    assert middle([5, 1, 9]) == (5, 9)
+    assert middle([]) == (0, 0)
+    assert csv_cell("=1+\"a\"") == "\"'=1+\"\"a\"\"\""
+}

@@ -1,0 +1,427 @@
+/// The contract of medium/test/delivery.test.ts, test by test and with the same names. Left out: the in-memory
+/// delivery, and the bell, which is a matter of processes.
+namespace stem
+
+priv const T0: i64 = 1_767_225_600_000
+
+priv fn wire(key: str) -> Wire { wire_of(key, "task.demo") }
+
+priv fn wire_of(key: str, kind: str) -> Wire {
+    Wire { idem_key: key.clone(), kind: kind.clone(), body: "{\"hello\":\"$key\"}" }
+}
+
+priv fn hello(key: str) -> str { "{\"hello\":\"$key\"}" }
+
+/// The message a test knows to be there.
+priv fn take(s: Spool, cell: str) -> Claimed needs { sql.Db, Now } fails { sql.Error, NotFound } {
+    let .Some(c) = s.claim_next(cell, .None)? else { fail NotFound {} }
+    c
+}
+
+priv fn keys(xs: [Lying]) -> Vec<str> { xs.to_vec().map { l => l.idem_key.clone() } }
+
+test "a message goes in and comes out once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        assert bus.enqueue("worker", wire("k1"), 0)?
+        let c = take(bus, "worker")?
+        assert c.body == hello("k1")
+        assert bus.complete(c.seq, c.attempts)?
+        assert bus.claim_next("worker", .None)?.is_none()
+    }
+}
+
+test "a message may be told to wait for its time, and is no backlog until then" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        assert bus.enqueue("worker", wire("later"), 60_000)?
+        assert !bus.enqueue("worker", wire("later"), 1)?
+        assert bus.depth("worker")? == 0
+        assert bus.ready()?.is_empty()
+        assert bus.claim_next("worker", .None)?.is_none()
+        assert bus.waiting("worker")? == Waiting { count: 1, next_ms: .Some(T0 + 60_000) }
+        NowControl.advance(60_000)
+        assert bus.ready()? == ["worker"]
+        let c = take(bus, "worker")?
+        assert c.attempts == 0
+        assert bus.depth("worker")? == 1
+        assert bus.waiting("worker")? == Waiting { count: 0, next_ms: .None }
+        assert bus.fail_one(c.seq, c.attempts)? == .Retry
+        assert bus.depth("worker")? == 1
+        assert bus.waiting("worker")?.count == 0
+    }
+}
+
+test "the same idempotency key is refused, however many times it arrives" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        assert bus.enqueue("worker", wire("k1"), 0)?
+        assert !bus.enqueue("worker", wire("k1"), 0)?
+        assert !bus.enqueue("worker", wire("k1"), 0)?
+        assert bus.depth("worker")? == 1
+        assert bus.is_duplicate("worker", "k1")?
+    }
+}
+
+test "it says when the next message comes due by itself" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { lease_ms: 1000 }
+        assert bus.next_due_ms()?.is_none()
+        let _ = bus.enqueue("a", wire("later"), 60_000)?
+        assert bus.next_due_ms()? == .Some(T0 + 60_000)
+        let _ = bus.enqueue("b", wire("now"), 0)?
+        assert bus.next_due_ms()? == .Some(T0 + 60_000)
+        let _ = take(bus, "b")?
+        assert bus.next_due_ms()? == .Some(T0 + 1000)
+    }
+}
+
+test "it shows the message that lies there and that nobody takes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { lease_ms: 1000 }
+        assert bus.untaken("a")?.is_none()
+        let _ = bus.enqueue("a", wire_of("k1", "task.demo.first"), 0)?
+        NowControl.advance(5000)
+        let _ = bus.enqueue("a", wire("k2"), 0)?
+        assert bus.untaken("a")? == .Some(Untaken { kind: "task.demo.first", idem_key: "k1", since_ms: T0 })
+        let c = take(bus, "a")?
+        assert bus.untaken("a")?.is_none()
+        assert bus.put_off(c.seq, c.attempts, 60_000)?
+        assert bus.untaken("a")? == .Some(Untaken { kind: "task.demo", idem_key: "k2", since_ms: T0 + 5000 })
+        let d = take(bus, "a")?
+        assert bus.complete(d.seq, d.attempts)?
+        assert bus.untaken("a")?.is_none()
+        NowControl.advance(60_000)
+        assert bus.untaken("a")? == .Some(Untaken { kind: "task.demo.first", idem_key: "k1", since_ms: T0 + 65_000 })
+    }
+}
+
+test "it can say who has something to do right now, without claiming it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { lease_ms: 1000 }
+        assert bus.ready()?.is_empty()
+        let _ = bus.enqueue("a", wire("k1"), 0)?
+        let _ = bus.enqueue("a", wire("k2"), 0)?
+        let _ = bus.enqueue("b", wire("k1"), 0)?
+        let both = bus.ready()?
+        both.sort()
+        assert both == ["a", "b"]
+        let b = take(bus, "b")?
+        assert bus.ready()? == ["a"]
+        NowControl.advance(1001)
+        let again = bus.ready()?
+        again.sort()
+        assert again == ["a", "b"]
+        let b2 = take(bus, "b")?
+        assert bus.put_off(b2.seq, b.attempts + 1, 60_000)?
+        assert bus.ready()? == ["a"]
+    }
+}
+
+test "the same key for a DIFFERENT cell is a different message" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        assert bus.enqueue("a", wire("k1"), 0)?
+        assert bus.enqueue("b", wire("k1"), 0)?
+    }
+}
+
+test "a claim nobody finished is reclaimable once its lease expires" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { lease_ms: 1000 }
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        let first = take(bus, "worker")?
+        assert bus.claim_next("worker", .None)?.is_none()
+        NowControl.advance(1001)
+        let second = take(bus, "worker")?
+        assert second.seq == first.seq
+        assert second.attempts == 1
+    }
+}
+
+test "a message that keeps killing its worker is buried, not looped forever" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { lease_ms: 100, max_attempts: 3 }
+        let _ = bus.enqueue("worker", wire("poison"), 0)?
+        for _ in 0..5 {
+            let _ = bus.claim_next("worker", .None)?
+            NowControl.advance(101)
+        }
+        assert bus.claim_next("worker", .None)?.is_none()
+        assert bus.dead_count("worker")? == 1
+    }
+}
+
+test "failure backs off, then gives up" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { max_attempts: 3, base_retry_ms: 10 }
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        let verdict: Verdict = .Retry
+        for _ in 0..3 {
+            if verdict == .Retry {
+                let c = take(bus, "worker")?
+                verdict = bus.fail_one(c.seq, c.attempts)?
+                NowControl.advance(10_000)
+            }
+        }
+        assert verdict == .Dead
+        assert bus.dead_count("worker")? == 1
+    }
+}
+
+test "depth counts what is owed, and only that" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        let _ = bus.enqueue("worker", wire("a"), 0)?
+        let _ = bus.enqueue("worker", wire("b"), 0)?
+        assert bus.depth("worker")? == 2
+        let c = take(bus, "worker")?
+        assert bus.depth("worker")? == 2
+        assert bus.complete(c.seq, c.attempts)?
+        assert bus.depth("worker")? == 1
+    }
+}
+
+test "outputs are readable from a cursor, so a late consumer misses nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        assert bus.last_output_seq("producer")? == 0
+        bus.record_output("producer", wire_of("o1", "task.done"))?
+        let cursor = bus.last_output_seq("producer")?
+        bus.record_output("producer", wire_of("o2", "task.done"))?
+        let since = bus.outputs_since("producer", cursor)?
+        assert since.len() == 1
+        assert since[0].body == hello("o2")
+    }
+}
+
+test "prune forgets settled history and nothing else" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        let _ = bus.enqueue("worker", wire("done"), 0)?
+        let c = take(bus, "worker")?
+        assert bus.complete(c.seq, c.attempts)?
+        let _ = bus.enqueue("worker", wire("pending"), 0)?
+        let _ = bus.enqueue("worker", wire("inflight"), 0)?
+        let _ = take(bus, "worker")?
+        let _ = bus.enqueue("worker", wire("dead"), 0)?
+        let .Some(d) = bus.claim_next("worker", .Some("dead"))? else { assert false; return }
+        bus.bury(d.seq)?
+        NowControl.advance(60_000)
+        assert bus.prune(T0 + 60_000)?.messages == 1
+        assert bus.dead_count("worker")? == 1
+        assert bus.depth("worker")? == 2
+    }
+}
+
+test "what lies in the queue can be dropped by hand, and nothing in work, planned or given up goes with it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { max_attempts: 1 }
+        let _ = bus.enqueue("worker", wire_of("in-work", "task.scan"), 0)?
+        let held = take(bus, "worker")?
+        let _ = bus.enqueue("worker", wire_of("given-up", "task.scan"), 0)?
+        let poison = take(bus, "worker")?
+        assert bus.fail_one(poison.seq, poison.attempts)? == .Dead
+        let _ = bus.enqueue("worker", wire_of("old", "task.scan"), 0)?
+        NowControl.advance(60_000)
+        let _ = bus.enqueue("worker", wire_of("new", "task.scan"), 0)?
+        let _ = bus.enqueue("worker", wire_of("letter", "task.mail"), 0)?
+        let _ = bus.enqueue("worker", wire_of("planned", "task.scan"), 60_000)?
+        let _ = bus.enqueue("other", wire_of("old", "task.scan"), 0)?
+
+        let lying = bus.lying("worker")?
+        assert keys(lying) == ["old", "new", "letter"]
+        assert lying[0].created_ms == T0
+        assert lying[1].created_ms == T0 + 60_000
+        assert lying[2].kind == "task.mail"
+        assert bus.holding()? == ["other", "worker"]
+
+        // between the look and the act somebody takes the oldest one: it is in work now, and stays
+        let .Some(taken) = bus.claim_next("worker", .Some("old"))? else { assert false; return }
+        assert bus.drop_these("worker", [lying[0].seq, lying[1].seq])? == [lying[1].seq]
+        assert bus.drop_these("other", [lying[2].seq])?.is_empty()
+        assert bus.drop_these("worker", [held.seq, poison.seq, taken.seq])?.is_empty()
+
+        assert bus.complete(held.seq, held.attempts)?
+        assert bus.complete(taken.seq, taken.attempts)?
+        assert keys(bus.lying("worker")?) == ["letter"]
+        assert bus.depth("worker")? == 1
+        assert bus.dead_count("worker")? == 1
+        assert bus.waiting("worker")?.count == 1
+        assert !bus.enqueue("worker", wire_of("new", "task.scan"), 0)?
+    }
+}
+
+test "a dropped message is forgotten with the settled ones" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        let all = bus.lying("worker")?.map { l => l.seq }
+        assert bus.drop_these("worker", all)?.len() == 1
+        NowControl.advance(1000)
+        assert bus.prune(T0 + 1000)?.messages == 1
+        assert !bus.is_duplicate("worker", "k1")?
+    }
+}
+
+test "THE FENCE: a live but LATE copy cannot settle work somebody else now owns" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { lease_ms: 1000 }
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        let a = take(bus, "worker")?
+        NowControl.advance(1001)
+        let b = take(bus, "worker")?
+        assert b.seq == a.seq
+        assert b.attempts == a.attempts + 1
+        assert !bus.complete(a.seq, a.attempts)?
+        assert bus.fail_one(a.seq, a.attempts)? == .Stale
+        assert bus.depth("worker")? == 1
+        assert bus.complete(b.seq, b.attempts)?
+        assert bus.depth("worker")? == 0
+    }
+}
+
+test "work put back for later waits without losing an attempt" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { max_attempts: 2 }
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        for _ in 0..10 {
+            let c = take(bus, "worker")?
+            assert c.attempts == 0
+            assert bus.put_off(c.seq, c.attempts, 1000)?
+            assert bus.claim_next("worker", .None)?.is_none()
+            NowControl.advance(1000)
+        }
+        assert bus.dead_count("worker")? == 0
+        assert bus.depth("worker")? == 1
+    }
+}
+
+test "a renewed lease keeps the message with the copy that is still working on it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { lease_ms: 1000 }
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        let a = take(bus, "worker")?
+        for _ in 0..3 {
+            NowControl.advance(900)
+            assert bus.renew(a.seq, a.attempts)?
+        }
+        assert bus.claim_next("worker", .None)?.is_none()
+        NowControl.advance(1001)
+        let b = take(bus, "worker")?
+        assert !bus.renew(a.seq, a.attempts)?
+        assert !bus.put_off(a.seq, a.attempts, 1)?
+        assert bus.complete(b.seq, b.attempts)?
+        assert !bus.renew(b.seq, b.attempts)?
+    }
+}
+
+test "a caller can claim its own message past older ones" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        let _ = bus.enqueue("worker", wire("old"), 0)?
+        let _ = bus.enqueue("worker", wire("mine"), 0)?
+        let .Some(mine) = bus.claim_next("worker", .Some("mine"))? else { assert false; return }
+        assert mine.body == hello("mine")
+        assert bus.claim_next("worker", .Some("mine"))?.is_none()
+        assert take(bus, "worker")?.body == hello("old")
+    }
+}
+
+test "a clock yanked BACKWARDS must not freeze a lease" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { lease_ms: 1000 }
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        let a = take(bus, "worker")?
+        NowControl.advance(-3_600_000)
+        assert bus.claim_next("worker", .None)?.is_none()
+        NowControl.advance(1001)
+        let b = take(bus, "worker")?
+        assert b.seq == a.seq
+        assert b.attempts == a.attempts + 1
+    }
+}
+
+test "a clock yanked FORWARDS just expires the lease early, which is safe" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { lease_ms: 1000 }
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        let a = take(bus, "worker")?
+        NowControl.advance(3_600_000)
+        let b = take(bus, "worker")?
+        assert b.seq == a.seq
+        assert !bus.complete(a.seq, a.attempts)?
+    }
+}
+
+test "a clock yanked BACKWARDS must not freeze a retry backoff" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool { max_attempts: 5, base_retry_ms: 1000, lease_ms: 60_000 }
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        let c = take(bus, "worker")?
+        assert bus.fail_one(c.seq, c.attempts)? == .Retry
+        NowControl.advance(-3_600_000)
+        assert bus.claim_next("worker", .None)?.is_none()
+        NowControl.advance(1001)
+        assert bus.claim_next("worker", .None)?.is_some()
+    }
+}
+
+test "a pause: nobody is offered anything, whoever is at work finishes, and it is over by itself" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Now.Fixed(T0) } {
+        migrate()?
+        let bus = Spool {}
+        let _ = bus.enqueue("worker", wire("k1"), 0)?
+        let _ = bus.enqueue("worker", wire("k2"), 0)?
+        let at = take(bus, "worker")?
+        bus.pause(T0 + 5000, "a copy is being made")?
+        assert bus.paused()? == .Some("a copy is being made")
+        assert bus.ready()?.is_empty()
+        assert bus.claim_next("worker", .None)?.is_none()
+        assert bus.at_work()? == ["worker"]
+        assert bus.complete(at.seq, at.attempts)?
+        assert bus.at_work()?.is_empty()
+        assert bus.enqueue("worker", wire("k3"), 0)?
+        NowControl.advance(5001)
+        assert bus.paused()?.is_none()
+        assert bus.ready()? == ["worker"]
+        assert take(bus, "worker")?.seq == 2
+        bus.pause(9_007_199_254_740_991, "it lives elsewhere")?
+        assert bus.claim_next("worker", .None)?.is_none()
+        bus.resume()?
+        assert take(bus, "worker")?.seq == 3
+        bus.bury(3)?
+        assert bus.owed()?.map { m => m.seq } == [2]
+        assert bus.dead_count("worker")? == 1
+    }
+}
+
+test "a file of a newer release is refused" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        sql.exec_script("PRAGMA user_version = 3")?
+        let refused = try { migrate()?; false } catch { NewerSchema { found, .. } => found == 3, _ => ? }
+        assert refused
+    }
+}

@@ -1,0 +1,45 @@
+/// `stem put DB CELL PREFIX N` puts N messages in; `stem work DB CELL WHO` takes and settles them until the queue has
+/// been empty for two seconds, and prints a line for each; `stem depth DB CELL`.
+namespace stem
+
+priv const IDLE_MS: i64 = 2000
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { sql.Error, NewerSchema, std.sys.IoError, std.Malformed, std.Overflow } {
+    let a = std.os.args()
+    if a.len() < 3 {
+        std.sys.Stdio.eprintln("usage: stem put DB CELL PREFIX N | work DB CELL WHO | depth DB CELL")
+        return 2
+    }
+    provide { std.sys.Host, sql.sqlite.Open(a[1], .{ busy_ms: 20_000 }), Now.Live } {
+        // the adapter opens with NORMAL, which may forget the last commits when the power goes; Stem Cell lives with FULL
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        migrate()?
+        match a[0] {
+            "put" => put(a[2], a[3], std.num.parse_i64(a[4])?)?
+            "work" => work(a[2], a[3])?
+            _ => std.sys.Stdio.write_out("${Spool {}.depth(a[2])?}\n")?
+        }
+    }
+    0
+}
+
+priv fn put(cell: str, prefix: str, n: i64) needs { sql.Db, Now } fails { sql.Error } {
+    let bus = Spool {}
+    for i in 0..n {
+        let _ = bus.enqueue(cell, Wire { idem_key: "$prefix-$i", kind: "task.demo", body: "{\"n\":$i}" }, 0)?
+    }
+}
+
+priv fn work(cell: str, who: str) needs { sql.Db, Now, std.sys.Stdio, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let bus = Spool {}
+    let last = Now.ms()
+    while Now.ms() - last < IDLE_MS {
+        if bus.claim_next(cell, .None)? is .Some(c) {
+            let settled = bus.complete(c.seq, c.attempts)?
+            std.sys.Stdio.write_out("${c.seq} $who ${c.attempts} $settled\n")?
+            last = Now.ms()
+        } else {
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+}

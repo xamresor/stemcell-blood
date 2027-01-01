@@ -1,0 +1,21 @@
+/// Wall-clock milliseconds, as the queue file stores them. A service, so that a test owns the time.
+namespace stem
+
+pub shareable service Now {
+    fn ms() -> i64
+}
+
+pub layer Now.Live: Now needs { std.sys.Clock } {
+    fn ms() -> i64 { std.sys.Clock.wall().ns / 1_000_000 }
+}
+
+/// The time of a test: it stands still until it is moved, and it can be moved backwards.
+pub shareable service NowControl {
+    fn advance(by_ms: i64)
+}
+
+pub layer Now.Fixed(start_ms: i64): Now, NowControl {
+    let at: std.sync.Mutex<i64> = std.sync.Mutex.new(start_ms)
+    fn ms() -> i64 { at.with { mut t => t } }
+    fn advance(by_ms: i64) { at.with { mut t => t += by_ms } }
+}

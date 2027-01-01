@@ -1,0 +1,161 @@
+/// The journal: who did what, when, and how it ended. One JSON line for one event, one file for one day (UTC). Every line
+/// carries the SHA-256 of the line before it, so a line changed or taken out by hand is seen. Somebody who can write to the
+/// folder and counts all the sums anew is not seen: for that, send the files to another machine.
+namespace office
+
+@derive(std.Json)
+pub struct Entry {
+    pub n: i64
+    pub at: str
+    pub who: str
+    /// `call` for a question, otherwise an act on the admin pages: `login`, `key.made`, ...
+    pub act: str
+    pub tool: str = ""
+    /// What it was about: a project, a path, a name. The words of a question only when the owner wants them.
+    pub about: str = ""
+    pub ms: i64 = 0
+    pub ok: bool = true
+    pub note: str = ""
+    pub prev: str
+}
+
+/// An open journal. One process writes it, under a lock.
+pub struct Book { pub folder: str, day: str, n: i64, last: str, keep: i64, pub broken: str }
+
+pub fn sha(s: str) -> str { std.enc.hex_str(std.crypto.sha256(s)) }
+
+pub fn now_text() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - t.ns % 1_000_000 })
+}
+
+priv fn is_day(name: str) -> bool {
+    if name.len() != 16 || !name.ends_with(".jsonl") { return false }
+    let b: [u8] = name
+    for i in 0..10 { if (i == 4 || i == 7) != (b[i] == '-') || (i != 4 && i != 7 && !std.text.is_ascii_digit(b[i])) { return false } }
+    true
+}
+
+/// The days there are, oldest first.
+pub fn days(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return out }
+    for e in all { if is_day(e.name) { out.push(e.name[0..10].clone()) } }
+    out.sort()
+    out
+}
+
+pub fn day_text(folder: str, day: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_day("$day.jsonl") { return .None }
+    let .Ok(raw) = try std.sys.Fs.read("$folder/$day.jsonl") else { return .None }
+    match (try std.text.from_utf8(raw)) { .Ok(t) => .Some(t), .Err(_) => .None }
+}
+
+priv fn put_line(path: str, line: str, sure: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, line)?; if sure { std.sys.Fs.sync(fd, .Ordered)? } }
+    std.sys.Fs.close(move fd)?
+    r?
+}
+
+/// A server without a folder keeps no journal.
+pub fn Book.none() -> Book { Book { folder: "", day: "", n: 0, last: "", keep: 0, broken: "" } }
+
+/// Goes on where the last run ended. A last line cut off by a power failure stays as it is and the chain goes on through it.
+pub fn Book.open(folder: str, keep: i64) -> Book needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = Book { folder: folder.clone(), day: "", n: 0, last: "", keep, broken: "" }
+    let all = days(folder)
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let .Some(t) = day_text(folder, all[i]) else { continue }
+        if t.trim().is_empty() { continue }
+        if !t.ends_with("\n") { put_line("$folder/${all[i]}.jsonl", "\n", false)? }
+        let rows = std.text.lines(t.trim_end())
+        b.last = sha(rows[rows.len() - 1])
+        for k in 0..rows.len() {
+            if (try std.json.decode<Entry>(rows[rows.len() - 1 - k])) is .Ok(e) { b.n = e.n; break }
+        }
+        break
+    }
+    b
+}
+
+/// Writes one event; `n`, `at` and `prev` are filled in here. A journal that cannot be written stops nobody's work: the
+/// reason stays in `broken` and the pages and the log show it.
+pub fn Book.write(mut b: Book, e: Entry) needs { std.sys.Fs, std.sys.Clock } {
+    if b.folder.is_empty() { return }
+    let at = now_text()
+    let day = at[0..10].clone()
+    if day != b.day { b.forget(day); b.day = day.clone() }
+    let row = e.clone()
+    row.n = b.n + 1
+    row.at = at
+    row.prev = b.last.clone()
+    let line = std.json.encode(row)
+    match (try put_line("${b.folder}/$day.jsonl", "$line\n", e.act != "call")) {
+        .Ok(_) => { b.n += 1; b.last = sha(line); b.broken = "" }
+        .Err(x) => b.broken = "${x.kind}"
+    }
+}
+
+/// Days older than the owner keeps them are deleted.
+priv fn Book.forget(b: Book, today: str) needs { std.sys.Fs, std.sys.Clock } {
+    if b.keep <= 0 { return }
+    let t = std.sys.Clock.wall()
+    let limit = std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - b.keep * 86_400_000_000_000 })
+    for d in days(b.folder) { if d < limit[0..10] && d != today { let _ = try std.sys.Fs.remove("${b.folder}/$d.jsonl") } }
+}
+
+/// What a look at the whole chain gave.
+pub struct Checked { pub lines: i64, pub days: u64, pub bad: Vec<str> }
+
+pub fn check(folder: str) -> Checked needs { std.sys.Fs } {
+    let out = Checked { lines: 0, days: 0, bad: [] }
+    let prev = ""
+    let first = true
+    for d in days(folder) {
+        let .Some(t) = day_text(folder, d) else { out.bad.push("$d cannot be read"); continue }
+        out.days += 1
+        let at: u64 = 0
+        for row in std.text.lines(t.trim_end()) {
+            at += 1
+            if row.is_empty() { continue }
+            out.lines += 1
+            // the oldest line that is kept follows one that was deleted with its day
+            if (try std.json.decode<Entry>(row)) is .Ok(e) { if !first && e.prev != prev && out.bad.len() < 20 { out.bad.push("$d, line $at does not follow the one before it") } }
+                else if out.bad.len() < 20 { out.bad.push("$d, line $at is not whole") }
+            prev = sha(row)
+            first = false
+        }
+    }
+    out
+}
+
+pub struct Wanted { pub who: str = "", pub tool: str = "", pub day: str = "", pub failed: bool = false, pub acts: bool = false }
+
+pub fn Wanted.fits(w: Wanted, e: Entry) -> bool {
+    (w.who.is_empty() || e.who == w.who) && (w.tool.is_empty() || e.tool == w.tool) && (!w.failed || !e.ok) && (!w.acts || e.act != "call")
+}
+
+/// The newest first, at most `most`, `skip` of them left out.
+pub fn look(folder: str, w: Wanted, skip: u64, most: u64) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    let left = skip
+    let all: Vec<str> = if w.day.is_empty() { days(folder) } else { [w.day.clone()] }
+    let i = all.len()
+    while i > 0 && out.len() < most {
+        i -= 1
+        let .Some(t) = day_text(folder, all[i]) else { continue }
+        let rows = std.text.lines(t)
+        let k = rows.len()
+        while k > 0 && out.len() < most {
+            k -= 1
+            let .Ok(e) = try std.json.decode<Entry>(rows[k]) else { continue }
+            if !w.fits(e) { continue }
+            if left > 0 { left -= 1; continue }
+            out.push(e)
+        }
+    }
+    out
+}

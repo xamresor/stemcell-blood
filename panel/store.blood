@@ -1,0 +1,164 @@
+/// What the pages read out of the files of a Stem Cell, and the four things they may change in its queue.
+namespace panel
+
+/// The folder `out` of one Stem Cell.
+pub struct Files { dir: str, look_only: bool }
+
+pub fn Files.bus(f: Files) -> str { "${f.dir}/bus.sqlite" }
+pub fn Files.events(f: Files) -> str { "${f.dir}/events.sqlite" }
+pub fn Files.budget(f: Files) -> str { "${f.dir}/budget.sqlite" }
+
+pub fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+
+/// The way in for a page that only looks. The file is opened for reading, one question at a time: with this nothing here can
+/// write into the queue of a living Stem Cell, tidy its log or close it behind a worker.
+pub layer Look(path: str): sql.Db needs { std.sys.Fs, std.sys.Clock } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !(kind is .Query) { fail sql.Error.Usage }
+        for i in 0..40 {
+            match (try read_once(path, s, params)) { .Ok(r) => return .Rows { rows: r }, .Err(e) => if !(e is .Busy) || i == 39 { fail e } }
+            std.time.sleep(std.time.millis(50))
+        }
+        fail sql.Error.Busy
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    fn commit(_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn rollback(_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+}
+
+priv fn told(e: bsqlite.Error) -> sql.Error { match e { .Busy => .Busy, .Io | .BrokenPipe => .Connection, .NotFound | .Usage | .Unsupported | .Ambiguous => .Usage, .Mismatch | .IntegerOverflow => .Decode, _ => .Internal } }
+
+priv fn read_once(path: str, s: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs } fails { sql.Error } {
+    let db = try { bsqlite.Database.open(path)? } catch { e => fail told(e) }
+    defer bsqlite.Database.close(move db)
+    let st = try { db.prepare(s)? } catch { e => fail told(e) }
+    let got: Result<sql.Rows, bsqlite.Error> = try {
+        for i in 0..params.len() {
+            st.bind((i + 1).to_u32(), match params[i] { .Null => .Null, .Bool(b) => bsqlite.OwnedVal.bool(b), .Int(n) => .Int(n), .Real(f) => .Real(f), .Text(t) => bsqlite.OwnedVal.text(t), .Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()), .Ext { .. } => fail bsqlite.Error.Usage })?
+        }
+        let out = sql.Rows { columns: [], items: [] }
+        while st.step(mut db)? is .Row {
+            let r = sql.Record { vals: [] }
+            for c in 0u32..st.column_count() {
+                r.vals.push(match st.column(c)? { .Null => .Null, .Int(n) => .Int(n), .Real(f) => .Real(f), .Text(b) => { let t: Option<str> = try std.bytes.to_str(b.view_of()); match t { .Some(x) => .Text(x), .None => fail bsqlite.Error.Mismatch } }, .Blob(b) => .Bytes(b.clone()) })
+            }
+            out.items.push(r)
+        }
+        for c in 0u32..st.column_count() { let t: Option<str> = try std.bytes.to_str(st.column_name(c)?); out.columns.push(t ?? "") }
+        out
+    }
+    match move bsqlite.Statement.cancel(move st, mut db) {
+        .Closed | .Failed(_) => (),
+        // it was made on this very file, so this does not happen
+        .WrongOwner(still) => { let _: () = loop (cur: bsqlite.Statement = move still) { match move bsqlite.Statement.release_closed(move cur) { .None => break, .Some(s) => continue(move s) } } }
+    }
+    match got { .Ok(r) => r, .Err(e) => fail told(e) }
+}
+
+/// The file is of another release: its tables may mean something else, so nothing is read and nothing is changed.
+pub struct Strange { pub file: str, pub found: i64, pub known: i64 }
+
+pub fn known(file: str, want: i64) needs { sql.Db } fails { sql.Error, Strange } {
+    let found = sql"PRAGMA user_version".scalar<i64>()?
+    if found != want { fail Strange { file: file.clone(), found, known: want } }
+}
+
+@derive(sql.Row)
+pub struct Worker { pub name: str, pub due: i64, pub later: i64, pub held: i64, pub dead: i64, pub done: i64, pub lost: i64 }
+
+/// `day`: the moment 24 hours ago. A lease that ran out means that the worker stopped in the middle.
+pub fn workers(now: i64, day: i64) -> Vec<Worker> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT to_cell AS name, SUM(CASE WHEN status IN ('pending','waiting') AND next_retry_at <= $now THEN 1 ELSE 0 END) AS due, SUM(CASE WHEN status IN ('pending','waiting') AND next_retry_at > $now THEN 1 ELSE 0 END) AS later, SUM(CASE WHEN status = 'processing' AND lease_until > $now THEN 1 ELSE 0 END) AS held, SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END) AS dead, SUM(CASE WHEN status = 'done' AND created_at > $day THEN 1 ELSE 0 END) AS done, SUM(CASE WHEN status = 'processing' AND lease_until <= $now THEN 1 ELSE 0 END) AS lost FROM messages GROUP BY to_cell ORDER BY dead DESC, due DESC, to_cell".query_as<Worker>()?
+}
+
+@derive(sql.Row)
+pub struct Stop { pub until_ms: i64, pub why: str }
+pub fn stop(now: i64) -> Option<Stop> needs { sql.Db } fails { sql.Error } { sql"SELECT until_ms, why FROM pause WHERE until_ms > $now".query_opt<Stop>()? }
+
+@derive(sql.Row)
+pub struct Letter { pub seq: i64, pub cell: str, pub key: str, pub kind: str, pub status: str, pub attempts: i64, pub next_ms: i64, pub lease_ms: i64, pub created_ms: i64, pub size: i64 }
+
+pub const STATES: [str; 6] = ["dead", "pending", "waiting", "processing", "done", "dropped"]
+
+pub fn letters(cell: str, state: str, skip: i64, most: i64) -> Vec<Letter> needs { sql.Db } fails { sql.Error } {
+    let a = if cell.is_empty() { sql"1 = 1" } else { sql"to_cell = $cell" }
+    let b = if state.is_empty() { sql"1 = 1" } else { sql"status = $state" }
+    sql"SELECT seq, to_cell AS cell, idem_key AS key, type AS kind, status, attempts, next_retry_at AS next_ms, lease_until AS lease_ms, created_at AS created_ms, LENGTH(body) AS size FROM messages WHERE $a AND $b ORDER BY seq DESC LIMIT $most OFFSET $skip".query_as<Letter>()?
+}
+
+pub fn letter(seq: i64) -> Option<Letter> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq, to_cell AS cell, idem_key AS key, type AS kind, status, attempts, next_retry_at AS next_ms, lease_until AS lease_ms, created_at AS created_ms, LENGTH(body) AS size FROM messages WHERE seq = $seq".query_opt<Letter>()?
+}
+
+pub fn body_of(seq: i64) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT body FROM messages WHERE seq = $seq".scalar_opt<str>()? ?? "" }
+
+/// Once more from the start, with all its tries. What it had already done is kept beside the queue and is not paid for twice.
+pub fn again(seq: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE messages SET status = 'pending', attempts = 0, next_retry_at = 0, lease_until = 0 WHERE seq = $seq AND status = 'dead'".exec()? > 0
+}
+
+/// Nobody will do it. One that is in hand is left alone.
+pub fn drop_one(seq: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE messages SET status = 'dropped' WHERE seq = $seq AND status IN ('pending', 'waiting', 'dead')".exec()? > 0
+}
+
+/// Wakes the workers that sleep beside the queue (medium/src/bell.ts). A bell that is not there wakes nobody: they look by themselves.
+pub fn ring(bus: str) needs { std.sys.Fs } {
+    let bell = "$bus.bell"
+    if there(bell) { let _ = try { let fd = std.sys.Fs.open(bell, .Truncate)?; let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, ".")? }; std.sys.Fs.close(move fd)?; r? } }
+}
+
+// -------------------------------------------------------------------------------- what the workers did
+
+@derive(sql.Row)
+pub struct Raw { pub seq: i64, pub at: str, pub kind: Option<str>, pub body: str }
+
+@derive(std.Json)
+pub struct Step { pub cell: str = "", pub step: str = "", pub name: str = "", pub executor: str = "", pub ms: f64 = 0.0, pub status: str = "", pub note: str = "", pub runId: str = "", pub code: str = "", pub costUsd: Option<f64> = .None, pub onPlan: Option<bool> = .None }
+
+pub const ENDS: [str; 4] = ["failed", "needs_human", "ok", "skipped"]
+
+pub fn steps(cell: str, end: str, day: str, run: str, since: str, before: i64, most: i64) -> Vec<Raw> needs { sql.Db } fails { sql.Error } {
+    let a = if cell.is_empty() { sql"1 = 1" } else { sql"cell = $cell" }
+    let like = "%\"status\":\"$end\"%"
+    let b = if end.is_empty() { sql"1 = 1" } else { sql"body LIKE $like" }
+    let from = "${day}T00:00:00.000Z"
+    let to = "${day}T23:59:59.999Z"
+    let c = if day.is_empty() { sql"ts >= $since" } else { sql"ts BETWEEN $from AND $to" }
+    let r = "%\"runId\":\"$run\"%"
+    let d = if run.is_empty() { sql"1 = 1" } else { sql"body LIKE $r" }
+    let e = if before > 0 { sql"seq < $before" } else { sql"1 = 1" }
+    sql"SELECT seq, ts AS at, kind, body FROM events WHERE $a AND $b AND $c AND $d AND $e ORDER BY seq DESC LIMIT $most".query_as<Raw>()?
+}
+
+@derive(sql.Row)
+pub struct Pulse { pub cell: str, pub last: str, pub steps: i64, pub bad: i64 }
+
+/// Since `from`, by worker.
+pub fn pulse(from: str) -> Vec<Pulse> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COALESCE(cell, '') AS cell, MAX(ts) AS last, COUNT(*) AS steps, SUM(CASE WHEN body LIKE '%\"status\":\"failed\"%' THEN 1 ELSE 0 END) AS bad FROM events WHERE ts >= $from GROUP BY cell".query_as<Pulse>()?
+}
+
+// -------------------------------------------------------------------------------- money
+
+@derive(sql.Row)
+pub struct Spent { pub name: str, pub calls: i64, pub usd: f64, pub guessed: f64, pub cap: f64 }
+
+/// `guessed`: calls that were cut or named no price; their whole limit counts as spent.
+pub fn spent(by_day: bool, from: i64) -> Vec<Spent> needs { sql.Db } fails { sql.Error } {
+    let name = if by_day { sql"DATE(created_at / 1000, 'unixepoch')" } else { sql"owner" }
+    sql"SELECT $name AS name, COUNT(*) AS calls, COALESCE(SUM(CASE WHEN status = 'captured' THEN actual_usd ELSE 0.0 END), 0.0) AS usd, COALESCE(SUM(CASE WHEN status = 'assumed' THEN cap_usd ELSE 0.0 END), 0.0) AS guessed, COALESCE(SUM(cap_usd), 0.0) AS cap FROM holds WHERE created_at > $from AND status <> 'released' GROUP BY 1 ORDER BY 1 DESC LIMIT 60".query_as<Spent>()?
+}
+
+pub struct Purse { pub limit: f64, pub spent: f64, pub guessed: f64, pub held: f64 }
+
+pub fn purse(now: i64) -> Purse needs { sql.Db } fails { sql.Error } {
+    Purse {
+        limit: sql"SELECT v FROM meta WHERE k = 'limit'".scalar_opt<f64>()? ?? 0.0,
+        spent: sql"SELECT COALESCE(SUM(actual_usd), 0.0) FROM holds WHERE status = 'captured'".scalar<f64>()?,
+        guessed: sql"SELECT COALESCE(SUM(cap_usd), 0.0) FROM holds WHERE status = 'assumed'".scalar<f64>()?,
+        held: sql"SELECT COALESCE(SUM(cap_usd), 0.0) FROM holds WHERE status = 'held' AND expires_at > $now".scalar<f64>()?,
+    }
+}

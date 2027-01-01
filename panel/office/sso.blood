@@ -1,0 +1,367 @@
+/// Sign-in with the company account: OpenID Connect, the code flow with PKCE. The provider never calls this server: the
+/// browser goes there and comes back, and the server asks the provider for its keys and for the token. So a server in a
+/// home or office network can use it, when it reaches the provider and the browser reaches both.
+/// It is off until the owner names a provider, and sign-in with a key is a switch of its own.
+namespace office
+
+priv const MINUTE: u64 = 60 * 1_000_000_000
+/// A sign-in must be over in this many seconds.
+priv const PATIENCE: i64 = 600
+priv const SSO_COOKIE: str = "office_sso"
+
+/// What the owner set. Without a provider there is no Sso.
+pub struct Sso {
+    pub label: str
+    issuer: str
+    client: str
+    secret: str
+    scopes: str
+    back: str
+    path: str
+    domains: Vec<str>
+    groups_claim: str
+    /// Mail addresses, and groups after `group:`; `*` = everybody the provider lets through (and the domain check).
+    admins: Vec<str>
+    viewers: Vec<str>
+    trust_mail: bool
+}
+
+/// What the provider tells about itself.
+@derive(std.Json)
+struct Meta { issuer: str, authorization_endpoint: str, token_endpoint: str, jwks_uri: str, token_endpoint_auth_methods_supported: Vec<str> = [] }
+
+struct Known { meta: Meta, keys: str, at: u64 }
+
+/// The doors that are open: `local` = with a key. `wrong`: the settings cannot be used, and this door stays shut.
+pub struct Doors { pub sso: Option<Sso>, pub local: bool, pub wrong: str, known: Option<Known>, failed: u64 }
+
+pub struct Person { pub name: str, pub admin: bool }
+/// `page` is for the person, `note` for the journal.
+pub struct No { pub page: str, pub note: str }
+
+priv fn listed(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in s.split(",") { let x = std.text.lower(raw.trim()); if !x.is_empty() { out.push(x) } }
+    out
+}
+
+/// https, or http on this very machine (for a trial). Nothing else may carry a code or a secret.
+pub fn safe_address(u: str) -> bool {
+    let got: Option<std.url.Url> = try std.url.parse(u)
+    let .Some(x) = got else { return false }
+    if u.contains("@") || u.contains("\\") || u.contains(" ") || u.contains("#") { return false }
+    if u.starts_with("https://") { return u.len() > 8 && !u.starts_with("https:///") }
+    for h in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+        if u == h || u.starts_with("$h/") || u.starts_with("$h:") { return true }
+    }
+    false
+}
+
+priv fn switch_(name: str, usual: bool) -> Result<bool, str> needs { std.sys.Env } {
+    let w = std.text.lower(std.sys.Env.var_non_empty(name) ?? "")
+    if w.is_empty() { return .Ok(usual) }
+    if w == "on" || w == "true" || w == "1" || w == "yes" { return .Ok(true) }
+    if w == "off" || w == "false" || w == "0" || w == "no" { return .Ok(false) }
+    .Err("$name is on or off")
+}
+
+priv fn setting(pre: str, name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("${pre}_SSO_$name") ?? "" }
+
+/// `pre`: `KI` or `PANEL`. `path`: where the sign-in lives, `/admin/sso`. A wrong word in a switch shuts its door.
+pub fn Doors.read(pre: str, path: str) -> Doors needs { std.sys.Env, std.sys.Fs } {
+    let d = Doors { sso: .None, local: true, wrong: "", known: .None, failed: 0 }
+    match switch_("${pre}_LOCAL_LOGIN", true) { .Ok(b) => { d.local = b }, .Err(w) => { d.local = false; d.wrong = w } }
+    let wanted = match switch_("${pre}_SSO", true) { .Ok(b) => b, .Err(w) => { d.wrong = w; false } }
+    let issuer = std.sys.Env.var_non_empty("${pre}_SSO_ISSUER") ?? ""
+    if !wanted || issuer.is_empty() { return d }
+    let public = std.sys.Env.var_non_empty("${pre}_PUBLIC_URL") ?? ""
+    while public.ends_with("/") { public = public[0..public.len() - 1].clone() }
+    let file = setting(pre, "CLIENT_SECRET_FILE")
+    let secret = setting(pre, "CLIENT_SECRET")
+    if !file.is_empty() {
+        let got: Option<str> = try { std.sys.Fs.read(file)?.to_str()? }
+        match got { .Some(t) => { secret = t.trim().clone() }, .None => { d.wrong = "${pre}_SSO_CLIENT_SECRET_FILE cannot be read"; return d } }
+    }
+    let trust = match switch_("${pre}_SSO_TRUST_EMAIL", false) { .Ok(b) => b, .Err(w) => { d.wrong = w; return d } }
+    let s = Sso {
+        label: setting(pre, "LABEL"), issuer, client: setting(pre, "CLIENT_ID"), secret, scopes: setting(pre, "SCOPES"), back: "$public$path/callback", path: path.clone(),
+        domains: listed(setting(pre, "EMAIL_DOMAINS")), groups_claim: setting(pre, "GROUPS_CLAIM"), admins: listed(setting(pre, "ADMINS")), viewers: listed(setting(pre, "VIEWERS")), trust_mail: trust,
+    }
+    if s.label.is_empty() { s.label = "the company account" }
+    if s.scopes.is_empty() { s.scopes = "openid email profile" }
+    if s.groups_claim.is_empty() { s.groups_claim = "groups" }
+    d.wrong = fault_of(s, pre, public)
+    if d.wrong.is_empty() { d.sso = .Some(s) }
+    d
+}
+
+priv fn fault_of(s: Sso, pre: str, public: str) -> str {
+    if !safe_address(s.issuer) { return "${pre}_SSO_ISSUER must be an https address" }
+    if s.client.is_empty() { return "${pre}_SSO_CLIENT_ID is not set" }
+    if public.is_empty() { return "${pre}_PUBLIC_URL is not set: the address people open this server at" }
+    if !safe_address(public) { return "${pre}_PUBLIC_URL must be an https address (http only for localhost): providers send nobody back to another" }
+    if s.admins.is_empty() && s.viewers.is_empty() { return "${pre}_SSO_ADMINS is not set, so nobody could come in" }
+    if (s.admins.contains("*") || s.viewers.contains("*")) && s.domains.is_empty() { return "* for everybody needs ${pre}_SSO_EMAIL_DOMAINS: a public provider lets the whole world through" }
+    ""
+}
+
+/// One line for the log at the start.
+pub fn Doors.about(d: Doors) -> str {
+    let sso = match d.sso { .Some(s) => "sign-in with ${s.issuer}", .None => "no single sign-on" }
+    let key = if d.local { "with a key" } else { "not with a key" }
+    "$sso, $key${if d.wrong.is_empty() { "" } else { "; A SETTING IS WRONG: ${d.wrong}" }}"
+}
+
+/// The sign-in page with the doors that are open.
+pub fn Doors.page(d: Doors, product: str, base: str, why: str) -> html.Html {
+    let css = "$base/style.css"
+    let act = "$base/login"
+    let note_ = note(why, true)
+    let button = match d.sso { .Some(s) => { let go = s.path.clone(); let l = s.label.clone(); html"<a class=\"main\" href=\"$go\">Sign in with $l</a>" }, .None => html"" }
+    let or = if d.sso is .Some(_) && d.local { html"<p class=\"muted or\">or with a key</p>" } else { html"" }
+    let key = if d.local { html"<form method=\"post\" action=\"$act\"><label for=\"key\">Your admin key</label><input id=\"key\" name=\"key\" type=\"password\" autocomplete=\"current-password\" required autofocus><button class=\"main\">Sign in</button></form>" } else { html"" }
+    let none = if !d.local && d.sso is .None { html"<p>Sign-in is switched off on this server. The owner can turn it on in its settings.</p>" } else { html"" }
+    html"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>Sign in · $product</title><link rel=\"stylesheet\" href=\"$css\"></head><body><main class=\"login\"><h1>$product</h1>$note_$button$or$key$none</main></body></html>"
+}
+
+// -------------------------------------------------------------------------------- the provider
+
+priv fn answer_of(move r: http.ClientRequest) -> Option<http.ClientResponse> needs { http.Client } {
+    let got: Option<http.ClientResponse> = try { http.Client.execute((move r).with_header("Accept", "application/json")?.with_max_response_bytes(300_000).with_timeout(http.ClientTimeout { connect_ms: 4000, headers_ms: 8000, total_ms: 10_000, idle_ms: 8000 }))? }
+    got
+}
+
+priv fn fetch(s: Sso) -> Result<Known, str> needs { http.Client, std.sys.Clock } {
+    let base = if s.issuer.ends_with("/") { s.issuer[0..s.issuer.len() - 1].clone() } else { s.issuer.clone() }
+    let .Some(r) = answer_of(http.ClientRequest.get("$base/.well-known/openid-configuration")) else { return .Err("the provider did not answer") }
+    if r.status != 200 { return .Err("the provider answered ${r.status} about itself") }
+    let read: Option<Meta> = try r.json<Meta>()
+    let .Some(m) = read else { return .Err("the provider's description cannot be read") }
+    if m.issuer != s.issuer { return .Err("the provider calls itself ${m.issuer}, the setting says ${s.issuer}") }
+    if !safe_address(m.authorization_endpoint) || !safe_address(m.token_endpoint) || !safe_address(m.jwks_uri) { return .Err("the provider names an address that is not https") }
+    let .Some(k) = answer_of(http.ClientRequest.get(m.jwks_uri)) else { return .Err("the provider did not send its keys") }
+    let text: Option<str> = try k.text()
+    if k.status != 200 { return .Err("the provider answered ${k.status} instead of its keys") }
+    .Ok(Known { meta: m, keys: text ?? "", at: std.sys.Clock.now() })
+}
+
+/// What is known about the provider, an hour old at most. `fresher`: a token is signed with a key that is not known.
+/// The lock is not held while the provider is asked.
+priv fn known(doors: std.sync.Shared<std.sync.Mutex<Doors>>, s: Sso, fresher: bool) -> Result<Known, str> needs { http.Client, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let (have, failed) = std.sync.Shared.with_mutex(doors) { mut d => (d.known.clone(), d.failed) }
+    if have is .Some(k) { if now - k.at < (if fresher { MINUTE / 2 } else { 60 * MINUTE }) { return .Ok(k) } }
+    // a provider that is down must not hold every worker of this server
+    if failed > 0 && now - failed < 10_000_000_000 { return .Err("the provider did not answer a moment ago") }
+    let got = fetch(s)
+    std.sync.Shared.with_mutex(doors) { mut d => match got { .Ok(k) => { d.known = .Some(k.clone()); d.failed = 0 }, .Err(_) => { d.failed = std.sys.Clock.now() } } }
+    got
+}
+
+// -------------------------------------------------------------------------------- there
+
+priv fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Everything about one sign-in comes out of one random number in the cookie of this browser, so nothing is kept here.
+priv fn part(seed: str, what: str) -> str { sha("office sso $what $seed") }
+
+priv fn query(pairs: [(str, str)]) -> str {
+    let out = ""
+    for (k, v) in pairs { if !out.is_empty() { out.push("&") }; out.push("$k="); std.url.encode_component(mut out, v) }
+    out
+}
+
+priv fn sso_cookie(s: Sso, value: str, age: u64) -> str {
+    // Lax: the browser comes back from another site, and a strict cookie would stay at home
+    http.Cookie.format(SSO_COOKIE, value, http.CookieOptions { secure: s.back.starts_with("https://"), same_site: .Lax, path: s.path.clone(), max_age: .Some(age) }) ?? ""
+}
+
+/// To the provider. An answer with a page when it cannot be reached.
+pub fn sso_start(doors: std.sync.Shared<std.sync.Mutex<Doors>>, product: str, base: str) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let sso = std.sync.Shared.with_mutex(doors) { mut d => d.sso.clone() }
+    let .Some(s) = sso else { return goto("$base/login") }
+    let k = match known(doors, s, false) { .Ok(k) => k, .Err(_) => return sso_sorry(doors, product, base, 503, "The sign-in server of the company does not answer just now.") }
+    let .Some(r) = new_secret() else { return sso_sorry(doors, product, base, 503, "The server has no random numbers just now.") }
+    let seed = "${seconds()}-$r"
+    let challenge = std.enc.base64_str(std.crypto.sha256(part(seed, "verifier")), .UrlNoPad)
+    let q = query([("response_type", "code"), ("client_id", s.client.clone()), ("redirect_uri", s.back.clone()), ("scope", s.scopes.clone()), ("state", part(seed, "state")), ("nonce", part(seed, "nonce")), ("code_challenge", challenge), ("code_challenge_method", "S256")])
+    let to = k.meta.authorization_endpoint.clone()
+    goto("$to${if to.contains("?") { "&" } else { "?" }}$q").with_header("Set-Cookie", sso_cookie(s, seed, PATIENCE.to_u64()))
+}
+
+pub fn sso_sorry(doors: std.sync.Shared<std.sync.Mutex<Doors>>, product: str, base: str, code: u16, why: str) -> http.Response {
+    guarded(http.Response.html(code, std.sync.Shared.with_mutex(doors) { mut d => d.page(product, base, why) }))
+}
+
+/// The person is in. A page and not a redirect: the browser comes from another site, and after a redirect it would not
+/// send the strict cookie of the session.
+pub fn sso_welcome(doors: std.sync.Shared<std.sync.Mutex<Doors>>, product: str, base: str, session: str) -> http.Response {
+    let css = "$base/style.css"
+    let go = "0;url=$base"
+    let gone = match (std.sync.Shared.with_mutex(doors) { mut d => d.sso.clone() }) { .Some(s) => sso_cookie(s, "gone", 0), .None => "" }
+    guarded(http.Response.html(200, html"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"$go\"><title>$product</title><link rel=\"stylesheet\" href=\"$css\"></head><body><main class=\"login\"><h1>$product</h1><p>You are in. <a href=\"$base\">Go on</a></p></main></body></html>"))
+        .with_added_header("Set-Cookie", session).with_added_header("Set-Cookie", gone)
+}
+
+// -------------------------------------------------------------------------------- and back
+
+@derive(std.Json)
+struct Tokens { id_token: str = "" }
+
+priv fn no(page: str, note_: str) -> Result<Person, No> { .Err(No { page: page.clone(), note: note_.clone() }) }
+priv const AGAIN: str = "This sign-in is not of this browser or took too long. Please start again."
+priv const DOWN: str = "The sign-in server of the company does not answer just now."
+priv const ODD: str = "The answer of the sign-in server was not accepted. The reason is in the journal."
+
+/// Who came back. Nothing of the address counts before it is known that this browser began the sign-in.
+pub fn sso_back(doors: std.sync.Shared<std.sync.Mutex<Doors>>, cookies: str, a: [(str, str)]) -> Result<Person, No> needs { http.Client, std.sys.Clock, crypto.Crypto } {
+    let sso = std.sync.Shared.with_mutex(doors) { mut d => d.sso.clone() }
+    let .Some(s) = sso else { return no("Single sign-on is switched off.", "single sign-on is off") }
+    let seed = http.Cookie.get(cookies, SSO_COOKIE) ?? ""
+    let now = seconds()
+    let began: Option<i64> = try std.num.parse_i64(seed.split("-")[0].clone())
+    let from = began ?? 0
+    if seed.len() < 64 || from > now + 5 || now - from > PATIENCE || !std.crypto.ct_eq(field(a, "state"), part(seed, "state")) { return no(AGAIN, "a sign-in that this browser did not begin, or an old one") }
+    if !field(a, "error").is_empty() { return no("The sign-in server of the company did not let you through.", "the provider refused") }
+    // RFC 9207: an answer that names another provider is not for us
+    let iss = field(a, "iss")
+    if !iss.is_empty() && iss != s.issuer { return no(ODD, "the answer names another provider") }
+    let code = field(a, "code")
+    if code.is_empty() { return no(ODD, "no code came back") }
+    let k = match known(doors, s, false) { .Ok(k) => k, .Err(w) => return no(DOWN, w) }
+    let form = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", s.back.clone()), ("code_verifier", part(seed, "verifier"))].to_vec()
+    let ways = k.meta.token_endpoint_auth_methods_supported.clone()
+    let basic = !s.secret.is_empty() && (ways.is_empty() || ways.contains("client_secret_basic"))
+    if !basic { form.push(("client_id", s.client.clone())); if !s.secret.is_empty() { form.push(("client_secret", s.secret.clone())) } }
+    let req = http.ClientRequest.post(k.meta.token_endpoint).with_text_body(query(form))
+    let sent: Option<http.ClientRequest> = try {
+        let r = req.with_header("Content-Type", "application/x-www-form-urlencoded")?
+        if basic {
+            let pair = ""
+            std.url.encode_form(mut pair, s.client); pair.push(":"); std.url.encode_form(mut pair, s.secret)
+            r = r.with_header("Authorization", "Basic ${std.enc.base64_str(pair, .Standard)}")?
+        }
+        r
+    }
+    let .Some(ready) = sent else { return no(ODD, "the client id or the secret has a sign that cannot be sent") }
+    let .Some(r) = answer_of(ready) else { return no(DOWN, "the provider did not answer with a token") }
+    if r.status != 200 { return no(ODD, "the provider answered ${r.status} instead of a token") }
+    let got: Option<Tokens> = try r.json<Tokens>()
+    let token = match got { .Some(t) => t.id_token.clone(), .None => "" }
+    if token.is_empty() { return no(ODD, "the provider sent no ID token") }
+    let first = person_of(s, k.keys, token, part(seed, "nonce"), now)
+    if first is .Err(x) && x.note == NEW_KEY { return match known(doors, s, true) { .Ok(f) => person_of(s, f.keys, token, part(seed, "nonce"), now), .Err(w) => no(DOWN, w) } }
+    first
+}
+
+priv const NEW_KEY: str = "the token is signed with a key the provider does not name"
+
+/// The one key that may have signed this token. A token that names no key is taken only when there is no choice.
+priv fn key_for(list: std.json.Value, head: jwt.RawHeader) -> Option<std.json.Value> {
+    let kind = if head.alg == "ES256" { "EC" } else { "RSA" }
+    let fit: Vec<std.json.Value> = []
+    for i in 0..(if list.is_array() { std.num.min(list.len(), 100) } else { 0 }) {
+        let .Some(k) = list.at_view(i) else { continue }
+        let use_ = text_at(k, "use")
+        let alg = text_at(k, "alg")
+        if text_at(k, "kty") != kind || !(use_.is_empty() || use_ == "sig") || !(alg.is_empty() || alg == head.alg) { continue }
+        if head.kid is .Some(id) { if text_at(k, "kid") != id { continue } }
+        fit.push(k.to_owned())
+    }
+    if fit.is_empty() || (head.kid is .None && fit.len() > 1) { return .None }
+    .Some(fit[0].clone())
+}
+
+priv fn bytes_at(k: std.json.Value, name: str) -> Vec<u8> { let got: Option<Vec<u8>> = try std.enc.base64_decode_vec(text_at(k, name), .UrlNoPad); got ?? [] }
+
+priv fn signed(k: std.json.Value, alg: str, input: [u8], sig: [u8]) -> bool needs { crypto.Crypto } {
+    let good: Option<bool> = if alg == "ES256" {
+        if text_at(k, "crv") != "P-256" { return false }
+        try { crypto.p256.PublicKey.from_xy(bytes_at(k, "x"), bytes_at(k, "y"))?.verify(input, crypto.p256.Signature.from_bytes(sig)?)? }
+    } else {
+        let digest: crypto.rsa.Digest = if alg == "RS256" { .Sha256 } else if alg == "RS384" { .Sha384 } else { .Sha512 }
+        try { crypto.rsa.PublicKey.from_components(bytes_at(k, "n"), bytes_at(k, "e"))?.verify(.Pkcs1v15, digest, input, sig)? }
+    }
+    good ?? false
+}
+
+priv fn claim_at(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    // the whole name first: a claim may have dots in its name
+    if v.get_view(path) is .Some(x) { return .Some(x.to_owned()) }
+    let now = v.clone()
+    for p in path.split(".") { now = match now.get_view(p) { .Some(x) => x.to_owned(), .None => return .None } }
+    .Some(now)
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+priv fn in_list(list: [str], mail: str, groups: [str]) -> bool {
+    for x in list {
+        if x == "*" { return true }
+        if !x.starts_with("group:") { if x == mail { return true } } else { let g = x[6..x.len()].trim().clone(); for have in groups { if have == g { return true } } }
+    }
+    false
+}
+
+/// The ID token, checked: signature, issuer, audience, times, the nonce of this sign-in, then the mail and the rights.
+pub fn person_of(s: Sso, keys: str, token: str, nonce: str, now: i64) -> Result<Person, No> needs { crypto.Crypto } {
+    let ring: Option<std.json.Value> = try std.json.Value.parse(keys)
+    let .Some(all) = ring else { return no(ODD, "the provider's keys cannot be read") }
+    let .Some(list) = all.get_view("keys") else { return no(ODD, "the provider's keys cannot be read") }
+    let unknown = false
+    let rules = jwt.Validation { allowed_algorithms: jwt.AlgorithmSet.empty(), now, leeway: 60, require_iat: true, require_sub: true, reject_future_iat: true, issuer: .Some(s.issuer.clone()), audience: .Contains(s.client.clone()) }
+    let read = try jwt.verify_with(token, ["RS256", "RS384", "RS512", "ES256"], rules, jwt.MAX_EXTERNAL_SIG_BYTES) { head, input, sig =>
+        match key_for(list, head) { .Some(k) => signed(k, head.alg, input, sig), .None => { unknown = true; false } }
+    }
+    let t = match read {
+        .Ok(x) => x
+        .Err(e) => return match e {
+            .InvalidSignature => no(ODD, if unknown { NEW_KEY } else { "the signature of the token is wrong" })
+            .Expired { .. } => no(ODD, "the token is out of date (is the clock of this server right?)")
+            .NotYetValid { .. } | .IssuedInFuture { .. } => no(ODD, "the token is from the future (is the clock of this server right?)")
+            .InvalidAudience => no(ODD, "the token is for another application")
+            .InvalidIssuer => no(ODD, "the token is from another provider")
+            .UnsupportedAlgorithm => no(ODD, "the token is signed in a way that is not accepted")
+            _ => no(ODD, "the token cannot be read")
+        }
+    }
+    let body: Option<std.json.Value> = try std.json.Value.parse(t.payload_json)
+    let .Some(v) = body else { return no(ODD, "the token cannot be read") }
+    if !std.crypto.ct_eq(text_at(v, "nonce"), nonce) { return no(ODD, "the token is of another sign-in") }
+    let many = match t.claims.aud { .Some(a) => a.len(), .None => 0 }
+    let azp = text_at(v, "azp")
+    if (many > 1 || !azp.is_empty()) && azp != s.client { return no(ODD, "the token is for another application") }
+    let mail = std.text.lower(text_at(v, "email").trim())
+    if mail.is_empty() || mail.len() > 200 || !mail.contains("@") { return no("Your account has no mail address here.", "no mail address in the token") }
+    // true, or "true" as some send it. Said to be untrue is refused always; not said at all only with TRUST_EMAIL.
+    let sure = match v.get_view("email_verified") { .Some(x) => if x.as_bool() is .Some(b) { b } else { (x.as_str() ?? "") == "true" }, .None => s.trust_mail }
+    if !sure { return no("The sign-in server did not confirm that the mail address is yours.", "$mail: the address is not confirmed") }
+    if !s.domains.is_empty() {
+        let at = mail.len()
+        while at > 0 && mail.byte(at - 1) != 64 { at -= 1 }
+        if !s.domains.contains(mail[at..mail.len()].clone()) { return no("This account may not come in here.", "$mail: another domain") }
+    }
+    let groups: Vec<str> = []
+    if claim_at(v, s.groups_claim) is .Some(g) {
+        if g.as_str() is .Some(one) { groups.push(std.text.lower(one)) }
+        for i in 0..(if g.is_array() { g.len() } else { 0 }) { if g.at_view(i) is .Some(x) && x.as_str() is .Some(n) { groups.push(std.text.lower(n)) } }
+    }
+    if in_list(s.admins, mail, groups) { return .Ok(Person { name: mail, admin: true }) }
+    if in_list(s.viewers, mail, groups) { return .Ok(Person { name: mail, admin: false }) }
+    no("This account may not come in here.", "$mail: not on the list")
+}
+
+test "addresses that may carry a secret" {
+    for good in ["https://login.example.com/x", "http://127.0.0.1:9000", "http://localhost/a", "http://[::1]:80/"] { assert safe_address(good) }
+    for bad in ["", "http://192.168.0.5:8901", "http://127.0.0.1.evil.com", "http://localhost@evil.com", "http://localhostx", "ftp://a", "https://", "javascript:x", "https://a b"] { assert !safe_address(bad) }
+}
+
+test "who is on the list" {
+    let l = listed(" Anna@Firm.lv , group:KI Admins,")
+    assert l == ["anna@firm.lv", "group:ki admins"].to_vec()
+    assert in_list(l, "anna@firm.lv", [])
+    assert in_list(l, "b@firm.lv", ["ki admins"])
+    assert !in_list(l, "b@firm.lv", ["group:ki admins", "ki"])
+    assert !in_list(l, "group:ki admins", [])
+    assert in_list(["*"], "x@y", [])
+}

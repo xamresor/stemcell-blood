@@ -1,0 +1,91 @@
+/// The people who were let in on the admin page: names, rights and the SHA-256 of their keys. The file is always replaced
+/// as a whole, so a reader sees the old list or the new one.
+namespace office
+
+@derive(std.Json)
+pub struct Key {
+    pub name: str
+    pub sha256: str
+    /// `["*"]` = everything, for a server that has projects.
+    pub projects: Vec<str> = []
+    pub write: bool = false
+    /// May open the admin pages.
+    pub admin: bool = false
+    pub made: str = ""
+    pub by: str = ""
+    /// The last day the key works, `2027-03-31`; empty = no end.
+    pub until: str = ""
+    pub off: bool = false
+}
+
+@derive(std.Json)
+pub struct Ring {
+    pub keys: Vec<Key> = []
+    /// Names from the owner's own file that were switched off here.
+    pub blocked: Vec<str> = []
+}
+
+pub fn ring_path(folder: str) -> str { "$folder/keys.json" }
+
+/// A file that is not there is an empty ring. One that cannot be read is an error and never an empty ring: a key that was
+/// switched off must not come back that way.
+pub fn read_ring(folder: str) -> Ring needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let p = ring_path(folder)
+    if (try std.sys.Fs.stat(p)) is .Err(e) { if e.kind is .NotFound { return Ring {} } }
+    std.json.decode<Ring>(std.sys.Fs.read(p)?.to_str()?)?
+}
+
+pub fn save_ring(folder: str, r: Ring) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = ring_path(folder)
+    let fresh = "$p.new"
+    let _ = try std.sys.Fs.remove(fresh)
+    let fd = std.sys.Fs.open(fresh, .CreateNew)?
+    let w: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, std.json.encode(r))?; std.sys.Fs.sync(fd, .Ordered)? }
+    std.sys.Fs.close(move fd)?
+    w?
+    std.sys.Fs.rename(fresh, p)?
+}
+
+/// Changes when the file does.
+pub fn ring_stamp(folder: str) -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(ring_path(folder))) { .Ok(s) => "${s.modified.ns}:${s.len}", .Err(e) => "${e.kind}" }
+}
+
+pub fn good_key_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 { return false }
+    let b: [u8] = name
+    for c in b { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { return false } }
+    true
+}
+
+/// `2027-03-31`, or nothing.
+pub fn good_day(d: str) -> bool { d.is_empty() || (try std.time.parse_rfc3339("${d}T00:00:00Z")) is .Ok(_) }
+
+pub fn Key.works(k: Key, today: str) -> bool { !k.off && (k.until.is_empty() || today <= k.until) }
+
+/// A new key: 32 random bytes as text. Only its sum is kept.
+pub fn new_secret() -> Option<str> needs { std.sys.Random } {
+    match (try std.sys.Random.bytes(32)) { .Ok(b) => .Some(std.enc.hex_str(b)), .Err(_) => .None }
+}
+
+/// The place of the key, compared in constant time over the whole list.
+pub fn find_key(keys: [Key], secret: str) -> Option<u64> {
+    let given = sha(secret)
+    let hit: Option<u64> = .None
+    for i in 0..keys.len() { if std.crypto.ct_eq(keys[i].sha256, given) { hit = .Some(i) } }
+    hit
+}
+
+test "names, days and ends" {
+    assert good_key_name("anna.k-2")
+    for bad in ["", "a b", "a/b", "<b>", "ā"] { assert !good_key_name(bad) }
+    assert good_day("2027-03-31") && good_day("")
+    assert !good_day("2027-02-31") && !good_day("soon")
+    let k = Key { name: "a", sha256: sha("s"), until: "2027-03-31" }
+    assert k.works("2027-03-31") && !k.works("2027-04-01")
+    let list = [k]
+    assert find_key(list, "s") is .Some(0)
+    assert find_key(list, "t") is .None
+    list[0].off = true
+    assert !list[0].works("2027-01-01")
+}

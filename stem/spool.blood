@@ -1,0 +1,342 @@
+/// The queue of Stem Cell (medium/src/spool.ts) over the same SQLite file, schema 2. A wire: queue, lease, dedupe,
+/// retry, bury, and no opinion about what it carries.
+namespace stem
+
+pub const SCHEMA: i64 = 2
+
+pub struct Wire {
+    pub idem_key: str,
+    pub kind: str,
+    pub body: str,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Claimed {
+    pub seq: i64,
+    pub to_cell: str,
+    pub body: str,
+    pub attempts: i64,
+}
+
+@derive(sql.Row)
+priv struct Candidate {
+    priv seq: i64,
+    priv to_cell: str,
+    priv body: str,
+    priv attempts: i64,
+    priv status: str,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Untaken {
+    pub kind: str,
+    pub idem_key: str,
+    pub since_ms: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Lying {
+    pub seq: i64,
+    pub kind: str,
+    pub idem_key: str,
+    pub created_ms: i64,
+    pub attempts: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Waiting {
+    pub count: i64,
+    pub next_ms: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct Held {
+    priv attempts: i64,
+    priv status: str,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Output {
+    pub seq: i64,
+    pub body: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Retry,
+    Dead,
+    Stale,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pruned {
+    pub messages: i64,
+    pub outputs: i64,
+}
+
+/// The file was written by a newer release: refuse it, never guess.
+@derive(Copy, Show)
+pub struct NewerSchema {
+    pub found: i64,
+    pub known: i64,
+}
+
+@derive(Copy)
+pub struct Spool {
+    pub base_retry_ms: i64 = 1000,
+    pub max_attempts: i64 = 5,
+    /// an expired lease means the holder died mid-run, and any copy may take the message
+    pub lease_ms: i64 = 120_000,
+}
+
+// ── schema ──
+
+priv const V1: [str; 5] = [
+    "CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, to_cell TEXT NOT NULL, idem_key TEXT NOT NULL, type TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS dedupe ON messages(to_cell, idem_key)",
+    "CREATE INDEX IF NOT EXISTS claim ON messages(to_cell, status, next_retry_at)",
+    "CREATE TABLE IF NOT EXISTS outputs (seq INTEGER PRIMARY KEY AUTOINCREMENT, from_cell TEXT NOT NULL, type TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS clock_watermark (id INTEGER PRIMARY KEY CHECK (id = 1), seen_at INTEGER NOT NULL)",
+]
+
+pub fn migrate() needs { sql.Db } fails { sql.Error, NewerSchema } {
+    let found = sql"PRAGMA user_version".scalar<i64>()?
+    if found > SCHEMA { fail NewerSchema { found, known: SCHEMA } }
+    if found == SCHEMA { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // asked again with the store in hand: another process may have taken this step meanwhile
+        let now_at = tx.scalar<i64>(sql"PRAGMA user_version")?
+        if now_at < 1 {
+            for ddl in V1 { let _ = tx.exec(sql.unsafe_raw(ddl))? }
+        }
+        if now_at < 2 {
+            let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS pause (id INTEGER PRIMARY KEY CHECK (id = 1), until_ms INTEGER NOT NULL, why TEXT NOT NULL)")?
+            let _ = tx.exec(sql"PRAGMA user_version = 2")?
+        }
+    })?
+}
+
+// ── the clock that steps back ──
+
+priv const TOLERANCE_MS: i64 = 1000
+
+/// A wall clock may step backwards, and then no stored deadline would ever come. Pull the deadlines back by the same
+/// amount. Called inside the transaction that compares them.
+priv fn heal_clock(tx: sql.Tx, now: i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(seen) = tx.scalar_opt<i64>(sql"SELECT seen_at FROM clock_watermark WHERE id = 1")? else {
+        let _ = tx.exec(sql"INSERT INTO clock_watermark (id, seen_at) VALUES (1, $now)")?
+        return
+    }
+    let delta = seen - now
+    if delta <= TOLERANCE_MS {
+        if -delta >= TOLERANCE_MS { let _ = tx.exec(sql"UPDATE clock_watermark SET seen_at = $now WHERE id = 1")? }
+        return
+    }
+    let _ = tx.exec(sql"UPDATE messages SET lease_until = lease_until - $delta WHERE lease_until > $now")?
+    let _ = tx.exec(sql"UPDATE messages SET next_retry_at = next_retry_at - $delta WHERE next_retry_at > $now")?
+    let _ = tx.exec(sql"UPDATE pause SET until_ms = until_ms - $delta WHERE until_ms > $now")?
+    let _ = tx.exec(sql"UPDATE clock_watermark SET seen_at = $now WHERE id = 1")?
+}
+
+/// In the queue and due, or claimed by somebody whose lease has run out.
+priv fn claimable(now: i64) -> sql.Query {
+    sql"((status IN ('pending', 'waiting') AND next_retry_at <= $now) OR (status = 'processing' AND lease_until <= $now))"
+}
+
+// ── pause ──
+
+pub fn Spool.pause(s: Spool, until_ms: i64, why: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO pause (id, until_ms, why) VALUES (1, $until_ms, $why)".exec()?
+}
+
+pub fn Spool.resume(s: Spool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM pause".exec()?
+}
+
+pub fn Spool.paused(s: Spool) -> Option<str> needs { sql.Db, Now } fails { sql.Error } {
+    let now = Now.ms()
+    sql"SELECT why FROM pause WHERE until_ms > $now".scalar_opt<str>()?
+}
+
+// ── putting in and looking ──
+
+/// False: the message is known already, whenever it is due.
+pub fn Spool.enqueue(s: Spool, to_cell: str, msg: Wire, after_ms: i64) -> bool needs { sql.Db, Now } fails { sql.Error } {
+    let now = Now.ms()
+    let status = if after_ms > 0 { "waiting" } else { "pending" }
+    let due: i64 = if after_ms > 0 { now + after_ms } else { 0 }
+    let n = sql"INSERT OR IGNORE INTO messages (to_cell, idem_key, type, body, created_at, status, next_retry_at) VALUES ($to_cell, ${msg.idem_key}, ${msg.kind}, ${msg.body}, $now, $status, $due)".exec()?
+    n > 0
+}
+
+pub fn Spool.is_duplicate(s: Spool, to_cell: str, idem_key: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 1 FROM messages WHERE to_cell = $to_cell AND idem_key = $idem_key".scalar_opt<i64>()?.is_some()
+}
+
+pub fn Spool.at_work(s: Spool) -> Vec<str> needs { sql.Db, Now } fails { sql.Error } {
+    let now = Now.ms()
+    names(sql"SELECT DISTINCT to_cell AS name FROM messages WHERE status = 'processing' AND lease_until > $now")?
+}
+
+pub fn Spool.holding(s: Spool) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    names(sql"SELECT DISTINCT to_cell AS name FROM messages WHERE status IN ('pending', 'waiting', 'processing') ORDER BY to_cell")?
+}
+
+pub fn Spool.owed(s: Spool) -> Vec<Claimed> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq, to_cell, body, attempts FROM messages WHERE status IN ('pending', 'waiting', 'processing') ORDER BY seq".query_as<Claimed>()?
+}
+
+pub fn Spool.untaken(s: Spool, cell: str) -> Option<Untaken> needs { sql.Db, Now } fails { sql.Error } {
+    if s.paused()?.is_some() || s.at_work()?.contains(cell) { return .None }
+    let due = claimable(Now.ms())
+    sql"SELECT type AS kind, idem_key, CASE status WHEN 'processing' THEN lease_until ELSE MAX(created_at, next_retry_at) END AS since_ms FROM messages WHERE to_cell = $cell AND $due ORDER BY since_ms, seq LIMIT 1".query_opt<Untaken>()?
+}
+
+/// When the next message comes due by itself: an alarm clock for a worker that sleeps.
+pub fn Spool.next_due_ms(s: Spool) -> Option<i64> needs { sql.Db, Now } fails { sql.Error } {
+    let now = Now.ms()
+    if sql"SELECT until_ms FROM pause WHERE until_ms > $now".scalar_opt<i64>()? is .Some(at) { return .Some(at) }
+    sql"SELECT MIN(at) FROM (SELECT next_retry_at AS at FROM messages WHERE status IN ('pending', 'waiting') AND next_retry_at > $now UNION ALL SELECT lease_until FROM messages WHERE status = 'processing' AND lease_until > $now)".scalar_opt<i64>()?
+}
+
+/// The cells that have something to do right now.
+pub fn Spool.ready(s: Spool) -> Vec<str> needs { sql.Db, Now } fails { sql.Error } {
+    let now = Now.ms()
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<str> {
+        heal_clock(tx, now)?
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM pause WHERE until_ms > $now")?.is_some() {
+            []
+        } else {
+            let due = claimable(now)
+            tx.query_as<Name>(sql"SELECT DISTINCT to_cell AS name FROM messages WHERE $due")?.map { n => n.name.clone() }
+        }
+    })?
+}
+
+// ── taking and settling ──
+
+/// The next message with a lease on it. A reclaim counts as an attempt, so a message that keeps killing its worker is
+/// buried and does not loop for ever.
+pub fn Spool.claim_next(s: Spool, cell: str, only_key: Option<str>) -> Option<Claimed> needs { sql.Db, Now } fails { sql.Error } {
+    let now = Now.ms()
+    let lease = now + s.lease_ms
+    let max = s.max_attempts
+    sql.tx_write(|mut tx: sql.Tx| -> Option<Claimed> {
+        heal_clock(tx, now)?
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM pause WHERE until_ms > $now")?.is_some() {
+            .None
+        } else {
+            let got: Option<Claimed> = .None
+            while true {
+                let due = claimable(now)
+                let found = match only_key {
+                    .Some(key) => tx.query_opt<Candidate>(sql"SELECT seq, to_cell, body, attempts, status FROM messages WHERE to_cell = $cell AND idem_key = $key AND $due ORDER BY seq LIMIT 1")?
+                    .None => tx.query_opt<Candidate>(sql"SELECT seq, to_cell, body, attempts, status FROM messages WHERE to_cell = $cell AND $due ORDER BY seq LIMIT 1")?
+                }
+                let .Some(row) = found else { break }
+                let seq = row.seq
+                let reclaim = row.status == "processing"
+                let attempts = if reclaim { row.attempts + 1 } else { row.attempts }
+                if reclaim && attempts >= max {
+                    let _ = tx.exec(sql"UPDATE messages SET status = 'dead', attempts = $attempts WHERE seq = $seq")?
+                    continue
+                }
+                let _ = tx.exec(sql"UPDATE messages SET status = 'processing', attempts = $attempts, lease_until = $lease WHERE seq = $seq")?
+                got = .Some(Claimed { seq, to_cell: row.to_cell.clone(), body: row.body.clone(), attempts })
+                break
+            }
+            got
+        }
+    })?
+}
+
+/// THE FENCE: `attempts` is what the claimer was handed, and a reclaim moves it. False: somebody else owns it now.
+pub fn Spool.complete(s: Spool, seq: i64, attempts: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE messages SET status = 'done' WHERE seq = $seq AND attempts = $attempts AND status = 'processing'".exec()? > 0
+}
+
+pub fn Spool.fail_one(s: Spool, seq: i64, attempts: i64) -> Verdict needs { sql.Db, Now } fails { sql.Error } {
+    let held = sql"SELECT attempts, status FROM messages WHERE seq = $seq".query_one<Held>()?
+    if held.attempts != attempts || held.status != "processing" { return .Stale }
+    let next = attempts + 1
+    if next >= s.max_attempts {
+        let _ = sql"UPDATE messages SET status = 'dead', attempts = $next WHERE seq = $seq".exec()?
+        return .Dead
+    }
+    let delay = s.base_retry_ms << (next - 1)
+    let at = Now.ms() + delay
+    let _ = sql"UPDATE messages SET status = 'pending', attempts = $next, next_retry_at = $at WHERE seq = $seq".exec()?
+    .Retry
+}
+
+pub fn Spool.renew(s: Spool, seq: i64, attempts: i64) -> bool needs { sql.Db, Now } fails { sql.Error } {
+    let until = Now.ms() + s.lease_ms
+    sql"UPDATE messages SET lease_until = $until WHERE seq = $seq AND attempts = $attempts AND status = 'processing'".exec()? > 0
+}
+
+/// Not now, and that is no failure.
+pub fn Spool.put_off(s: Spool, seq: i64, attempts: i64, delay_ms: i64) -> bool needs { sql.Db, Now } fails { sql.Error } {
+    let at = Now.ms() + delay_ms
+    sql"UPDATE messages SET status = 'pending', next_retry_at = $at WHERE seq = $seq AND attempts = $attempts AND status = 'processing'".exec()? > 0
+}
+
+pub fn Spool.bury(s: Spool, seq: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE messages SET status = 'dead' WHERE seq = $seq AND status <> 'done'".exec()?
+}
+
+// ── counting and tidying ──
+
+pub fn Spool.depth(s: Spool, cell: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM messages WHERE to_cell = $cell AND status IN ('pending','processing')".scalar<i64>()?
+}
+
+pub fn Spool.waiting(s: Spool, cell: str) -> Waiting needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) AS count, MIN(next_retry_at) AS next_ms FROM messages WHERE to_cell = $cell AND status = 'waiting'".query_one<Waiting>()?
+}
+
+pub fn Spool.dead_count(s: Spool, cell: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM messages WHERE to_cell = $cell AND status = 'dead'".scalar<i64>()?
+}
+
+pub fn Spool.lying(s: Spool, cell: str) -> Vec<Lying> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq, type AS kind, idem_key, created_at AS created_ms, attempts FROM messages WHERE to_cell = $cell AND status = 'pending' ORDER BY seq".query_as<Lying>()?
+}
+
+pub fn Spool.drop_these(s: Spool, cell: str, seqs: [i64]) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<i64> {
+        let dropped: Vec<i64> = []
+        for seq in seqs {
+            if tx.exec(sql"UPDATE messages SET status = 'dropped' WHERE seq = $seq AND to_cell = $cell AND status = 'pending'")? > 0 { dropped.push(seq) }
+        }
+        dropped
+    })?
+}
+
+pub fn Spool.record_output(s: Spool, from_cell: str, msg: Wire) needs { sql.Db, Now } fails { sql.Error } {
+    let now = Now.ms()
+    let _ = sql"INSERT INTO outputs (from_cell, type, body, created_at) VALUES ($from_cell, ${msg.kind}, ${msg.body}, $now)".exec()?
+}
+
+pub fn Spool.last_output_seq(s: Spool, from_cell: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COALESCE(MAX(seq), 0) FROM outputs WHERE from_cell = $from_cell".scalar<i64>()?
+}
+
+pub fn Spool.outputs_since(s: Spool, from_cell: str, since: i64) -> Vec<Output> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq, body FROM outputs WHERE from_cell = $from_cell AND seq > $since ORDER BY seq LIMIT 100".query_as<Output>()?
+}
+
+/// Forget settled history. What is owed, and what is dead, never ages out by the clock.
+pub fn Spool.prune(s: Spool, cutoff_ms: i64) -> Pruned needs { sql.Db } fails { sql.Error } {
+    let messages = sql"DELETE FROM messages WHERE status IN ('done', 'dropped') AND created_at < $cutoff_ms".exec()?
+    let outputs = sql"DELETE FROM outputs WHERE created_at < $cutoff_ms".exec()?
+    Pruned { messages, outputs }
+}
+
+@derive(sql.Row)
+priv struct Name {
+    priv name: str,
+}
+
+priv fn names(q: sql.Query) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    q.query_as<Name>()?.map { n => n.name.clone() }
+}

@@ -1,0 +1,82 @@
+/// The panel of a Stem Cell: how the workers are doing, what waits, what died, what was spent, and who pressed what.
+///   panel OUT STATE        the pages on 127.0.0.1:8898 (PANEL_PORT); OUT is the folder with bus.sqlite, STATE its own folder
+///   panel key NAME STATE   the first key that may change things, printed once
+/// PANEL_LOOK_ONLY=true: nothing can be changed, whatever the key. PANEL_SSO_ISSUER and the others (README.md): sign-in with the
+/// company account; PANEL_LOCAL_LOGIN=off: with nothing else.
+namespace panel
+
+priv const DAYS: i64 = 90
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, stem.Now.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.HostLookup.Cached(60_000_000_000) } {
+        let a = std.os.args()
+        let said: str = if a.len() == 3 && a[0] == "key" { first(a[1], a[2]) } else if a.len() == 2 { serve(a[0], a[1]) } else { "panel: usage: panel OUT STATE | panel key NAME STATE" }
+        if said.starts_with("panel: ") { std.sys.Stdio.write_err_bytes("$said\n")?; return 1 }
+        if !said.is_empty() { std.sys.Stdio.write_out("$said\n")? }
+    }
+    0
+}
+
+priv fn first(name: str, folder: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !office.good_key_name(name) { return "panel: a name has letters, digits, dots and dashes" }
+    let .Some(secret) = office.new_secret() else { return "panel: no random numbers" }
+    try {
+        let r = office.read_ring(folder)?
+        for k in r.keys { if k.name == name { return "panel: there is a key named $name" } }
+        r.keys.push(office.Key { name: name.clone(), sha256: office.sha(secret), admin: true, made: office.now_text()[0..10].clone(), by: "the command line" })
+        office.save_ring(folder, r)?
+    } catch { std.sys.IoError { kind, .. } => return "panel: $folder/keys.json: $kind", std.json.Bad { .. } | std.Malformed { .. } => return "panel: $folder/keys.json cannot be read" }
+    secret
+}
+
+priv fn serve(out: str, folder: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, stem.Now, tls.Tls, crypto.Crypto, http.HostLookup }
+{
+    let files = Files { dir: out.clone(), look_only: (std.sys.Env.var_non_empty("PANEL_LOOK_ONLY") ?? "false") == "true" }
+    if !there(files.bus()) { return "panel: there is no ${files.bus()}" }
+    let asked: Option<i64> = try std.num.parse_i64(std.sys.Env.var_non_empty("PANEL_PORT") ?? "8898")
+    let port = asked ?? 0
+    if port < 1 || port > 65_535 { return "panel: PANEL_PORT is a number of a port" }
+    let why: str = try {
+        let room = std.sync.Shared.new_mutex(Room { ring: office.Ring {}, stamp: "", shut: false, folder: folder.clone(), hall: office.Hall.new(), book: office.Book.open(folder, DAYS)? })
+        defer { std.sync.Shared.release_mutex(move room) }
+        let open_ = office.Doors.read("PANEL", "/panel/sso")
+        let ways = open_.about()
+        let doors = std.sync.Shared.new_mutex(move open_)
+        defer { std.sync.Shared.release_mutex(move doors) }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 32 }, workers: 4 })?
+        defer pool.release()
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: port.to_u16(), config: http.Config { max_body: 100_000 } })?
+        defer handle.release()
+        let _ = try std.sys.Stdio.write_err_bytes("panel: http://127.0.0.1:$port/, ${files.bus()}${if files.look_only { ", look only" } else { "" }}, $ways\n")
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }) } { provide { http.SseHub.None, Pages(files, room, doors) } {
+            scope {
+                let hands = fork { pool.run() }
+                let r: Result<(), str> = provide { http.WorkerLane.FromPool(pool) } {
+                    provide { Door, http.Ticker.None, http.PipeLane.None } {
+                        try { bound.run_on_signals(signals)?; .Ok(()) } catch { std.sys.IoError { kind, .. } => .Err("$kind"), _ => .Err("two routes are the same") }
+                    }
+                }
+                pool.close()
+                hands.join_ok()
+                match r { .Ok(_) => "", .Err(w) => "panel: $w" }
+            }
+        } }
+    } catch { std.sys.IoError { kind, path } => "panel: $kind $path", http.WorkerLimitExceeded { .. } => "panel: too many threads" }
+    why
+}
+
+priv layer Door: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", 20, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/panel/sso", 40, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/panel/sso/callback", 41, http.BodyPlan.Worker {})?
+        let looks = ["/panel", "/style.css", "/login", "/messages", "/message", "/steps", "/money", "/keys", "/journal", "/journal.csv"]
+        for i in 0..looks.len() { b.add_with_plan(.Get, if i == 0 { "/panel" } else { "/panel${looks[i]}" }, (i + 1).to_u32(), http.BodyPlan.Worker {})? }
+        let acts = ["/login", "/logout", "/pause", "/go", "/again", "/drop", "/keys", "/keys/switch"]
+        for i in 0..acts.len() { b.add_with_plan(.Post, "/panel${acts[i]}", (i + 21).to_u32(), http.BodyPlan.Worker {})? }
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(http.Response.status(meta.match_status)) }
+}

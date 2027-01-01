@@ -1,0 +1,433 @@
+namespace panel
+
+priv const HOME: str = "/panel"
+priv const NAME: str = "Stem Cell"
+priv const ROWS: i64 = 100
+priv const HOUR: i64 = 3_600_000
+
+/// Everything the threads share, under one lock: the keys, who is in, the journal of the panel itself.
+pub struct Room { ring: office.Ring, stamp: str, shut: bool, folder: str, hall: office.Hall, book: office.Book }
+
+priv fn Room.refresh(mut r: Room) needs { std.sys.Fs } {
+    let now = office.ring_stamp(r.folder)
+    if now == r.stamp { return }
+    r.stamp = now
+    match (try { office.read_ring(r.folder)? } catch { std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => { r.shut = true; return } }) { x => { r.ring = x; r.shut = false } }
+}
+
+/// The key as it is now: a session ends with its key.
+priv fn Room.key_of(mut r: Room, name: str) -> Option<office.Key> needs { std.sys.Fs, std.sys.Clock } {
+    r.refresh()
+    if r.shut { return .None }
+    let today = office.now_text()[0..10].clone()
+    for k in r.ring.keys { if k.name == name && k.works(today) { return .Some(k.clone()) } }
+    .None
+}
+
+priv fn Room.note(mut r: Room, who: str, act: str, about: str, ok: bool, note: str) needs { std.sys.Fs, std.sys.Clock } {
+    r.book.write(office.Entry { n: 0, at: "", prev: "", who: who.clone(), act: act.clone(), about: about.clone(), ok, note: note.clone() })
+}
+
+priv struct Visit { who: str, form: str, may: bool, look_only: bool, sso: bool }
+
+priv fn tabs() -> Vec<office.Tab> {
+    [office.Tab { path: HOME, name: "Overview" }, office.Tab { path: "/panel/messages", name: "Messages" }, office.Tab { path: "/panel/steps", name: "Steps" }, office.Tab { path: "/panel/money", name: "Money" },
+        office.Tab { path: "/panel/keys", name: "People and keys" }, office.Tab { path: "/panel/journal", name: "Journal" }]
+}
+
+priv fn show(v: Visit, path: str, title: str, move body: html.Html) -> http.Response {
+    office.guarded(http.Response.html(200, office.page(title, NAME, tabs(), path, "/panel/logout", v.who, v.form, move body)))
+}
+
+priv fn sorry(code: u16, v: Visit, why: str) -> http.Response {
+    office.guarded(http.Response.html(code, office.page("Not done", NAME, tabs(), "", "/panel/logout", v.who, v.form, office.note(why, true))))
+}
+
+priv fn pairs_of(raw: [u8]) -> Vec<(str, str)> { match (try std.text.from_utf8(raw.to_vec())) { .Ok(t) => http.Form.parse(t), .Err(_) => [] } }
+priv fn number(s: str) -> i64 { let got: Option<i64> = try std.num.parse_i64(s); let n = got ?? 0; if n < 0 { 0 } else { n } }
+
+priv fn when(ms: i64) -> str { if ms <= 0 { "" } else { office.short_time(std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })) } }
+priv fn usd(x: f64) -> str { "$$${std.text.fmt_f64_fixed(x, 2)}" }
+/// At most `n` bytes, never half a letter.
+priv fn short(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let i = n
+    while i > 0 && !s.is_char_boundary(i) { i -= 1 }
+    "${s[0..i]}…"
+}
+
+pub layer Pages(files: Files, room: std.sync.Shared<std.sync.Mutex<Room>>, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, stem.Now, http.Client, crypto.Crypto } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(answer(files, room, doors, meta.route_id, req)) }
+}
+
+priv fn answer(files: Files, room: std.sync.Shared<std.sync.Mutex<Room>>, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>, route: u32, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, stem.Now, http.Client, crypto.Crypto } {
+    if route == 20 { return office.goto(HOME) }
+    if route == 2 { return http.Response.text(200, office.STYLE.clone()).with_content_type("text/css; charset=utf-8").with_header("Cache-Control", "max-age=300").with_header("X-Content-Type-Options", "nosniff") }
+    if route == 3 { return office.sso_sorry(doors, NAME, HOME, 200, "") }
+    if route == 21 { return sign_in(room, doors, req) }
+    if route == 40 { return office.sso_start(doors, NAME, HOME) }
+    if route == 41 { return came_back(room, doors, req) }
+    let cookies = req.header("Cookie") ?? ""
+    let seat: Option<office.Seat> = std.sync.Shared.with_mutex(room) { mut r => {
+        let at = r.hall.who(cookies)
+        // the rights of a key are looked up each time, those of a company account are of its sign-in
+        match at { .Some(x) => if x.sso { .Some(x) } else { match r.key_of(x.who) { .Some(k) => .Some(office.Seat { who: x.who.clone(), form: x.form.clone(), sso: false, admin: k.admin }), .None => .None } }, .None => .None }
+    } }
+    let .Some(at) = seat else { return office.goto("/panel/login") }
+    let admin = at.admin
+    let v = Visit { who: at.who.clone(), form: at.form.clone(), may: admin && !files.look_only, look_only: files.look_only, sso: at.sso }
+    let sent = pairs_of(req.body_bytes())
+    let a = pairs_of(req.query())
+    if route > 21 {
+        if !std.crypto.ct_eq(office.field(sent, "form"), v.form) { return office.guarded(http.Response.text(403, "this form did not come from the panel: open the page again")) }
+        if route == 22 {
+            std.sync.Shared.with_mutex(room) { mut r => { r.hall.leave(cookies); r.note(v.who, "logout", "", true, "") } }
+            return office.goto("/panel/login").with_header("Set-Cookie", office.cookie_of("gone", HOME, false, 0))
+        }
+        if !admin { return sorry(403, v, "Your key may only look.") }
+        if v.look_only && route < 27 { return sorry(403, v, "This panel was started to look only (PANEL_LOOK_ONLY).") }
+    }
+    try {
+        match route {
+            4 => provide { Look(files.bus()) } { known("bus.sqlite", 2)?; messages(v, a)? }
+            5 => {
+                let seq = number(office.field(a, "seq"))
+                if admin { std.sync.Shared.with_mutex(room) { mut r => r.note(v.who, "message.read", "#$seq", true, "") } }
+                provide { Look(files.bus()) } { known("bus.sqlite", 2)?; message(v, admin, seq)? }
+            }
+            6 => if !there(files.events()) { show(v, "/panel/steps", "Steps", html"<p class=\"muted\">No worker has done anything yet.</p>") } else { provide { Look(files.events()) } { known("events.sqlite", 1)?; steps_page(v, admin, a)? } }
+            7 => if !there(files.budget()) { show(v, "/panel/money", "Money", html"<p class=\"muted\">Nothing was spent yet.</p>") } else { provide { Look(files.budget()) } { known("budget.sqlite", 1)?; money(v)? } }
+            8 => keys_page(room, v, admin, .None, "")
+            9 => journal_page(room, v, a)
+            10 => journal_csv(room, v, a)
+            23 | 24 | 25 | 26 => provide { sql.sqlite.Open(files.bus(), .{ busy_ms: 5000 }) } { known("bus.sqlite", 2)?; sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?; change(files, room, v, route, sent)? }
+            27 => make_key(room, v, sent)
+            28 => switch_key(room, v, sent)
+            _ => overview(files, v)?
+        }
+    } catch {
+        Strange { file, found, known } => sorry(503, v, "$file has version $found and this panel knows $known. It reads nothing and changes nothing there: take the panel of the same release.")
+        e => { let _ = try std.sys.Stdio.write_err_bytes("panel: $e\n"); sorry(503, v, "The files of this Stem Cell did not answer just now. Nothing was changed. Try once more; the reason is in the log of the panel.") }
+    }
+}
+
+priv fn sign_in(room: std.sync.Shared<std.sync.Mutex<Room>>, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !(std.sync.Shared.with_mutex(doors) { mut d => d.local }) { return office.sso_sorry(doors, NAME, HOME, 403, "Sign-in with a key is switched off on this server.") }
+    let key = office.field(pairs_of(req.body_bytes()), "key").trim().clone()
+    let secure = (req.header("X-Forwarded-Proto") ?? "") == "https"
+    let got: Option<str> = std.sync.Shared.with_mutex(room) { mut r => {
+        r.refresh()
+        let name = ""
+        if !r.shut { if office.find_key(r.ring.keys, key) is .Some(i) { if r.ring.keys[i].works(office.now_text()[0..10]) { name = r.ring.keys[i].name.clone() } } }
+        if name.is_empty() {
+            if !r.hall.full() { r.hall.wrong_key(); r.note("?", "login", "", false, "unknown key") }
+            Option<str>.None
+        } else { r.note(name, "login", "", true, ""); r.hall.enter(name) }
+    } }
+    match got {
+        .Some(id) => office.goto(HOME).with_header("Set-Cookie", office.cookie_of(id, HOME, secure, 12 * 3600))
+        .None => office.sso_sorry(doors, NAME, HOME, 401, "This key does not open the panel.")
+    }
+}
+
+priv fn came_back(room: std.sync.Shared<std.sync.Mutex<Room>>, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } {
+    let secure = (req.header("X-Forwarded-Proto") ?? "") == "https"
+    match office.sso_back(doors, req.header("Cookie") ?? "", pairs_of(req.query())) {
+        .Ok(p) => {
+            let id = std.sync.Shared.with_mutex(room) { mut r => { r.note(p.name, "login", "", true, if p.admin { "company account" } else { "company account, looks only" }); r.hall.welcome(p) } }
+            match id { .Some(x) => office.sso_welcome(doors, NAME, HOME, office.cookie_of(x, HOME, secure, 12 * 3600)), .None => office.sso_sorry(doors, NAME, HOME, 503, "The server has no random numbers just now.") }
+        }
+        .Err(x) => {
+            std.sync.Shared.with_mutex(room) { mut r => if !r.hall.full() { r.hall.wrong_key(); r.note("?", "login", "", false, "company account: ${short(x.note, 200)}") } }
+            office.sso_sorry(doors, NAME, HOME, 403, x.page)
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------- overview
+
+priv fn overview(files: Files, v: Visit) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, stem.Now } fails { sql.Error, Strange } {
+    let now = stem.Now.ms()
+    let day = now - 24 * HOUR
+    let (all, stopped) = provide { Look(files.bus()) } { known("bus.sqlite", 2)?; (workers(now, day)?, stop(now)?) }
+    let from = std.time.format_rfc3339(std.time.Timestamp { ns: day * 1_000_000 })
+    let beats: Vec<Pulse> = if there(files.events()) { provide { Look(files.events()) } { known("events.sqlite", 1)?; pulse(from)? } } else { [] }
+    let cost: f64 = if there(files.budget()) { provide { Look(files.budget()) } { known("budget.sqlite", 1)?; let s: f64 = 0.0; for x in spent(false, day)? { s += x.usd + x.guessed }; s } } else { 0.0 }
+    let due: i64 = 0
+    let later: i64 = 0
+    let held: i64 = 0
+    let dead: i64 = 0
+    let done: i64 = 0
+    let bad: i64 = 0
+    for w in all { due += w.due; later += w.later; held += w.held; dead += w.dead; done += w.done }
+    for b in beats { bad += b.bad }
+    let tiles: Vec<html.Html> = [office.tile("Waiting now", "$due"), office.tile("For later", "$later"), office.tile("In hand", "$held"), office.tile("Gave up", "$dead"),
+        office.tile("Done, 24 hours", "$done"), office.tile("Failed steps, 24 hours", "$bad"), office.tile("Spent, 24 hours", usd(cost)), office.tile("Workers", "${all.len()}")]
+    let rows: Vec<html.Html> = []
+    for w in all {
+        let last = ""
+        let steps_: i64 = 0
+        let fails_: i64 = 0
+        for b in beats { if b.cell == w.name { last = office.short_time(b.last); steps_ = b.steps; fails_ = b.bad } }
+        let name = w.name.clone()
+        let here = "/panel/messages?cell=${enc(name)}"
+        let dead_ = if w.dead > 0 { let h = "$here&state=dead"; html"<a class=\"bad\" href=\"$h\">${w.dead}</a>" } else { html"0" }
+        let fails2 = if fails_ > 0 { let h = "/panel/steps?cell=${enc(name)}&end=failed"; html"<a class=\"bad\" href=\"$h\">$fails_</a>" } else { html"0" }
+        let lost = if w.lost > 0 { html" <span class=\"bad\">(${w.lost} left in the middle)</span>" } else { html"" }
+        rows.push(html"<tr><td class=\"t\"><a href=\"$here\">$name</a></td><td class=\"n\">${w.due}</td><td class=\"n\">${w.later}</td><td class=\"n\">${w.held}$lost</td><td class=\"n\">$dead_</td><td class=\"n\">${w.done}</td><td class=\"n\">$steps_</td><td class=\"n\">$fails2</td><td class=\"t\">$last</td></tr>")
+    }
+    let form = v.form.clone()
+    let pause = match stopped {
+        .Some(s) => {
+            let go = if v.may { html"<form method=\"post\" action=\"/panel/go\"><input type=\"hidden\" name=\"form\" value=\"$form\"><button class=\"main\">Go on now</button></form>" } else { html"" }
+            html"<div class=\"note bad\" role=\"status\"><p>The workers take nothing new until ${when(s.until_ms)} UTC. Reason: ${s.why}</p>$go</div>"
+        }
+        .None => html""
+    }
+    let ask = if v.may && stopped.is_none() { html"<h2>Stop taking new work</h2><p class=\"muted\">What is in hand is finished. Messages wait in the queue and none is lost.</p><form class=\"row\" method=\"post\" action=\"/panel/pause\"><input type=\"hidden\" name=\"form\" value=\"$form\"><label>For<select name=\"hours\"><option value=\"1\">an hour</option><option value=\"8\">8 hours</option><option value=\"24\">a day</option><option value=\"168\">a week</option></select></label><label>Reason<input name=\"why\" required maxlength=\"200\"></label><button class=\"stop\">Stop</button></form>" } else { html"" }
+    show(v, HOME, "Overview", html"$pause<dl class=\"tiles\">$tiles</dl><h2>Workers</h2><div class=\"scroll\"><table><thead><tr><th>Worker</th><th class=\"n\">Waiting</th><th class=\"n\">Later</th><th class=\"n\">In hand</th><th class=\"n\">Gave up</th><th class=\"n\">Done, 24 h</th><th class=\"n\">Steps, 24 h</th><th class=\"n\">Failed</th><th>Last step, UTC</th></tr></thead><tbody>$rows</tbody></table></div>$ask")
+}
+
+priv fn enc(s: str) -> str { let out = ""; std.url.encode_component(mut out, s); out }
+
+priv fn pick(name: str, label: str, all: [str], now: str) -> html.Html {
+    let o: Vec<html.Html> = []
+    for x in all { let t = x.clone(); o.push(if x == now { html"<option selected>$t</option>" } else { html"<option>$t</option>" }) }
+    html"<label>$label<select name=\"$name\"><option value=\"\">all</option>$o</select></label>"
+}
+
+// -------------------------------------------------------------------------------- messages
+
+priv fn say_state(m: Letter) -> str { if m.status == "dead" { "gave up" } else if m.status == "processing" { "in hand" } else { m.status.clone() } }
+
+priv fn messages(v: Visit, a: [(str, str)]) -> http.Response needs { sql.Db, stem.Now } fails { sql.Error } {
+    let cell = office.field(a, "cell")
+    let state = office.field(a, "state")
+    let page = std.num.min(std.num.max(number(office.field(a, "page")), 1), 100_000)
+    let names: Vec<str> = []
+    for w in workers(0, 0)? { names.push(w.name.clone()) }
+    names.sort()
+    let got = letters(cell, state, (page - 1) * ROWS, ROWS + 1)?
+    let rows: Vec<html.Html> = []
+    let n: i64 = 0
+    for m in got {
+        n += 1
+        if n > ROWS { break }
+        let h = "/panel/message?seq=${m.seq}"
+        let cls = if m.status == "dead" { "t bad" } else { "t" }
+        let next = if m.status == "pending" || m.status == "waiting" { when(m.next_ms) } else { "" }
+        rows.push(html"<tr><td class=\"n\"><a href=\"$h\">${m.seq}</a></td><td class=\"t\">${m.cell}</td><td class=\"$cls\">${say_state(m)}</td><td class=\"n\">${m.attempts}</td><td class=\"w\">${short(m.key, 90)}</td><td class=\"t\">${m.kind}</td><td class=\"t\">${when(m.created_ms)}</td><td class=\"t\">$next</td></tr>")
+    }
+    let words = "&cell=${enc(cell)}&state=${enc(state)}"
+    let before = if page > 1 { let h = "/panel/messages?page=${page - 1}$words"; html"<a href=\"$h\">Newer</a>" } else { html"" }
+    let after = if got.len().to_i64() > ROWS { let h = "/panel/messages?page=${page + 1}$words"; html"<a href=\"$h\">Older</a>" } else { html"" }
+    let c = pick("cell", "Worker", names, cell)
+    let s = pick("state", "State", STATES, state)
+    let list = if rows.is_empty() { html"<p class=\"muted\">No such messages.</p>" } else { html"<div class=\"scroll\"><table><thead><tr><th class=\"n\">No.</th><th>Worker</th><th>State</th><th class=\"n\">Tries</th><th>Key</th><th>Kind</th><th>Came, UTC</th><th>Next try</th></tr></thead><tbody>$rows</tbody></table></div>" }
+    show(v, "/panel/messages", "Messages", html"<form class=\"row\" method=\"get\" action=\"/panel/messages\">$c$s<button>Show</button></form>$list<div class=\"pages\">$before$after</div>")
+}
+
+priv fn message(v: Visit, admin: bool, seq: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(m) = letter(seq)? else { return sorry(404, v, "There is no message $seq. Old ones that are done are cleared away.") }
+    let form = v.form.clone()
+    let no = "$seq"
+    let again_ = if v.may && m.status == "dead" { html"<form method=\"post\" action=\"/panel/again\"><input type=\"hidden\" name=\"form\" value=\"$form\"><input type=\"hidden\" name=\"seq\" value=\"$no\"><button class=\"main\">Try again</button></form>" } else { html"" }
+    let drop_ = if v.may && (m.status == "dead" || m.status == "pending" || m.status == "waiting") { html"<form method=\"post\" action=\"/panel/drop\"><input type=\"hidden\" name=\"form\" value=\"$form\"><input type=\"hidden\" name=\"seq\" value=\"$no\"><button class=\"stop\">Nobody should do it</button></form>" } else { html"" }
+    let text = if admin { let b = short(body_of(seq)?, 20_000); html"<h2>What is in it</h2><div class=\"scroll\"><pre>$b</pre></div>" } else { html"<p class=\"muted\">What is in it is shown to keys that may change things.</p>" }
+    let tiles: Vec<html.Html> = [office.tile("State", say_state(m)), office.tile("Tries", "${m.attempts}"), office.tile("Came, UTC", when(m.created_ms)), office.tile("Size", "${m.size}")]
+    let runs = "/panel/steps?cell=${enc(m.cell)}"
+    show(v, "/panel/messages", "Message $seq", html"<dl class=\"tiles\">$tiles</dl><p>For <a href=\"$runs\">${m.cell}</a>, ${m.kind}<br><span class=\"muted\">${m.key}</span></p><div class=\"pages\">$again_$drop_</div>$text")
+}
+
+priv fn change(files: Files, room: std.sync.Shared<std.sync.Mutex<Room>>, v: Visit, route: u32, sent: [(str, str)]) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, stem.Now } fails { sql.Error } {
+    let bus = stem.Spool {}
+    let seq = number(office.field(sent, "seq"))
+    let (act, about, done, why, to) = match route {
+        23 => {
+            let hours = std.num.min(std.num.max(number(office.field(sent, "hours")), 1), 168)
+            let why = short(office.field(sent, "why").trim(), 200)
+            if why.is_empty() { return sorry(400, v, "Say why, so that the others know.") }
+            bus.pause(stem.Now.ms() + hours * HOUR, "$why (${v.who})")?
+            ("pause", "$hours h: $why", true, "", HOME.clone())
+        }
+        24 => { bus.resume()?; ("go.on", "", true, "", HOME.clone()) }
+        25 => { let ok = again(seq)?; ("message.again", "#$seq", ok, if ok { "" } else { "it has not given up, so there is nothing to try again" }, "/panel/message?seq=$seq") }
+        _ => { let ok = drop_one(seq)?; ("message.dropped", "#$seq", ok, if ok { "" } else { "it is in hand or settled already" }, "/panel/message?seq=$seq") }
+    }
+    std.sync.Shared.with_mutex(room) { mut r => r.note(v.who, act, about, done, why) }
+    if !done { return sorry(409, v, "Message $seq: $why.") }
+    ring(files.bus())
+    office.goto(to)
+}
+
+// -------------------------------------------------------------------------------- steps
+
+priv fn steps_page(v: Visit, admin: bool, a: [(str, str)]) -> http.Response needs { sql.Db, stem.Now } fails { sql.Error } {
+    let cell = office.field(a, "cell")
+    let end = office.field(a, "end")
+    let run = clean_run(office.field(a, "run"))
+    let given = office.field(a, "day")
+    let day = if office.good_day(given) { given } else { "" }
+    let now = stem.Now.ms()
+    let week = std.time.format_rfc3339(std.time.Timestamp { ns: (now - 7 * 24 * HOUR) * 1_000_000 })
+    let known_end = if ENDS.to_vec().contains(end) { end } else { "" }
+    let names: Vec<str> = []
+    for p in pulse(week)? { if !p.cell.is_empty() { names.push(p.cell.clone()) } }
+    names.sort()
+    let got = steps(cell, known_end, day, run, week, number(office.field(a, "before")), ROWS + 1)?
+    let rows: Vec<html.Html> = []
+    let n: i64 = 0
+    let last: i64 = 0
+    for e in got {
+        n += 1
+        if n > ROWS { break }
+        last = e.seq
+        let s = match (try std.json.decode<Step>(e.body)) { .Ok(x) => x, .Err(_) => Step {} }
+        let word = if s.status.is_empty() { s.code.clone() } else { s.status.clone() }
+        let cls = if s.status == "failed" || s.status == "needs_human" { "t bad" } else { "t" }
+        let kind = match e.kind { .Some(k) => k.clone(), .None => "" }
+        let what = if kind == "run" { "the whole run" } else if s.step.is_empty() { kind.clone() } else { s.step.clone() }
+        let h = "/panel/steps?run=${enc(s.runId)}${if day.is_empty() { "" } else { "&day=$day" }}"
+        let link = if s.runId.is_empty() { html"" } else { html"<a href=\"$h\">run</a>" }
+        let note = if admin { short(s.note, 200) } else { "" }
+        rows.push(html"<tr><td class=\"t\">${office.short_time(e.at)}</td><td class=\"t\">${s.cell}</td><td class=\"t\">$what</td><td class=\"t\">${s.executor}</td><td class=\"n\">${std.text.fmt_f64_fixed(s.ms, 0)}</td><td class=\"$cls\">$word</td><td class=\"w muted\">$note</td><td class=\"t\">$link</td></tr>")
+    }
+    let words = "&cell=${enc(cell)}&end=${enc(known_end)}&day=$day&run=${enc(run)}"
+    let after = if got.len().to_i64() > ROWS { let h = "/panel/steps?before=$last$words"; html"<a href=\"$h\">Older</a>" } else { html"" }
+    let c = pick("cell", "Worker", names, cell)
+    let s = pick("end", "End", ENDS, known_end)
+    let list = if rows.is_empty() { html"<p class=\"muted\">Nothing like that.</p>" } else { html"<div class=\"scroll\"><table><thead><tr><th>Time, UTC</th><th>Worker</th><th>Step</th><th>Who did it</th><th class=\"n\">ms</th><th>End</th><th>Note</th><th></th></tr></thead><tbody>$rows</tbody></table></div>" }
+    show(v, "/panel/steps", "Steps", html"<form class=\"row\" method=\"get\" action=\"/panel/steps\">$c$s<label>Day<input type=\"date\" name=\"day\" value=\"$day\"></label><button>Show</button></form><p class=\"muted\">Without a day: the last 7 days.</p>$list<div class=\"pages\">$after</div>")
+}
+
+/// It goes into a LIKE: nothing that means something there or in JSON.
+priv fn clean_run(s: str) -> str { short(s.replace("%", "").replace("\"", "").replace("\\", ""), 200) }
+
+// -------------------------------------------------------------------------------- money
+
+priv fn money(v: Visit) -> http.Response needs { sql.Db, stem.Now } fails { sql.Error } {
+    let now = stem.Now.ms()
+    let p = purse(now)?
+    let tiles: Vec<html.Html> = [office.tile("Limit", usd(p.limit)), office.tile("Spent", usd(p.spent)), office.tile("Price unknown, limit counted", usd(p.guessed)), office.tile("Promised now", usd(p.held))]
+    let days = spend_table("By day, last 30 days", "Day", spent(true, now - 30 * 24 * HOUR)?)
+    let owners = spend_table("By worker, last 30 days", "Worker", spent(false, now - 30 * 24 * HOUR)?)
+    show(v, "/panel/money", "Money", html"<dl class=\"tiles\">$tiles</dl><p class=\"muted\">Calls on a subscription cost nothing here. Their number and their limits are still counted.</p>$days$owners")
+}
+
+priv fn spend_table(title: str, head: str, all: [Spent]) -> html.Html {
+    if all.is_empty() { return html"<h2>$title</h2><p class=\"muted\">No calls.</p>" }
+    let rows: Vec<html.Html> = []
+    for s in all { rows.push(html"<tr><td class=\"t\">${s.name}</td><td class=\"n\">${s.calls}</td><td class=\"n\">${usd(s.usd)}</td><td class=\"n\">${usd(s.guessed)}</td><td class=\"n\">${usd(s.cap)}</td></tr>") }
+    html"<h2>$title</h2><div class=\"scroll\"><table><thead><tr><th>$head</th><th class=\"n\">Calls</th><th class=\"n\">Spent</th><th class=\"n\">Price unknown</th><th class=\"n\">Limits of the calls</th></tr></thead><tbody>$rows</tbody></table></div>"
+}
+
+// -------------------------------------------------------------------------------- keys
+
+priv fn keys_page(room: std.sync.Shared<std.sync.Mutex<Room>>, v: Visit, admin: bool, made: Option<html.Html>, wrong: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !admin { return sorry(403, v, "Your key may only look.") }
+    let today = office.now_text()[0..10].clone()
+    let ring_ = std.sync.Shared.with_mutex(room) { mut r => { r.refresh(); r.ring.clone() } }
+    let form = v.form.clone()
+    let rows: Vec<html.Html> = []
+    for k in ring_.keys {
+        let name = k.name.clone()
+        let state = if k.off { "switched off" } else if k.works(today) { "works" } else { "ended" }
+        let to = if k.off { "on" } else { "off" }
+        let say = if k.off { "Switch on" } else { "Switch off" }
+        let cls = if k.off { "" } else { "stop" }
+        let act = if name == v.who { html"<span class=\"muted\">you</span>" } else { html"<form method=\"post\" action=\"/panel/keys/switch\"><input type=\"hidden\" name=\"form\" value=\"$form\"><input type=\"hidden\" name=\"name\" value=\"$name\"><input type=\"hidden\" name=\"to\" value=\"$to\"><button class=\"$cls\" aria-label=\"$say $name\">$say</button></form>" }
+        let c2 = if state == "works" { "t" } else { "t bad" }
+        let rights = if k.admin { "looks and changes" } else { "looks" }
+        rows.push(html"<tr><td class=\"t\">$name</td><td class=\"$c2\">$state</td><td>$act</td><td class=\"t\">$rights</td><td class=\"t\">${k.until}</td><td class=\"t\">${k.by}, ${k.made}</td></tr>")
+    }
+    let top = match made { .Some(m) => m, .None => html"" }
+    let bad = office.note(wrong, true)
+    show(v, "/panel/keys", "People and keys", html"$top$bad<div class=\"scroll\"><table><thead><tr><th>Name</th><th>State</th><th></th><th>Rights</th><th>Ends</th><th>Made by</th></tr></thead><tbody>$rows</tbody></table></div><h2>A new key</h2><form class=\"stack\" method=\"post\" action=\"/panel/keys\"><input type=\"hidden\" name=\"form\" value=\"$form\"><label class=\"f\">Name, for the journal<input name=\"name\" required maxlength=\"40\" pattern=\"[A-Za-z0-9._\\-]+\" autocomplete=\"off\"></label><fieldset><legend>Rights</legend><label><input type=\"checkbox\" name=\"admin\" value=\"1\">may change things: stop the workers, try a message again, drop it, make keys</label></fieldset><label class=\"f\">Last day it works (empty: no end)<input type=\"date\" name=\"until\"></label><div><button class=\"main\">Make the key</button></div></form>")
+}
+
+priv fn keep(mut r: Room, ring_: office.Ring) -> str needs { std.sys.Fs } {
+    if r.shut { return "The list of keys cannot be read, so nothing was changed." }
+    match (try office.save_ring(r.folder, ring_)) { .Ok(_) => { r.refresh(); "" }, .Err(e) => "The list cannot be saved (${e.kind}), so nothing was changed." }
+}
+
+priv fn make_key(room: std.sync.Shared<std.sync.Mutex<Room>>, v: Visit, sent: [(str, str)]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let name = office.field(sent, "name").trim().clone()
+    let until = office.field(sent, "until").trim().clone()
+    let may = !office.field(sent, "admin").is_empty()
+    if !office.good_key_name(name) { return keys_page(room, v, true, .None, "A name has letters, digits, dots and dashes, at most 40 of them.") }
+    if !office.good_day(until) { return keys_page(room, v, true, .None, "The last day is written as 2027-03-31.") }
+    let .Some(secret) = office.new_secret() else { return keys_page(room, v, true, .None, "The server has no random numbers just now.") }
+    let key = office.Key { name: name.clone(), sha256: office.sha(secret), admin: may, made: office.now_text()[0..10].clone(), by: v.who.clone(), until }
+    let bad = std.sync.Shared.with_mutex(room) { mut r => {
+        r.refresh()
+        let taken = false
+        for k in r.ring.keys { if k.name == name { taken = true } }
+        if taken { "There is a key named $name. The journal tells people apart by name, so take another one." } else {
+            let fresh = r.ring.clone()
+            fresh.keys.push(key)
+            let e = keep(mut r, fresh)
+            if e.is_empty() { r.note(v.who, "key.made", "$name: ${if may { "looks and changes" } else { "looks" }}", true, "") }
+            e
+        }
+    } }
+    if !bad.is_empty() { return keys_page(room, v, true, .None, bad) }
+    keys_page(room, v, true, .Some(html"<div class=\"note\" role=\"status\"><p>The key of $name. It is shown once and kept nowhere.</p><pre>$secret</pre></div>"), "")
+}
+
+priv fn switch_key(room: std.sync.Shared<std.sync.Mutex<Room>>, v: Visit, sent: [(str, str)]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let name = office.field(sent, "name")
+    let on = office.field(sent, "to") == "on"
+    if name == v.who && !v.sso { return keys_page(room, v, true, .None, "You cannot switch off the key you came in with.") }
+    let bad = std.sync.Shared.with_mutex(room) { mut r => {
+        r.refresh()
+        let fresh = r.ring.clone()
+        let found = false
+        for i in 0..fresh.keys.len() { if fresh.keys[i].name == name { found = true; fresh.keys[i].off = !on } }
+        if !found { "There is no key named $name." } else {
+            let e = keep(mut r, fresh)
+            if e.is_empty() { if !on { r.hall.put_out(name) }; r.note(v.who, if on { "key.on" } else { "key.off" }, name, true, "") }
+            e
+        }
+    } }
+    if bad.is_empty() { office.goto("/panel/keys") } else { keys_page(room, v, true, .None, bad) }
+}
+
+// -------------------------------------------------------------------------------- journal of the panel
+
+priv fn journal_page(room: std.sync.Shared<std.sync.Mutex<Room>>, v: Visit, a: [(str, str)]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let (folder, names, broken) = std.sync.Shared.with_mutex(room) { mut r => { let n: Vec<str> = []; for k in r.ring.keys { n.push(k.name.clone()) }; (r.folder.clone(), n, r.book.broken.clone()) } }
+    let day = office.field(a, "day")
+    let w = office.Wanted { who: office.field(a, "who"), day: if office.good_day(day) { day } else { "" } }
+    let n = std.num.min(std.num.max(number(office.field(a, "page")), 1), 100_000)
+    let got = office.look(folder, w, ((n - 1) * ROWS).to_u64(), (ROWS + 1).to_u64())
+    let rows: Vec<html.Html> = []
+    for i in 0..std.num.min(got.len(), ROWS.to_u64()) {
+        let e = got[i].clone()
+        let end = if e.ok { html"<td class=\"t\">ok</td>" } else { html"<td class=\"t bad\">refused</td>" }
+        rows.push(html"<tr><td class=\"t\">${office.short_time(e.at)}</td><td class=\"t\">${e.who}</td><td class=\"t\">${e.act}</td><td class=\"w\">${e.about}</td>$end<td class=\"w muted\">${e.note}</td></tr>")
+    }
+    let words = "&who=${enc(w.who)}&day=${w.day}"
+    let before = if n > 1 { let h = "/panel/journal?page=${n - 1}$words"; html"<a href=\"$h\">Newer</a>" } else { html"" }
+    let after = if got.len().to_i64() > ROWS { let h = "/panel/journal?page=${n + 1}$words"; html"<a href=\"$h\">Older</a>" } else { html"" }
+    let checked = if office.field(a, "check").is_empty() { html"" } else {
+        let c = office.check(folder)
+        if c.bad.is_empty() { office.note("Checked ${c.lines} lines of ${c.days} days: each follows the one before it, none was changed or taken out by hand.", false) }
+            else { office.note("Checked ${c.lines} lines of ${c.days} days, and something is wrong: ${std.text.join(c.bad, "; ")}.", true) }
+    }
+    let warn = office.note(if broken.is_empty() { "" } else { "The journal cannot be written ($broken)." }, true)
+    let who_ = pick("who", "Who", names, w.who)
+    let d = w.day.clone()
+    let csv = "/panel/journal.csv?all=1$words"
+    let list = if rows.is_empty() { html"<p class=\"muted\">Nothing like that in the journal.</p>" } else { html"<div class=\"scroll\"><table><thead><tr><th>Time, UTC</th><th>Who</th><th>What</th><th>About</th><th>End</th><th>Note</th></tr></thead><tbody>$rows</tbody></table></div>" }
+    show(v, "/panel/journal", "Journal", html"$warn$checked<p class=\"muted\">What people did in this panel. What the workers did is under Steps.</p><form class=\"row\" method=\"get\" action=\"/panel/journal\">$who_<label>Day<input type=\"date\" name=\"day\" value=\"$d\"></label><button>Show</button></form>$list<div class=\"pages\">$before$after<a href=\"$csv\">Save as CSV</a><a href=\"/panel/journal?check=1\">Check that nothing was changed</a></div>")
+}
+
+priv fn journal_csv(room: std.sync.Shared<std.sync.Mutex<Room>>, v: Visit, a: [(str, str)]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let folder = std.sync.Shared.with_mutex(room) { mut r => r.folder.clone() }
+    let day = office.field(a, "day")
+    let out = "number,time,who,act,about,ok,note\n"
+    let all = office.look(folder, office.Wanted { who: office.field(a, "who"), day: if office.good_day(day) { day } else { "" } }, 0, 200_000)
+    for e in all { out.push("${e.n},${e.at},${office.csv_cell(e.who)},${office.csv_cell(e.act)},${office.csv_cell(e.about)},${e.ok},${office.csv_cell(e.note)}\n") }
+    std.sync.Shared.with_mutex(room) { mut r => r.note(v.who, "journal.saved", "${all.len()} lines", true, "") }
+    office.guarded(http.Response.text(200, out).with_content_type("text/csv; charset=utf-8").with_header("Content-Disposition", "attachment; filename=\"journal.csv\""))
+}

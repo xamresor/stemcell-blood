@@ -1,0 +1,11 @@
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/stem/
+!/panel/
+!/race/
+!/public/
+/panel/deploy/
+/race/db.*
+__pycache__/

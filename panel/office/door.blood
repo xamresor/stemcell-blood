@@ -1,0 +1,77 @@
+/// The door of the admin pages: a key is traded for a session, a session ends by itself.
+namespace office
+
+pub const COOKIE: str = "office"
+priv const IDLE_NS: u64 = 3600 * 1_000_000_000
+priv const WHOLE_NS: u64 = 12 * 3600 * 1_000_000_000
+/// Wrong keys a minute that get a line in the journal, from everybody together. A key is 256 random bits: nobody guesses it.
+priv const WRONG_A_MINUTE: u64 = 20
+
+/// `sso`: came in with the company account, so there is no key of this name here; `admin` is what that account gave.
+pub struct Session { pub id: str, pub who: str, pub form: str, pub sso: bool, pub admin: bool, from: u64, last: u64 }
+/// Who sits there, and the word every form must send back.
+pub struct Seat { pub who: str, pub form: str, pub sso: bool, pub admin: bool }
+pub struct Hall { all: Vec<Session>, wrong: Vec<u64> }
+
+pub fn Hall.new() -> Hall { Hall { all: [], wrong: [] } }
+
+pub fn Hall.full(mut h: Hall) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    h.wrong.retain({ t => now - t < 60_000_000_000 })
+    h.wrong.len() >= WRONG_A_MINUTE
+}
+
+pub fn Hall.wrong_key(mut h: Hall) needs { std.sys.Clock } { h.wrong.push(std.sys.Clock.now()) }
+
+/// The number for the cookie; only its sum is kept here.
+pub fn Hall.enter(mut h: Hall, who: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } { h.seat(who, false, false) }
+
+/// With the company account: the rights are of this sign-in and end with it.
+pub fn Hall.welcome(mut h: Hall, p: Person) -> Option<str> needs { std.sys.Clock, std.sys.Random } { h.seat(p.name, true, p.admin) }
+
+priv fn Hall.seat(mut h: Hall, who: str, sso: bool, admin: bool) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let .Some(id) = new_secret() else { return .None }
+    let .Some(form) = new_secret() else { return .None }
+    let now = std.sys.Clock.now()
+    h.all.retain({ s => now - s.last < IDLE_NS && now - s.from < WHOLE_NS })
+    if h.all.len() >= 200 { let _ = try h.all.remove(0) }
+    h.all.push(Session { id: sha(id), who: who.clone(), form, sso, admin, from: now, last: now })
+    .Some(id)
+}
+
+pub fn Hall.who(mut h: Hall, cookies: str) -> Option<Seat> needs { std.sys.Clock } {
+    let .Some(id) = http.Cookie.get(cookies, COOKIE) else { return .None }
+    let given = sha(id)
+    let now = std.sys.Clock.now()
+    for i in 0..h.all.len() {
+        if !std.crypto.ct_eq(h.all[i].id, given) { continue }
+        if now - h.all[i].last >= IDLE_NS || now - h.all[i].from >= WHOLE_NS { return .None }
+        h.all[i].last = now
+        return .Some(Seat { who: h.all[i].who.clone(), form: h.all[i].form.clone(), sso: h.all[i].sso, admin: h.all[i].admin })
+    }
+    .None
+}
+
+pub fn Hall.leave(mut h: Hall, cookies: str) {
+    let .Some(id) = http.Cookie.get(cookies, COOKIE) else { return }
+    let given = sha(id)
+    h.all.retain({ s => s.id != given })
+}
+
+/// Everybody who came in with the key of this name goes out.
+pub fn Hall.put_out(mut h: Hall, who: str) { h.all.retain({ s => s.sso || s.who != who }) }
+
+/// `path`: the cookie goes to these pages only.
+pub fn cookie_of(id: str, path: str, secure: bool, age: u64) -> str {
+    http.Cookie.format(COOKIE, id, http.CookieOptions { secure, same_site: .Strict, path: path.clone(), max_age: .Some(age) }) ?? ""
+}
+
+/// What every page is sent with: no foreign script, frame or picture, and nothing stays in a shared browser.
+pub fn guarded(move r: http.Response) -> http.Response {
+    r.with_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "no-referrer").with_header("Cache-Control", "no-store")
+}
+
+pub fn goto(path: str) -> http.Response { guarded(http.Response.status(303).with_header("Location", path)) }
+
+pub fn field(pairs: [(str, str)], key: str) -> str { http.Form.get_cloned(pairs, key) ?? "" }
