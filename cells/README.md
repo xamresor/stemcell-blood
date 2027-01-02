@@ -259,54 +259,32 @@ world. "Engine" says what the engine has to learn first.
 | cell-smith | 273 | code, ai, code | model, a program | `shape_only`; it checks workers with the release's own `checkCell` | 3 | should stay: it writes and checks workers in TypeScript |
 | revision-audit | 259 | code, ai, code | model | – | 2 | **ported** |
 
-## What can go back into the release
+## What was found beside the release
 
-Nothing in the release was changed. Each point names the place in version 3.37.0.
+Two programs that do the same thing show each other's mistakes. What was wrong in version 3.37.0 was corrected on
+2 January 2027 in both, each with a test in the release.
 
-**Better here**
+| Was wrong | Now |
+|---|---|
+| one line of the journal that is no JSON stopped every worker that read it | the line is passed over |
+| "rate limit exceeded" was filed as a trouble with money (`S0-budget-exceeded`) | only words about a budget are |
+| the line of a skipped step had no `name` | it has one |
+| one secret in the settings of one worker closed the page with all workers, and the owner's letter | the worker stays in sight, and its own page says why |
+| two pages named two numbers for how steady one step is | both take the window from `policy.codability` |
+| the view `cell` without a name read the lines of all workers | it says that nobody was found |
+| "waits for a person" named a run only as far as its first space | the whole name |
+| a worker of the catalogue got a limit of 20 that its manifest does not name | no limit is made up |
+| a call over HTTP that took too long was told as a broken line | "gave no answer in … ms" |
+| every search of `doc-search` was shown as an error | only one that went wrong |
+| a person without `gdpr` stopped `crm-gather`; one without `emails` stopped `contact-intake` and `contacts-import` | the card is read, the gap stays a gap |
+| a send without `cost` broke `статус` of `tg-desk` | "цена не названа" |
+| `telegram-gateway`, killed after a message went out, sent it again | `once`: it knows. Killed in the middle of sending, it asks a person |
+| the whole journal of a worker was read to answer one yes-or-no question | SQLite looks for the name first |
 
-1. Runs of the last hour. `cell/src/projections.ts:189` reads and parses every line of the last hour before every message. Here
-   the lines are counted by SQLite first, and read only when their number reaches the limit. With 2500 questions the limit takes
-   the release from 205 to 92 a second, and this program from 256 to 206.
-2. A broken line of the journal. `medium/src/sqlite-journal.ts:95` parses each line without a guard. One line that is no JSON, within
-   the last hour, stops the worker; the message stays claimed and uses up its tries. Here the line is passed over.
-   Shown by a run of both. It takes a hand or a foreign program to make such a line, because SQLite writes whole rows.
-3. What a step may touch is in its signature, and a step cannot reach the queue, the journal or the budget at all.
-4. The steps belong to one version of the worker, and another version is refused. In the release a folder and a running process
-   can drift apart; `progress.ts` only notices it for paid answers.
+The release counts the lines of the last hour first now, as this program does, and the runs only near the limit.
 
-**Worth a look in the release**
+Left as it is: a message from one worker to another is put into the queue without a look at `queue_limit`
+(`cell/src/routing.ts`). To refuse it would lose work that is already done. `health` names such a queue.
 
-1. `cell/src/diagnostics.ts:83`: a failed step gets the code `S0-budget-exceeded` when its words hold `exceed`, `budget` or
-   `ceiling`. "rate limit exceeded" or "file size exceeds 20 MB" is then filed as a trouble with money. Shown by the case `dead_end`.
-   This program does the same, to stay the same.
-2. `cell/src/routing.ts:39`: a message from one worker to another is put into the queue without a look at `queue_limit`. Only
-   `offer` looks (`runtime.ts:288`). Found by reading. It may be meant so; the manifest does not say it.
-3. `cell/src/runtime.ts:450` and `:848` read the whole journal of a worker, without a limit in time, to answer one yes-or-no
-   question. The first happens for every message while there is no money or no model. Found by reading. The same is done here.
-4. `cell/src/steps.ts:390`: the line of a skipped step has no `name`, and the lines of a good and a failed one have. Whoever reads
-   `name` misses the skipped ones.
-5. `genome/doc-search/steps/view.ts:71`: the page asks `j.ok` of `search.json`, and `draw.ts:20` writes no `ok`. So every search on the
-   page shows `ошибка: поиск не удался`, also a good one. Found by reading both; the page was not opened. The page here is the same.
-6. `genome/crm-gather/steps/gather.ts:125`: one person without a `gdpr` block stops the whole refresh. The head of that file says that
-   a gap never does. In the same way a person without `emails` stops `contact-intake` (`cards.ts:156`) and `contacts-import`
-   (`write-step.ts:33`) as soon as an address is looked for. Shown by the cases `gathered` and `noted`.
-7. `genome/tg-desk/steps/desk-step.ts:89`: a send that went well and names no `cost` is kept with `null`, and from then on `статус` fails
-   (`desk.ts:46`) until five newer ones are there. The shipped sender always names it. Shown by the case `desk`.
-8. `cell/src/registry.ts:49` gives a worker of the catalogue a `queue_limit` of 20 that its manifest does not have, and
-   `genomes.ts:93` gives none. So the number depends on where the worker was found.
-9. `cell/src/projections.ts:135` and `:142` cut a worker and a run apart at the first space (`k.split(" ")`). A run with a space in its
-   name loses the rest: the list "waits for a person" names the run `x` and not `x y`. Shown by the case `cell_page`. The same is done
-   here.
-10. One secret in the settings of one worker stops the page with all workers. `cell/src/runtime.ts:278` reads the settings of each worker,
-   and the refusal goes up through `observe.ts`. The page of one worker is guarded against this (`observe.ts:285`) and says why. Shown by the
-   case `overview`. The same is done here.
-11. `cell/src/observe.ts:300` measures how steady a step is with fixed numbers (10 runs, at least 3). The view of all workers takes them
-   from `policy.codability` (`observe.ts:221`). So two pages can name two numbers for one step. Found by reading. The same is done here.
-12. `cell/src/observe.ts:280`: asked for a worker without a name, the view `cell` reads the last events of all workers, because an empty
-   name is no filter (`medium/src/sqlite-journal.ts:80`), and says `found: true`. The page asks "which worker?" before anybody sees it.
-   Found by reading.
-13. `medium/src/mcp-client.ts:300`: a call over HTTP that is too long is reported as "the line broke before the answer came (The
-   operation was aborted)". The line looks for a `TimeoutError`, and Node gives an `AbortError` there. Shown by the case `tool_web`.
-14. `telegram-gateway` has no `once`, so a message whose sender is killed before it is settled goes out a second time. Shown by the
-   case `telegram`, in both engines. Telegram has no key that would catch it; `once` would ask a person instead.
+Different by design: what a step may touch is in its signature here, and a step cannot reach the queue, the journal or the
+budget at all. The steps belong to one version of the worker, and another version is refused.

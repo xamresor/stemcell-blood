@@ -27,12 +27,15 @@ pub layer Diary.Live: Diary needs { sql.Db } {
         for b in bodies(sql"SELECT body FROM events WHERE cell = $cell AND kind IS NULL AND ts >= $since AND step NOT IN ('view', 'money', 'measure')")? { let _ = seen.insert(str_in(b, "runId") ?? "") }
         seen.len().to_i64()
     }
+    // both ask SQLite first which lines hold the name in its quotes, and read only those
     fn had_part(cell: str, trace: str) -> bool fails { sql.Error } {
-        for b in bodies(sql"SELECT body FROM events WHERE cell = $cell AND step = 'run' AND kind = 'run'")? { if str_in(b, "trace") == .Some(trace.clone()) { return true } }
+        let word = std.json.encode(text(trace))
+        for b in bodies(sql"SELECT body FROM events WHERE cell = $cell AND step = 'run' AND kind = 'run' AND instr(body, $word) > 0")? { if str_in(b, "trace") == .Some(trace.clone()) { return true } }
         false
     }
     fn has_run(cell: str, run_id: str) -> bool fails { sql.Error } {
-        for b in bodies(sql"SELECT body FROM events WHERE cell = $cell AND kind IS NULL")? { if str_in(b, "runId") == .Some(run_id.clone()) { return true } }
+        let word = std.json.encode(text(run_id))
+        for b in bodies(sql"SELECT body FROM events WHERE cell = $cell AND kind IS NULL AND instr(body, $word) > 0")? { if str_in(b, "runId") == .Some(run_id.clone()) { return true } }
         false
     }
     fn runs() -> Vec<std.json.Value> fails { sql.Error } { bodies(sql"SELECT body FROM events WHERE step = 'run' AND kind = 'run' ORDER BY seq")? }

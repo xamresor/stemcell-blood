@@ -501,7 +501,7 @@ def telegram(side):
     yield run(side, "pump", "telegram-gateway", 30, more=more); due(); message("telegram-gateway", "task.comms.telegram_reply_requested", "no token", {"chat_id": 7, "text": "x"}); yield run(side, "pump", "telegram-gateway", 1)
     def sent():
         while not slow: time.sleep(.05)
-    sql("UPDATE messages SET status = 'done', next_retry_at = 0 WHERE status = 'pending'"); say("killed", chat_id=7, text="killed"); kill_in(side, "telegram-gateway", sent, more); yield run(side, "pump", "telegram-gateway", 1, more=more); yield f"after kill -9 in the middle it was sent {len(slow)} times"
+    sql("UPDATE messages SET status = 'done', next_retry_at = 0 WHERE status = 'pending'"); say("killed", chat_id=7, text="killed"); kill_in(side, "telegram-gateway", sent, more); yield run(side, "pump", "telegram-gateway", 1, more=more); assert len(slow) == 1, f"after kill -9 in the middle of sending it was sent {len(slow)} times"
     yield f.close()
 def jail(side):
     """a hostile step: what it can read, write, call and see, with the jail and without, with the network and without"""

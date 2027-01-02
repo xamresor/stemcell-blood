@@ -31,7 +31,7 @@ pub fn grouped(n: f64) -> str {
     if rest.is_empty() { "$minus$out" } else { "$minus$out,$rest" }
 }
 
-priv fn price(cost: f64, to: Option<f64>) -> str { match to { .Some(t) if t != cost => "${grouped(cost)}–${grouped(t)} €", _ => "${grouped(cost)} €" } }
+priv fn price(cost: f64, to: Option<f64>) -> str { if cost != cost { return "цена не названа" }; match to { .Some(t) if t != cost => "${grouped(cost)}–${grouped(t)} €", _ => "${grouped(cost)} €" } }
 
 priv fn clip(s: str, n: u64) -> str { if cells.js_len(s) > n { "${cells.cut(s, n - 1)}…" } else { s.clone() } }
 
@@ -109,7 +109,7 @@ priv fn status_text(store: std.json.Value, now: str, zone: str) -> str needs { s
         lines.push("• ${clip(cells.word(p, "title"), 50)} — /send_$id · /drop_$id${if cells.word(p, "state") == "sending" { " (отправляю)" } else { "" }}")
     }
     lines.push(if sent.is_empty() { "Отправлено: пока ничего" } else { "Отправлено: ${sent.len()}" })
-    for i in 0..std.num.min(sent.len(), 5) { let r = sent[i]; let _ = cells.must(r, "cost", "toLocaleString")?; lines.push("• ${clip(cells.word(r, "title"), 50)} — ${price(cells.num_in(r, "cost") ?? 0.0, cells.num_in(r, "costTo"))}${place_of(r)}") }
+    for i in 0..std.num.min(sent.len(), 5) { let r = sent[i]; lines.push("• ${clip(cells.word(r, "title"), 50)} — ${price(cells.num_in(r, "cost") ?? std.f64.NAN, cells.num_in(r, "costTo"))}${place_of(r)}") }
     std.text.join(lines, "\n")
 }
 
@@ -228,8 +228,9 @@ priv fn sent(mut d: Desk, input: std.json.Value) -> Said {
         let row = cells.Obj.new()
         row.text("id", id)
         row.text("title", title)
-        let cost = number(input, "cost")
-        row.set("cost", cells.real(cost))
+        let named = number(input, "cost")
+        let cost = if named - named == 0.0 { named } else { cost_of_order(p) ?? std.f64.NAN }
+        row.set("cost", if cost == cost { cells.real(cost) } else { .Null })
         let to: Option<f64> = if cells.truthy(input, "costTo") { .Some(number(input, "costTo")) } else { .None }
         if to is .Some(t) { row.set("costTo", cells.real(t)) }
         row.text("at", d.now)

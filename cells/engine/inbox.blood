@@ -53,8 +53,6 @@ pub fn human_inbox(since: str) -> Vec<Waiting> needs { Diary } fails { sql.Error
     }
     let tick: Option<regex.PcreMatcher> = try regex.compile_pcre(TICK_KEY)
     for i in 0..runs.len() {
-        // the release takes the name of the run only as far as its first space
-        if (try runs[i].run_id.find(" ")) is .Ok(gap) { runs[i].run_id = runs[i].run_id[0..gap].clone() }
         let id = runs[i].run_id.clone()
         let first = without_tail(id, 1, 2)
         let task: Option<str> = .None

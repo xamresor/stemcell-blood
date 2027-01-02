@@ -40,6 +40,6 @@ pub fn code_for(t: Trouble) -> str {
     if t is .Fault { code, .. } { return code.clone() }
     let m = std.text.lower(t.message())
     for w in ["timeout", "timed out", "etimedout", "deadline"] { if m.contains(w) { return "S0-timeout" } }
-    for w in ["budget", "ceiling", "overspend", "over-spend", "exceed"] { if m.contains(w) { return "S0-budget-exceeded" } }
+    for w in ["budget", "overspend", "over-spend"] { if m.contains(w) { return "S0-budget-exceeded" } }
     "S0-step-failed"
 }

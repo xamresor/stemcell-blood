@@ -144,7 +144,7 @@ pub fn report_view(w: World, bus: stem.Spool, step: Step, ctx: Ctx) -> std.json.
 
     let on: Vec<std.json.Value> = []
     for e in (try { all_entries(w.place)? } catch { Wrong { message } => fail Trouble.Failed { message } }) {
-        if try { runs_here(w.place, str_in(e, "name") ?? "")? } catch { Wrong { message } => fail Trouble.Failed { message } } { on.push(e.clone()) }
+        if in_sight(w.place, str_in(e, "name") ?? "") { on.push(e.clone()) }
     }
     let queue: Vec<std.json.Value> = []
     let code: Vec<std.json.Value> = []

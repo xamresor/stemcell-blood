@@ -143,6 +143,7 @@ pub fn run_steps(bus: stem.Spool, m: Manifest, mut ctx: Ctx, way: Option<Way>, g
         if closed_gate(step, ctx) is .Some(why) {
             let l = line_of(ctx, .None)
             l.text("step", step.name)
+            l.text("name", step.name)
             l.text("executor", step.executor)
             l.whole("ms", stem.Now.ms() - began)
             l.text("outputHash", "")

@@ -45,6 +45,9 @@ pub fn runs_here(p: Place, name: str) -> bool needs { std.sys.Fs } fails { Wrong
     bool_in(load_config(p, root, name)?, "enabled") != .Some(false)
 }
 
+/// A worker whose settings cannot be read stays in sight: its queue still grows, and its own page says why.
+pub fn in_sight(p: Place, name: str) -> bool needs { std.sys.Fs } { runs_here(p, name) ?? true }
+
 pub fn strs_eq(a: str, v: std.json.Value, name: str) -> bool { str_in(v, name) == .Some(a.clone()) }
 
 pub fn runs_in_last_hour(cell: str, now: i64) -> i64 needs { Diary } fails { sql.Error } {
@@ -227,7 +230,7 @@ pub fn organism_view(w: World, bus: stem.Spool) -> std.json.Value
     let backlog = 0.0f64
     let dead = 0.0f64
     for e in all {
-        if !(try { runs_here(w.place, str_in(e, "name") ?? "")? } catch { x => fail wrong(x) }) { continue }
+        if !in_sight(w.place, str_in(e, "name") ?? "") { continue }
         let s = summary_of(w, bus, e, waiting)?
         backlog += num_in(s, "backlog") ?? 0.0
         dead += num_in(s, "dead") ?? 0.0
@@ -252,10 +255,20 @@ pub fn organism_view(w: World, bus: stem.Spool) -> std.json.Value
     o.done()
 }
 
+priv fn not_here(name: str) -> std.json.Value {
+    let o = Obj.new()
+    o.text("name", name)
+    o.set("found", truth(false))
+    for n in ["recent", "stability", "learning", "waiting", "runs"] { o.set(n, list([])) }
+    o.done()
+}
+
 /// One worker by its name. A name that nobody has is no failure: a page is asked about typing errors too.
 pub fn cell_view(w: World, bus: stem.Spool, name: str) -> std.json.Value
     needs { sql.Db, Diary, std.sys.Fs, std.sys.Env, stem.Now } fails { Trouble, sql.Error }
 {
+    // no name is no filter, and would show the runs of everybody
+    if name.is_empty() { return not_here(name) }
     let entry = std.json.Value.Null
     for e in (try { all_entries(w.place)? } catch { x => fail wrong(x) }) { if entry.is_null() && str_in(e, "name") == .Some(name.clone()) { entry = e.clone() } }
     let events = Diary.read(Look { cell: name.clone(), most: 20 })?
@@ -263,15 +276,11 @@ pub fn cell_view(w: World, bus: stem.Spool, name: str) -> std.json.Value
     for i in human_inbox(w.inbox_since())? { if i.cell == name { waiting.push(Waiting { cell: i.cell.clone(), run_id: i.run_id.clone(), task: i.task.clone(), step: i.step.clone(), ts: i.ts.clone(), note: i.note.clone() }) } }
     // the page must open on a broken deployment too: that is where a person goes to see why
     let on = runs_here(w.place, name) ?? false
-    let made_of = if name.is_empty() { std.json.Value.Null } else { try { anatomy_of(w.place, name, on)? } catch { e => fail wrong(e) } }
-    let runs: Vec<std.json.Value> = if name.is_empty() { [] } else { run_summaries("${w.place.instance}/runs/$name") }
+    let made_of = try { anatomy_of(w.place, name, on)? } catch { e => fail wrong(e) }
+    let runs: Vec<std.json.Value> = run_summaries("${w.place.instance}/runs/$name")
+    if entry.is_null() && events.is_empty() && made_of.is_null() { return not_here(name) }
     let o = Obj.new()
     o.text("name", name)
-    if entry.is_null() && events.is_empty() && made_of.is_null() {
-        o.set("found", truth(false))
-        for n in ["recent", "stability", "learning", "waiting", "runs"] { o.set(n, list([])) }
-        return o.done()
-    }
     o.set("found", truth(true))
     if !entry.is_null() { o.set("summary", summary_of(w, bus, entry, waiting)?) }
     o.set("recent", list(events.map { e => with_price(e) }))
@@ -281,7 +290,7 @@ pub fn cell_view(w: World, bus: stem.Spool, name: str) -> std.json.Value
     for s in steps {
         let r = Obj.new()
         r.text("step", s)
-        if measured_stability(name, s, 10, 3)? is .Some(x) { r.set("measured", real(x)) }
+        if measured_stability(name, s, w.policy.window, w.policy.min_runs)? is .Some(x) { r.set("measured", real(x)) }
         stability.push(r.done())
     }
     o.set("stability", list(stability))

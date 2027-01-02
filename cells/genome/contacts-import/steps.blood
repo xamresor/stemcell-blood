@@ -206,7 +206,7 @@ pub fn write(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random, s
     let now = "${today}T12:00:00.000Z"
 
     let l = cells.letters()?
-    let book = cells.read_book(dir)?
+    let book = cells.book_to_write(dir)?
     let taken: std.Set<str> = std.Set.new()
     for p in book.people { taken.insert(cells.word(p, "id")) }
     for c in book.companies { taken.insert(cells.word(c, "id")) }

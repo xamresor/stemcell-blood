@@ -30,7 +30,7 @@ pub fn brief(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails 
     let .Some(dir) = cells.book_folder(ctx) else { return cells.hand_over("this instance has not said where the картотека lives: set `dataDir` in out/config/cells/contact-intake.json — the cartridge deliberately ships without it") }
     let note = cells.trimmed(cells.said(ctx.input, "text", ""))
     let v = vocabulary(ctx.config)
-    let book = cells.read_book(dir)?
+    let book = cells.book_to_write(dir)?
     let limit = cells.setting(ctx.config, "knownLimit", 200.0)
     let firms = cells.by_id(book.companies) { c => cells.word(c, "name") }
     let people: Vec<str> = []
@@ -153,7 +153,7 @@ pub fn record(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random }
     let author = cells.word(b, "from")
     let now = "${today}T12:00:00.000Z"
     let origin = cells.said(ctx.config, "defaultSource", "owner_note")
-    let book = cells.read_book(dir)?
+    let book = cells.book_to_write(dir)?
     let people = people_in(claim)
     let problems = misfits(claim, people, cells.child(b, "vocabulary"))
     let work = part(claim, "opportunity")

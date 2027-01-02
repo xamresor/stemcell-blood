@@ -25,6 +25,15 @@ pub fn read_book(dir: str) -> Book needs { std.sys.Fs } fails { Trouble } {
     Book { people: folder_of("$dir/person")?, companies: folder_of("$dir/company")?, assignments: folder_of("$dir/assignment")?, candidacies: list_of_file("$dir/candidacies.json")?, activities: list_of_file("$dir/activities.json")? }
 }
 
+/// The book for a worker that writes into it: a card made by hand may lack its lists, and gets empty ones.
+pub fn book_to_write(dir: str) -> Book needs { std.sys.Fs } fails { Trouble } {
+    let b = read_book(dir)?
+    for i in 0..b.people.len() {
+        for name in ["emails", "tags"] { if child(b.people[i], name).is_null() { b.people[i] = with(b.people[i], name, list([])) } }
+    }
+    b
+}
+
 /// Where the book is, or nothing when the settings do not say it.
 pub fn book_folder(ctx: Ctx) -> Option<str> {
     let declared = trimmed(said(ctx.config, "dataDir", ""))

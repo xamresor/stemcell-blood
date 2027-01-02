@@ -133,8 +133,9 @@ pub fn gather(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails
     let keep: Vec<std.json.Value> = []
     let left: Vec<f64> = []
     for p in book.people {
-        let _ = cells.must(p, "gdpr", "delete_after")?
         let g = cells.child(p, "gdpr")
+        // a card without the block has no date to forget it by, and it must not stop the board of everybody else
+        if g.is_null() { continue }
         let days = 0.0 - days_since(g, "delete_after", now)
         if !(cells.truthy(g, "retention_review") || cells.truthy(g, "do_not_contact") || days <= horizon) { continue }
         let o = cells.Obj.new()
