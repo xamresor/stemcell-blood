@@ -1,6 +1,6 @@
 # Stem Cell in Blood
 
-Early alpha, 0.1.0. [Stem Cell](https://stemcell.sereda.lv/blood/) written again, piece by piece, in
+Early alpha, 0.1.1. [Stem Cell](https://stemcell.sereda.lv/blood/) written again, piece by piece, in
 [Blood](https://github.com/anomalyco/blood). For daily work install the release:
 [xamresor/stemcell](https://github.com/xamresor/stemcell). The parts here work with its files.
 

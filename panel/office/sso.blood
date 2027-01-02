@@ -8,6 +8,8 @@ priv const MINUTE: u64 = 60 * 1_000_000_000
 /// A sign-in must be over in this many seconds.
 priv const PATIENCE: i64 = 600
 priv const SSO_COOKIE: str = "office_sso"
+/// What the sign-in is for, when it is not for the pages of this package.
+priv const ASK_COOKIE: str = "office_ask"
 
 /// What the owner set. Without a provider there is no Sso.
 pub struct Sso {
@@ -20,6 +22,7 @@ pub struct Sso {
     path: str
     domains: Vec<str>
     groups_claim: str
+    mail_claim: str
     /// Mail addresses, and groups after `group:`; `*` = everybody the provider lets through (and the domain check).
     admins: Vec<str>
     viewers: Vec<str>
@@ -35,7 +38,8 @@ struct Known { meta: Meta, keys: str, at: u64 }
 /// The doors that are open: `local` = with a key. `wrong`: the settings cannot be used, and this door stays shut.
 pub struct Doors { pub sso: Option<Sso>, pub local: bool, pub wrong: str, known: Option<Known>, failed: u64 }
 
-pub struct Person { pub name: str, pub admin: bool }
+/// `listed`: named in ADMINS or VIEWERS. `groups`: what the company account says, in small letters.
+pub struct Person { pub name: str, pub admin: bool, pub listed: bool = true, pub groups: Vec<str> = [] }
 /// `page` is for the person, `note` for the journal.
 pub struct No { pub page: str, pub note: str }
 
@@ -68,7 +72,8 @@ priv fn switch_(name: str, usual: bool) -> Result<bool, str> needs { std.sys.Env
 priv fn setting(pre: str, name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("${pre}_SSO_$name") ?? "" }
 
 /// `pre`: `KI` or `PANEL`. `path`: where the sign-in lives, `/admin/sso`. A wrong word in a switch shuts its door.
-pub fn Doors.read(pre: str, path: str) -> Doors needs { std.sys.Env, std.sys.Fs } {
+/// `more`: the product has a list of its own, so ADMINS and VIEWERS may be empty.
+pub fn Doors.read(pre: str, path: str, more: bool = false) -> Doors needs { std.sys.Env, std.sys.Fs } {
     let d = Doors { sso: .None, local: true, wrong: "", known: .None, failed: 0 }
     match switch_("${pre}_LOCAL_LOGIN", true) { .Ok(b) => { d.local = b }, .Err(w) => { d.local = false; d.wrong = w } }
     let wanted = match switch_("${pre}_SSO", true) { .Ok(b) => b, .Err(w) => { d.wrong = w; false } }
@@ -85,25 +90,29 @@ pub fn Doors.read(pre: str, path: str) -> Doors needs { std.sys.Env, std.sys.Fs 
     let trust = match switch_("${pre}_SSO_TRUST_EMAIL", false) { .Ok(b) => b, .Err(w) => { d.wrong = w; return d } }
     let s = Sso {
         label: setting(pre, "LABEL"), issuer, client: setting(pre, "CLIENT_ID"), secret, scopes: setting(pre, "SCOPES"), back: "$public$path/callback", path: path.clone(),
-        domains: listed(setting(pre, "EMAIL_DOMAINS")), groups_claim: setting(pre, "GROUPS_CLAIM"), admins: listed(setting(pre, "ADMINS")), viewers: listed(setting(pre, "VIEWERS")), trust_mail: trust,
+        domains: listed(setting(pre, "EMAIL_DOMAINS")), groups_claim: setting(pre, "GROUPS_CLAIM"), mail_claim: setting(pre, "EMAIL_CLAIM"), admins: listed(setting(pre, "ADMINS")), viewers: listed(setting(pre, "VIEWERS")), trust_mail: trust,
     }
     if s.label.is_empty() { s.label = "the company account" }
     if s.scopes.is_empty() { s.scopes = "openid email profile" }
     if s.groups_claim.is_empty() { s.groups_claim = "groups" }
-    d.wrong = fault_of(s, pre, public)
+    if s.mail_claim.is_empty() { s.mail_claim = "email" }
+    d.wrong = fault_of(s, pre, public, more)
     if d.wrong.is_empty() { d.sso = .Some(s) }
     d
 }
 
-priv fn fault_of(s: Sso, pre: str, public: str) -> str {
+priv fn fault_of(s: Sso, pre: str, public: str, more: bool) -> str {
     if !safe_address(s.issuer) { return "${pre}_SSO_ISSUER must be an https address" }
     if s.client.is_empty() { return "${pre}_SSO_CLIENT_ID is not set" }
     if public.is_empty() { return "${pre}_PUBLIC_URL is not set: the address people open this server at" }
     if !safe_address(public) { return "${pre}_PUBLIC_URL must be an https address (http only for localhost): providers send nobody back to another" }
-    if s.admins.is_empty() && s.viewers.is_empty() { return "${pre}_SSO_ADMINS is not set, so nobody could come in" }
+    if !more && s.admins.is_empty() && s.viewers.is_empty() { return "${pre}_SSO_ADMINS is not set, so nobody could come in" }
     if (s.admins.contains("*") || s.viewers.contains("*")) && s.domains.is_empty() { return "* for everybody needs ${pre}_SSO_EMAIL_DOMAINS: a public provider lets the whole world through" }
     ""
 }
+
+/// A copy for a page of another part of the product.
+pub fn Doors.shown(d: Doors) -> Doors { Doors { sso: d.sso.clone(), local: d.local, wrong: d.wrong.clone(), known: .None, failed: 0 } }
 
 /// One line for the log at the start.
 pub fn Doors.about(d: Doors) -> str {
@@ -165,19 +174,19 @@ priv fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_0
 /// Everything about one sign-in comes out of one random number in the cookie of this browser, so nothing is kept here.
 priv fn part(seed: str, what: str) -> str { sha("office sso $what $seed") }
 
-priv fn query(pairs: [(str, str)]) -> str {
+pub fn query(pairs: [(str, str)]) -> str {
     let out = ""
     for (k, v) in pairs { if !out.is_empty() { out.push("&") }; out.push("$k="); std.url.encode_component(mut out, v) }
     out
 }
 
-priv fn sso_cookie(s: Sso, value: str, age: u64) -> str {
+priv fn sso_cookie(s: Sso, value: str, age: u64, name: str = SSO_COOKIE) -> str {
     // Lax: the browser comes back from another site, and a strict cookie would stay at home
-    http.Cookie.format(SSO_COOKIE, value, http.CookieOptions { secure: s.back.starts_with("https://"), same_site: .Lax, path: s.path.clone(), max_age: .Some(age) }) ?? ""
+    http.Cookie.format(name, value, http.CookieOptions { secure: s.back.starts_with("https://"), same_site: .Lax, path: s.path.clone(), max_age: .Some(age) }) ?? ""
 }
 
-/// To the provider. An answer with a page when it cannot be reached.
-pub fn sso_start(doors: std.sync.Shared<std.sync.Mutex<Doors>>, product: str, base: str) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Random } {
+/// To the provider. An answer with a page when it cannot be reached. `ask` comes back with the person (`sso_asked`).
+pub fn sso_start(doors: std.sync.Shared<std.sync.Mutex<Doors>>, product: str, base: str, ask: str = "") -> http.Response needs { http.Client, std.sys.Clock, std.sys.Random } {
     let sso = std.sync.Shared.with_mutex(doors) { mut d => d.sso.clone() }
     let .Some(s) = sso else { return goto("$base/login") }
     let k = match known(doors, s, false) { .Ok(k) => k, .Err(_) => return sso_sorry(doors, product, base, 503, "The sign-in server of the company does not answer just now.") }
@@ -186,7 +195,17 @@ pub fn sso_start(doors: std.sync.Shared<std.sync.Mutex<Doors>>, product: str, ba
     let challenge = std.enc.base64_str(std.crypto.sha256(part(seed, "verifier")), .UrlNoPad)
     let q = query([("response_type", "code"), ("client_id", s.client.clone()), ("redirect_uri", s.back.clone()), ("scope", s.scopes.clone()), ("state", part(seed, "state")), ("nonce", part(seed, "nonce")), ("code_challenge", challenge), ("code_challenge_method", "S256")])
     let to = k.meta.authorization_endpoint.clone()
-    goto("$to${if to.contains("?") { "&" } else { "?" }}$q").with_header("Set-Cookie", sso_cookie(s, seed, PATIENCE.to_u64()))
+    let r = goto("$to${if to.contains("?") { "&" } else { "?" }}$q").with_header("Set-Cookie", sso_cookie(s, seed, PATIENCE.to_u64()))
+    if ask.is_empty() { return r }
+    (move r).with_added_header("Set-Cookie", sso_cookie(s, "${part(seed, "ask $ask")}.${std.enc.base64_str(ask, .UrlNoPad)}", PATIENCE.to_u64(), ASK_COOKIE))
+}
+
+/// What this very sign-in was begun for; empty = the pages. One that was left half way counts for nothing.
+pub fn sso_asked(cookies: str) -> str {
+    let (sum, raw) = match http.Cookie.get(cookies, ASK_COOKIE) { .Some(c) => { let v = c.split("."); if v.len() != 2 { return "" }; (v[0].clone(), v[1].clone()) }, .None => return "" }
+    let got: Option<str> = try { std.text.from_utf8(std.enc.base64_decode_vec(raw, .UrlNoPad)?)? }
+    let ask = got ?? ""
+    if std.crypto.ct_eq(sum, part(http.Cookie.get(cookies, SSO_COOKIE) ?? "", "ask $ask")) { ask } else { "" }
 }
 
 pub fn sso_sorry(doors: std.sync.Shared<std.sync.Mutex<Doors>>, product: str, base: str, code: u16, why: str) -> http.Response {
@@ -213,8 +232,15 @@ priv const AGAIN: str = "This sign-in is not of this browser or took too long. P
 priv const DOWN: str = "The sign-in server of the company does not answer just now."
 priv const ODD: str = "The answer of the sign-in server was not accepted. The reason is in the journal."
 
-/// Who came back. Nothing of the address counts before it is known that this browser began the sign-in.
+/// Who came back, when the lists of this package name them.
 pub fn sso_back(doors: std.sync.Shared<std.sync.Mutex<Doors>>, cookies: str, a: [(str, str)]) -> Result<Person, No> needs { http.Client, std.sys.Clock, crypto.Crypto } {
+    let got = sso_account(doors, cookies, a)
+    if got is .Ok(p) && !p.listed { return no("This account may not come in here.", "${p.name}: not on the list") }
+    got
+}
+
+/// Who came back, confirmed by the provider and by the domain. Nothing of the address counts before it is known that this browser began the sign-in.
+pub fn sso_account(doors: std.sync.Shared<std.sync.Mutex<Doors>>, cookies: str, a: [(str, str)]) -> Result<Person, No> needs { http.Client, std.sys.Clock, crypto.Crypto } {
     let sso = std.sync.Shared.with_mutex(doors) { mut d => d.sso.clone() }
     let .Some(s) = sso else { return no("Single sign-on is switched off.", "single sign-on is off") }
     let seed = http.Cookie.get(cookies, SSO_COOKIE) ?? ""
@@ -331,10 +357,13 @@ pub fn person_of(s: Sso, keys: str, token: str, nonce: str, now: i64) -> Result<
     let many = match t.claims.aud { .Some(a) => a.len(), .None => 0 }
     let azp = text_at(v, "azp")
     if (many > 1 || !azp.is_empty()) && azp != s.client { return no(ODD, "the token is for another application") }
-    let mail = std.text.lower(text_at(v, "email").trim())
+    let plain = std.text.lower(text_at(v, "email").trim())
+    let mail = if s.mail_claim == "email" { plain.clone() } else if claim_at(v, s.mail_claim) is .Some(c) { std.text.lower((c.as_str() ?? "").trim()) } else { "" }
     if mail.is_empty() || mail.len() > 200 || !mail.contains("@") { return no("Your account has no mail address here.", "no mail address in the token") }
     // true, or "true" as some send it. Said to be untrue is refused always; not said at all only with TRUST_EMAIL.
     let sure = match v.get_view("email_verified") { .Some(x) => if x.as_bool() is .Some(b) { b } else { (x.as_str() ?? "") == "true" }, .None => s.trust_mail }
+    // the provider vouches for the claim `email` only
+    if mail != plain && !s.trust_mail { sure = false }
     if !sure { return no("The sign-in server did not confirm that the mail address is yours.", "$mail: the address is not confirmed") }
     if !s.domains.is_empty() {
         let at = mail.len()
@@ -346,9 +375,9 @@ pub fn person_of(s: Sso, keys: str, token: str, nonce: str, now: i64) -> Result<
         if g.as_str() is .Some(one) { groups.push(std.text.lower(one)) }
         for i in 0..(if g.is_array() { g.len() } else { 0 }) { if g.at_view(i) is .Some(x) && x.as_str() is .Some(n) { groups.push(std.text.lower(n)) } }
     }
-    if in_list(s.admins, mail, groups) { return .Ok(Person { name: mail, admin: true }) }
-    if in_list(s.viewers, mail, groups) { return .Ok(Person { name: mail, admin: false }) }
-    no("This account may not come in here.", "$mail: not on the list")
+    if in_list(s.admins, mail, groups) { return .Ok(Person { name: mail, admin: true, groups }) }
+    if in_list(s.viewers, mail, groups) { return .Ok(Person { name: mail, admin: false, groups }) }
+    .Ok(Person { name: mail, admin: false, listed: false, groups })
 }
 
 test "addresses that may carry a secret" {

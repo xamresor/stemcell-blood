@@ -1,6 +1,6 @@
 Package {
     name: "panel"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "panel.main"
     deps: [
         Dep { name: "office", source: .Path { path: "office" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -1,4 +1,4 @@
-# The panel of Stem Cell in Blood, 0.1.0 alpha
+# The panel of Stem Cell in Blood, 0.1.1 alpha
 
 One program that shows a running Stem Cell in the browser: what waits for each worker, what gave up, which steps failed, what was
 spent. You can send a message again that gave up, and stop the workers for a while. It keeps a journal of who pressed what.
@@ -15,8 +15,8 @@ Linux on x86-64 with glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39 and
 As the same user that runs Stem Cell:
 
 ```
-curl -fsSLO https://stemcell.sereda.lv/download/stemcell-blood-0.1.0-linux-x64.tar.gz
-tar xzf stemcell-blood-0.1.0-linux-x64.tar.gz
+curl -fsSLO https://stemcell.sereda.lv/download/stemcell-blood-0.1.1-linux-x64.tar.gz
+tar xzf stemcell-blood-0.1.1-linux-x64.tar.gz
 mkdir -p -m 700 ~/.stem-panel
 stemcell-blood/panel key me ~/.stem-panel
 PANEL_LOOK_ONLY=true stemcell-blood/panel ~/stem-cell/state/out ~/.stem-panel

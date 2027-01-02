@@ -19,6 +19,8 @@ pub struct Entry {
     pub prev: str
 }
 
+pub const ERASED: str = "[erased]"
+
 /// An open journal. One process writes it, under a lock.
 pub struct Book { pub folder: str, day: str, n: i64, pub last: str, keep: i64, pub broken: str }
 
@@ -99,6 +101,46 @@ pub fn Book.write(mut b: Book, e: Entry) needs { std.sys.Fs, std.sys.Clock } {
         .Ok(_) => { b.n += 1; b.last = sha(line); b.broken = "" }
         .Err(x) => b.broken = "${x.kind}"
     }
+}
+
+/// Takes a person out of every line: the lines stay, without the name and without what they were about, and the sums after
+/// them are made anew. A place where the chain was broken before stays broken, so an erase hides nothing. How many lines.
+pub fn Book.erase(mut b: Book, who: str) -> Result<i64, str> needs { std.sys.Fs } {
+    let n: i64 = 0
+    let prev = ""
+    let was = ""
+    for d in days(b.folder) {
+        let .Some(t) = day_text(b.folder, d) else { b.broken = "erase"; return .Err("the day $d cannot be read, and the days after it were not touched") }
+        let out = ""
+        let changed = false
+        for row in std.text.lines(t) {
+            if row.is_empty() { out.push("\n"); continue }
+            let now = row.clone()
+            if (try std.json.decode<Entry>(row)) is .Ok(e) {
+                let mine = false
+                if e.who == who {
+                    mine = true
+                    e.who = ERASED
+                    e.about = ""
+                    if !e.note.is_empty() { e.note = ERASED }
+                }
+                if e.act != "call" && (e.about == who || e.about.starts_with("$who: ")) { mine = true; e.about = ERASED }
+                // somebody who was refused at the door has no name in the line yet, but the note says which account came
+                if e.note.starts_with("company account: $who: ") { mine = true; e.note = ERASED }
+                if mine { n += 1 }
+                let follows = !was.is_empty() && e.prev == was && was != prev
+                if follows { e.prev = prev.clone() }
+                if mine || follows { now = std.json.encode(e); changed = true }
+            }
+            out.push(now)
+            out.push("\n")
+            was = sha(row)
+            prev = sha(now)
+        }
+        if changed && (try std.sys.Fs.write_atomic("${b.folder}/$d.jsonl", out)) is .Err(x) { b.broken = "${x.kind}"; return .Err("the day $d cannot be written (${x.kind}), and the days after it were not touched") }
+    }
+    if b.last == was { b.last = prev }
+    .Ok(n)
 }
 
 /// Days older than the owner keeps them are deleted.

@@ -18,6 +18,8 @@ pub struct Key {
     /// The last day the key works, `2027-03-31`; empty = no end.
     pub until: str = ""
     pub off: bool = false
+    /// Accounts on the code host, for a server that takes rights from there.
+    pub logins: Vec<str> = []
 }
 
 @derive(std.Json)
