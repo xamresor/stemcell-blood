@@ -1,0 +1,52 @@
+/// What a journal line says about its price, as the pages add it up (cell/src/spend.ts). A line may leave anything out, and
+/// what it leaves out is not written again.
+namespace cells
+
+pub struct Took { pub cost: Option<f64> = .None, pub counted: f64 = 0.0, pub plan: bool = false, pub tokens: std.json.Value = std.json.Value.Null }
+
+pub fn no_cost() -> Took { Took { cost: .Some(0.0) } }
+
+pub fn took(v: std.json.Value) -> Took {
+    Took { cost: num_in(v, "costUsd"), counted: num_in(v, "countedUsd") ?? 0.0, plan: bool_in(v, "onPlan") ?? false, tokens: child(v, "tokens") }
+}
+
+priv fn add_tokens(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if a.is_null() { return b.clone() }
+    if b.is_null() { return a.clone() }
+    let o = Obj.new()
+    for name in ["input", "output"] { o.set(name, real((num_in(a, name) ?? 0.0) + (num_in(b, name) ?? 0.0))) }
+    let cached = (num_in(a, "cachedInput") ?? 0.0) + (num_in(b, "cachedInput") ?? 0.0)
+    if cached != 0.0 { o.set("cachedInput", real(cached)) }
+    o.done()
+}
+
+pub fn Took.plus(a: Took, b: Took) -> Took {
+    let cost: Option<f64> = if a.cost.is_some() || b.cost.is_some() { .Some((a.cost ?? 0.0) + (b.cost ?? 0.0)) } else { .None }
+    Took { cost, counted: a.counted + b.counted, plan: a.plan || b.plan, tokens: add_tokens(a.tokens, b.tokens) }
+}
+
+/// Sums end in noise, and a page prints what it gets.
+pub fn Took.rounded(t: Took) -> Took {
+    let cost: Option<f64> = match t.cost { .Some(c) => .Some(cents(c)), .None => .None }
+    Took { cost, counted: cents(t.counted), plan: t.plan, tokens: t.tokens.clone() }
+}
+
+priv fn cents(n: f64) -> f64 { (n * 1_000_000.0 + 0.5).floor() / 1_000_000.0 }
+
+pub fn Took.write(t: Took, mut o: Obj) {
+    if t.cost is .Some(c) { o.set("costUsd", real(c)) }
+    if t.counted != 0.0 { o.set("countedUsd", real(t.counted)) }
+    if t.plan { o.set("onPlan", truth(true)) }
+    if !t.tokens.is_null() { o.set("tokens", t.tokens.clone()) }
+}
+
+pub fn Took.value(t: Took) -> std.json.Value { let o = Obj.new(); t.write(mut o); o.done() }
+
+/// The words a page shows. Empty: no model was asked, so there is nothing to say about money.
+pub fn Took.words(t: Took) -> str {
+    let parts: Vec<str> = []
+    if t.cost is .Some(c) && c != 0.0 { parts.push(usd(c)) }
+    if t.counted != 0.0 { parts.push("price unknown, ${usd(t.counted)} counted") }
+    if !parts.is_empty() { return std.text.join(parts, " + ") }
+    if t.plan { "on plan" } else if !t.tokens.is_null() { usd(0.0) } else { "" }
+}

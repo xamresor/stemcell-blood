@@ -1,0 +1,167 @@
+/// How far one message has got, progress.sqlite (medium/src/progress.ts, cell/src/progress.ts). A run that was cut goes on
+/// from the last step that is done, and an answer of the model is not paid for twice. A run that failed starts again.
+namespace cells
+
+@derive(sql.Row)
+pub struct KeptRow { pub step: str, pub body: str, pub at: i64 }
+
+pub service Kept {
+    fn read(cell: str, key: str) -> Vec<KeptRow> fails { sql.Error }
+    fn write(cell: str, key: str, step: str, body: str) fails { sql.Error }
+    /// nobody has written this step yet? Then it is mine, and nobody else's
+    fn add(cell: str, key: str, step: str, body: str) -> bool fails { sql.Error }
+    fn remove(cell: str, key: str, step: str) fails { sql.Error }
+    fn forget(cell: str, key: str) fails { sql.Error }
+}
+
+pub layer Kept.Live: Kept needs { sql.Db, stem.Now } {
+    fn read(cell: str, key: str) -> Vec<KeptRow> fails { sql.Error } { sql"SELECT step, body, at FROM progress WHERE cell = $cell AND key = $key".query_as<KeptRow>()? }
+    fn write(cell: str, key: str, step: str, body: str) fails { sql.Error } {
+        let now = stem.Now.ms()
+        let _ = sql"INSERT OR REPLACE INTO progress (cell, key, step, body, at) VALUES ($cell, $key, $step, $body, $now)".exec()?
+    }
+    fn add(cell: str, key: str, step: str, body: str) -> bool fails { sql.Error } {
+        let now = stem.Now.ms()
+        sql"INSERT OR IGNORE INTO progress (cell, key, step, body, at) VALUES ($cell, $key, $step, $body, $now)".exec()? > 0
+    }
+    fn remove(cell: str, key: str, step: str) fails { sql.Error } { let _ = sql"DELETE FROM progress WHERE cell = $cell AND key = $key AND step = $step".exec()? }
+    fn forget(cell: str, key: str) fails { sql.Error } { let _ = sql"DELETE FROM progress WHERE cell = $cell AND key = $key".exec()? }
+}
+
+pub fn open_progress() needs { sql.Db, stem.Now } fails { sql.Error, stem.NewerSchema } {
+    climb(["CREATE TABLE IF NOT EXISTS progress (cell TEXT NOT NULL, key TEXT NOT NULL, step TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cell, key, step))"])?
+    let old = stem.Now.ms() - 90 * 86_400_000
+    let _ = sql"DELETE FROM progress WHERE at < $old".exec()?
+}
+
+/// A page fetched yesterday is yesterday's page.
+priv const FRESH_MS: i64 = 86_400_000
+
+pub struct KeptStep { pub output: std.json.Value, pub evidence: Vec<str>, pub trust: Option<Trust>, pub spend: Spend, pub did: Option<Vec<std.json.Value>> = .None }
+
+/// One message on its way. Two runs stand at the same place when the worker, its settings, the message and every output so
+/// far are the same; the mark of that is the one of the release, so either of the two can go on for the other.
+pub struct Way { pub cell: str, pub key: str, pub run_id: str, seed: str, rows: Vec<KeptRow> }
+
+/// Each part with its length before it, so that two lists of parts never look the same.
+priv fn sha_of(parts: Vec<str>) -> str {
+    let all = ""
+    for p in parts { all.push("${js_len(p)}:"); all.push(p) }
+    sha(all)
+}
+
+/// Where the run stands now: the mark of everything that the next step is made from.
+pub fn Way.place(w: Way, ctx: Ctx) -> str { sha_of([w.seed.clone(), std.json.encode(list([ctx.input.clone(), ctx.state_value()]))]) }
+
+/// Everything a worker is made of, as one mark.
+pub fn folder_digest(root: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let all: Vec<u8> = []
+    try { digest_in(mut all, root, "")? } catch { std.sys.IoError { kind, path } => fail Trouble.Failed { message: "$path: $kind" } }
+    std.enc.hex_str(std.crypto.sha256(all))
+}
+
+priv fn digest_in(mut all: Vec<u8>, root: str, under: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list("$root$under")?
+    entries.sort_by({ a, b => a.name.cmp(b.name) })
+    for e in entries {
+        if e.name == "test" || e.name == "node_modules" || e.name == "__pycache__" { continue }
+        let path = "$under/${e.name}"
+        if e.kind is .Dir { if !e.name.starts_with(".") { digest_in(mut all, root, path)? }; continue }
+        let name = path[1..path.len()].clone()
+        let body: Vec<u8> = []
+        let size: u64 = 0
+        if e.kind is .File { body = std.sys.Fs.read("$root$path")?; size = body.len() }
+        else if e.kind is .Symlink { let to = std.sys.Fs.read_link("$root$path")?; size = js_len(to); body.push_str(to) }
+        else { continue }
+        all.push_str("${js_len(name)}:$name$size:")
+        all.append_cloned(body)
+    }
+}
+
+pub fn start_way(m: Manifest, root: str, ctx: Ctx, corrections: Vec<str>) -> Way needs { Kept, std.sys.Fs, stem.Now } fails { Trouble, sql.Error } {
+    let nothing: Vec<std.json.Value> = []
+    for _ in m.steps { nothing.push(.Null) }
+    let seed = sha_of(["format 1", folder_digest(root)?, std.json.encode(ctx.config), ctx.kind.clone(), std.json.encode(texts(corrections)), std.json.encode(list(nothing))])
+    let w = Way { cell: m.name.clone(), key: ctx.message_key.clone(), run_id: ctx.run_id.clone(), seed, rows: Kept.read(m.name, ctx.message_key)? }
+    let here = w.place(ctx)
+    for r in w.rows { if w.follows(r, here) is .Some(e) { w.run_id = str_in(e, "run") ?? w.run_id.clone(); break } }
+    w
+}
+
+/// What is kept of this step, if it was made where the run stands now, not long ago, and its files are still there.
+priv fn Way.follows(w: Way, r: KeptRow, here: str) -> Option<std.json.Value> needs { std.sys.Fs, stem.Now } {
+    let e = std.json.Value.parse(r.body) ?? std.json.Value.Null
+    if !there(e, "result") || str_in(e, "after") != .Some(here.clone()) || stem.Now.ms() - r.at >= FRESH_MS { return .None }
+    for f in strs_in(child(e, "result"), "evidence") { if !exists(f) { return .None } }
+    .Some(e)
+}
+
+priv fn kept_in(e: std.json.Value) -> KeptStep {
+    let k = child(e, "result")
+    KeptStep { output: normal(child(k, "output")), evidence: strs_in(k, "evidence"), trust: if there(k, "trust") { .Some(read_trust(child(k, "trust"))) } else { .None }, spend: read_spend(child(k, "spend")), did: read_deeds(child(k, "did")) }
+}
+
+/// Asked before every step: what it gave the last time.
+pub fn Way.reuse(w: Way, step: str, here: str) -> Option<KeptStep> needs { std.sys.Fs, stem.Now } {
+    for r in w.rows { if r.step == step { if w.follows(r, here) is .Some(e) { return .Some(kept_in(e)) } } }
+    .None
+}
+
+// ── what is done outside, and never twice ──
+
+pub enum Began {
+    /// nobody has done it
+    Go,
+    /// it was done, and this is what it gave
+    Done { kept: KeptStep },
+    /// it was begun, and nobody knows how it ended
+    Unknown,
+    /// somebody began it after this run had started, so the message is theirs now
+    Lost,
+}
+
+/// Written down before the action, so that whoever finds the message after a crash knows that it may have happened.
+pub fn Way.begin(w: Way, step: str, here: str) -> Began needs { Kept } fails { sql.Error } {
+    for r in w.rows {
+        if r.step != step { continue }
+        let e = std.json.Value.parse(r.body) ?? std.json.Value.Null
+        return if there(e, "result") { .Done { kept: kept_in(e) } } else { .Unknown }
+    }
+    if Kept.add(w.cell, w.key, step, std.json.encode(w.entry(here).done()))? { .Go } else { .Lost }
+}
+
+/// The action itself says that it did not happen.
+pub fn Way.did_not_happen(w: Way, step: str) needs { Kept } fails { sql.Error } { Kept.remove(w.cell, w.key, step)? }
+
+/// The run failed: the next try starts from the first step, and only what was done outside stays done.
+pub fn Way.failed(w: Way, m: Manifest, kind: str) needs { Kept } fails { sql.Error } {
+    for r in Kept.read(w.cell, w.key)? {
+        let act = false
+        for s in m.steps { if s.name == r.step && s.acts_once(kind) { act = true } }
+        if !act { Kept.remove(w.cell, w.key, r.step)?; continue }
+        let e = Obj.of(std.json.Value.parse(r.body) ?? std.json.Value.Null)
+        e.text("after", "")
+        Kept.write(w.cell, w.key, r.step, std.json.encode(e.done()))?
+    }
+}
+
+priv fn Way.entry(w: Way, here: str) -> Obj {
+    let e = Obj.new()
+    e.text("run", w.run_id)
+    e.text("after", here)
+    e
+}
+
+pub fn Way.keep(w: Way, step: str, here: str, k: KeptStep) needs { Kept } fails { sql.Error } {
+    let spend = Obj.new()
+    k.spend.write(mut spend)
+    let r = Obj.new()
+    r.set("output", k.output.clone())
+    r.set("evidence", texts(k.evidence))
+    if k.trust is .Some(t) { r.set("trust", t.value()) }
+    r.set("spend", spend.done())
+    if k.did is .Some(d) { r.set("did", if d.len() == 1 { d[0].clone() } else { list(d) }) }
+    let e = w.entry(here)
+    e.set("result", r.done())
+    Kept.write(w.cell, w.key, step, std.json.encode(e.done()))?
+}

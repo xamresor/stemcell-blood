@@ -1,0 +1,92 @@
+/// The view `runs`: the one journal by run, newest first, and what it took (cell/src/view-runs.ts).
+namespace cells
+
+/// How many journal lines one page reads: a few hundred runs.
+priv const RUNS_READ: i64 = 2000
+
+/// A run that only drew a page or wrote down that somebody looked at one.
+pub fn is_page_run(run_id: str) -> bool { run_id.starts_with("serve:") || run_id.starts_with("view:") }
+
+priv struct Row { priv run_id: str, priv cell: str, priv began: str, priv ms: f64, priv took: Took, priv status: str, priv steps: Vec<std.json.Value>, priv extra: Obj }
+
+priv fn weight(status: str) -> i64 { match status { "needs_human" => 1, "failed" => 2, _ => 0 } }
+
+pub fn runs_view(ctx: Ctx) -> std.json.Value needs { Diary } fails { sql.Error } {
+    let query = child(ctx.input, "query")
+    let cell = strip(said(query, "cell", ""))
+    let status = strip(said(query, "status", ""))
+    let limit = counted(query, "limit", 100.0) ?? 0.0
+    let most = if limit > 0.0 && limit - limit == 0.0 { std.num.min(limit, 500.0) } else { 100.0 }
+    let pages = match child(query, "pages") { .Str { value } => value == "1", .Bool { value } => value, _ => false }
+
+    let rows: Vec<Row> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    for e in Diary.read(Look { cell, most: RUNS_READ })? {
+        let id = said(e, "runId", "undefined")
+        let when = str_in(e, "ts") ?? ""
+        let i = match at.lookup(id) {
+            .Some(i) => i
+            .None => { at.insert(id.clone(), rows.len()); rows.push(Row { run_id: id.clone(), cell: str_in(e, "cell") ?? "", began: when.clone(), ms: 0.0, took: no_cost(), status: "ok", steps: [], extra: Obj.new() }); rows.len() - 1 }
+        }
+        let ended = str_in(e, "status") ?? "ok"
+        let own = took(e)
+        let s = Obj.new()
+        s.set("step", child(e, "step"))
+        s.set("executor", child(e, "executor"))
+        s.set("ms", child(e, "ms"))
+        s.text("status", ended)
+        s.text("ts", when)
+        own.write(mut s)
+        s.text("price", own.words())
+        for name in ["note", "shadowMatched", "replayed"] { if there(e, name) { s.set(name, child(e, name)) } }
+        if yes_in(e, "resumed") { s.set("resumed", truth(true)) }
+        rows[i].steps.push(s.done())
+        rows[i].ms += num_in(e, "ms") ?? 0.0
+        rows[i].took = rows[i].took.plus(own).rounded()
+        // the release adds these names behind the others, each at the moment when it first has something to say
+        let sum = Obj.of(rows[i].took.value())
+        for k in 0..sum.names.len() { if sum.names[k] != "costUsd" { rows[i].extra.set(sum.names[k], sum.values[k].clone()) } }
+        if weight(ended) > weight(rows[i].status) { rows[i].status = ended.clone() }
+        if when < rows[i].began { rows[i].began = when.clone() }
+    }
+    rows.sort_by({ a, b => b.began.cmp(a.began) })
+
+    let page_runs: i64 = 0
+    let cells: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    let sum = no_cost()
+    let n: (i64, i64, i64) = (0, 0, 0)
+    for r in rows {
+        if is_page_run(r.run_id) { page_runs += 1; if !pages { continue } }
+        if !cells.contains(r.cell) { cells.push(r.cell.clone()) }
+        if (status == "ok" || status == "needs_human" || status == "failed") && r.status != status { continue }
+        if out.len().to_f64() >= most.floor() { continue }
+        match r.status { "ok" => n.0 += 1, "needs_human" => n.1 += 1, _ => n.2 += 1 }
+        sum = sum.plus(r.took).rounded()
+        let o = Obj.new()
+        o.text("runId", r.run_id)
+        o.text("cell", r.cell)
+        o.text("startedAt", r.began)
+        o.set("ms", real(r.ms))
+        o.set("costUsd", real(r.took.cost ?? 0.0))
+        o.text("price", r.took.words())
+        o.text("status", r.status)
+        o.set("steps", list(r.steps))
+        for k in 0..r.extra.names.len() { o.set(r.extra.names[k], r.extra.values[k].clone()) }
+        out.push(o.done())
+    }
+    cells.sort()
+    let t = Obj.new()
+    t.whole("runs", out.len().to_i64())
+    t.whole("ok", n.0)
+    t.whole("needsHuman", n.1)
+    t.whole("failed", n.2)
+    sum.write(mut t)
+    let v = Obj.new()
+    v.set("runs", list(out))
+    v.set("totals", t.done())
+    v.text("price", sum.words())
+    v.set("cells", texts(cells))
+    v.whole("pageRuns", page_runs)
+    v.done()
+}

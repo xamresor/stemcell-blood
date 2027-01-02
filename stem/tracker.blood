@@ -1,0 +1,312 @@
+/// The cell `pipeline-tracker` of Stem Cell, the part that answers a question: it reads the contact book from the disk,
+/// finds what is overdue, stalled, quiet and coming up, and writes one message. The same book and the same words as
+/// genome/pipeline-tracker/steps/{store,flags,notify-step}.ts; race/ask.py compares the answers letter by letter.
+namespace stem
+
+@derive(std.Json)
+priv struct Gdpr { last_contact_date: Option<str> = .None, do_not_contact: Option<bool> = .None }
+
+@derive(std.Json)
+priv struct Person {
+    id: str,
+    first_name: str,
+    last_name: str,
+    current_title: Option<str> = .None,
+    current_company_id: Option<str> = .None,
+    status: str = "",
+    gdpr: Option<Gdpr> = .None,
+}
+
+@derive(std.Json)
+priv struct Company { id: str, name: str }
+
+@derive(std.Json)
+priv struct Assignment { id: str, role_title: str }
+
+@derive(std.Json)
+priv struct Candidacy {
+    id: str,
+    person_id: str,
+    assignment_id: str,
+    stage: str,
+    next_action_date: Option<str> = .None,
+    last_activity_at: Option<str> = .None,
+    disqualify_reason: Option<str> = .None,
+    updated: str,
+}
+
+@derive(std.Json)
+priv struct Activity {
+    id: str,
+    body: str,
+    parent_type: str,
+    parent_id: str,
+    follow_up_date: Option<str> = .None,
+    done: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct Item { kind: str, id: str, who: str, what: str, date: str, days: i64 }
+
+@derive(std.Json)
+priv struct Counts { overdue: u64, stalled: u64, quiet: u64, upcoming: u64, people: u64, open: i64 }
+
+/// What the step `collect` gives, field by field in the order of the release, so that its mark in the journal is the same.
+@derive(std.Json)
+pub struct Findings {
+    overdue: Vec<Item>,
+    stalled: Vec<Item>,
+    quiet: Vec<Item>,
+    upcoming: Vec<Item>,
+    counts: Counts,
+    today: str,
+    @std.Json(rename: "hasAny") has_any: u64,
+}
+
+priv struct Book {
+    people: Vec<Person>,
+    companies: Vec<Company>,
+    assignments: Vec<Assignment>,
+    candidacies: Vec<Candidacy>,
+    activities: Vec<Activity>,
+}
+
+@derive(Show)
+pub struct BadBook { pub file: str }
+
+const COLD_DAYS: i64 = 21
+const QUIET_DAYS: i64 = 90
+const UPCOMING_DAYS: i64 = 7
+const MAX_ITEMS: u64 = 15
+const LAST_STAGE: str = "Placed"
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { BadBook } {
+    let .Ok(raw) = try std.sys.Fs.read(path) else { fail BadBook { file: path.clone() } }
+    let .Ok(t) = try raw.to_str() else { fail BadBook { file: path.clone() } }
+    t.clone()
+}
+
+priv fn folder(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(path) else { return [] }
+    let names: Vec<str> = []
+    for e in all { if e.name.ends_with(".json") { names.push("$path/${e.name}") } }
+    names.sort()
+    names
+}
+
+priv fn cards<T: std.Json>(path: str) -> Vec<T> needs { std.sys.Fs } fails { BadBook } {
+    let out: Vec<T> = []
+    for f in folder(path) {
+        let .Ok(card) = try std.json.decode<T>(text_of(f)?) else { fail BadBook { file: f.clone() } }
+        out.push(card)
+    }
+    out
+}
+
+priv fn list_in<T: std.Json>(path: str) -> Vec<T> needs { std.sys.Fs } fails { BadBook } {
+    let .Ok(all) = try std.json.decode<Vec<T>>(text_of(path)?) else { fail BadBook { file: path.clone() } }
+    all
+}
+
+/// The number of the day of `2026-09-10` or `2026-09-10T12:00:00Z`.
+pub fn day_number(iso: str) -> i64 {
+    if iso.len() < 10 { return 0 }
+    let y = std.num.parse_i64(iso[0..4]) ?? 1970
+    let m = std.num.parse_i64(iso[5..7]) ?? 1
+    let d = std.num.parse_i64(iso[8..10]) ?? 1
+    // days since 1970-01-01 of the civil calendar
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// One line of a note, cut at 160 characters.
+pub fn clip(s: str) -> str {
+    let one = ""
+    for w in s.split_whitespace() { one = if one.is_empty() { w.clone() } else { "$one $w" } }
+    let n: u64 = 0
+    let cut: u64 = 0
+    let at: u64 = 0
+    for c in one.chars() {
+        if n == 159 { cut = at }
+        n += 1
+        let code: u32 = c
+        at += if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+    }
+    if n <= 160 { one } else { "${one[0..cut].trim_end()}…" }
+}
+
+priv fn line(i: Item) -> str {
+    match i.kind {
+        "followup" => "• ${i.who} — \"${clip(i.what)}\" was due ${i.date} (${i.days}d ago)"
+        "next_action" => "• ${i.who} — ${clip(i.what)}, next action was ${i.date} (${i.days}d ago)"
+        "stalled" => "• ${i.who} — ${clip(i.what)}, nothing since ${i.date} (${i.days}d)"
+        "quiet" => "• ${i.who} — ${clip(i.what)}, last contact ${i.date} (${i.days}d)"
+        _ => "• ${if i.days == 0 { "today" } else { "in ${i.days}d" }} · ${i.who} — ${clip(i.what)}${if i.date.is_empty() { "" } else { " (${i.date})" }}"
+    }
+}
+
+priv fn block(mut out: Vec<str>, title: str, items: Vec<Item>) {
+    if items.is_empty() { return }
+    out.push("$title (${items.len()})")
+    for k in 0..items.len() { if k < MAX_ITEMS { out.push(line(items[k])) } }
+    if items.len() > MAX_ITEMS { out.push("  … and ${items.len() - MAX_ITEMS} more") }
+    out.push("")
+}
+
+/// The step `collect`.
+pub fn collect(dir: str, today_iso: str) -> Findings needs { std.sys.Fs } fails { BadBook } {
+    let b = Book {
+        people: cards<Person>("$dir/person")?,
+        companies: cards<Company>("$dir/company")?,
+        assignments: cards<Assignment>("$dir/assignment")?,
+        candidacies: list_in<Candidacy>("$dir/candidacies.json")?,
+        activities: list_in<Activity>("$dir/activities.json")?,
+    }
+    let today = day_number(today_iso)
+    let names: std.Map<str, str> = std.Map.new()
+    for p in b.people { names.insert(p.id.clone(), "${p.first_name} ${p.last_name}".trim().clone()) }
+    let titles: std.Map<str, str> = std.Map.new()
+    for a in b.assignments { titles.insert(a.id.clone(), a.role_title.clone()) }
+    let firms: std.Map<str, str> = std.Map.new()
+    for c in b.companies { firms.insert(c.id.clone(), c.name.clone()) }
+    let whose: std.Map<str, str> = std.Map.new()
+    for c in b.candidacies { whose.insert(c.id.clone(), names.get(c.person_id) ?? c.person_id.clone()) }
+
+    let overdue: Vec<Item> = []
+    let upcoming: Vec<Item> = []
+    let stalled: Vec<Item> = []
+    let quiet: Vec<Item> = []
+    for a in b.activities {
+        let .Some(date) = a.follow_up_date else { continue }
+        if date.is_empty() || (a.done ?? false) { continue }
+        let id = a.parent_id.clone()
+        let who = match a.parent_type {
+            "person" => names.get(id) ?? id
+            "candidacy" => whose.get(id) ?? id
+            "assignment" => titles.get(id) ?? id
+            "company" => firms.get(id) ?? id
+            _ => id
+        }
+        let d = day_number(date) - today
+        if d < 0 { overdue.push(Item { kind: "followup", id: a.id.clone(), who: who.clone(), what: a.body.clone(), date: date.clone(), days: -d }) }
+        else if d <= UPCOMING_DAYS { upcoming.push(Item { kind: "upcoming", id: a.id.clone(), who: who.clone(), what: a.body.clone(), date: date.clone(), days: d }) }
+    }
+    let open: i64 = 0
+    for c in b.candidacies {
+        if c.stage == LAST_STAGE || !(c.disqualify_reason ?? "").is_empty() { continue }
+        open += 1
+        let who = names.get(c.person_id) ?? c.person_id.clone()
+        let what = "${titles.get(c.assignment_id) ?? c.assignment_id.clone()} · ${c.stage}"
+        let next = c.next_action_date ?? ""
+        if !next.is_empty() {
+            let d = day_number(next) - today
+            // the same promise on the same day is listed once
+            let twice = false
+            for o in overdue { if o.kind == "followup" && o.who == who && o.date == next { twice = true } }
+            for o in upcoming { if o.who == who && o.date == next { twice = true } }
+            if !twice {
+                if d < 0 { overdue.push(Item { kind: "next_action", id: c.id.clone(), who: who.clone(), what: what.clone(), date: next.clone(), days: -d }) }
+                else if d <= UPCOMING_DAYS { upcoming.push(Item { kind: "upcoming", id: c.id.clone(), who: who.clone(), what: what.clone(), date: next.clone(), days: d }) }
+            }
+        }
+        let last = c.last_activity_at ?? c.updated.clone()
+        let idle = today - day_number(last)
+        if idle >= COLD_DAYS { stalled.push(Item { kind: "stalled", id: c.id.clone(), who: who.clone(), what, date: last[0..10].clone(), days: idle }) }
+    }
+    for p in b.people {
+        let .Some(g) = p.gdpr else { continue }
+        if p.status != "active" || (g.do_not_contact ?? false) { continue }
+        let last = g.last_contact_date ?? ""
+        if last.is_empty() { continue }
+        let idle = today - day_number(last)
+        if idle < QUIET_DAYS { continue }
+        let title = p.current_title ?? ""
+        let firm = firms.get(p.current_company_id ?? "") ?? ""
+        let what = if title.is_empty() && firm.is_empty() { "—" } else if title.is_empty() { firm.clone() } else if firm.is_empty() { title.clone() } else { "$title · $firm" }
+        quiet.push(Item { kind: "quiet", id: p.id.clone(), who: names.get(p.id) ?? "", what: what.clone(), date: last.clone(), days: idle })
+    }
+    overdue.sort_by({ a, b => b.days.cmp(a.days) })
+    stalled.sort_by({ a, b => b.days.cmp(a.days) })
+    quiet.sort_by({ a, b => b.days.cmp(a.days) })
+    upcoming.sort_by({ a, b => a.days.cmp(b.days) })
+
+    let counts = Counts { overdue: overdue.len(), stalled: stalled.len(), quiet: quiet.len(), upcoming: upcoming.len(), people: b.people.len(), open }
+    let has_any = overdue.len() + stalled.len() + quiet.len() + upcoming.len()
+    Findings { overdue, stalled, quiet, upcoming, counts, today: today_iso.clone(), has_any }
+}
+
+/// The words of the step `notify`.
+pub fn render(f: Findings) -> str {
+    let body: Vec<str> = []
+    block(mut body, "⏰ Overdue", f.overdue)
+    block(mut body, "🧊 Stalled opportunities", f.stalled)
+    block(mut body, "🤫 Gone quiet", f.quiet)
+    block(mut body, "📅 Coming up", f.upcoming)
+    if body.is_empty() { return "Contact book · ${f.today}\nAll clear: nothing overdue, nothing stalled, nobody gone quiet. ${f.counts.open} open, ${f.counts.people} people." }
+    let text = "Contact book · ${f.today} · ${f.counts.open} open · ${f.counts.people} people\n"
+    for l in body { text = "$text\n$l" }
+    text.trim_end().clone()
+}
+
+// ── the worker ──
+
+@derive(std.Json)
+priv struct Question { chat_id: i64, source: str, today: str }
+
+@derive(std.Json)
+priv struct Meta { @std.Json(rename: "stemcell.payload") payload: Question, @std.Json(rename: "stemcell.source") source: str, @std.Json(rename: "stemcell.type") asked: str }
+
+@derive(std.Json)
+priv struct Asked { id: str, @std.Json(rename: "contextId") trace: str, metadata: Meta }
+
+@derive(std.Json)
+priv struct Reply { chat_id: i64, text: str }
+
+@derive(std.Json)
+priv struct Emit { @std.Json(rename: "type") kind: str, payload: Reply, idempotency_key: str }
+
+@derive(std.Json)
+priv struct Told { text: str, counts: Counts, told: u64, decisions: u64, emit: Vec<Emit> }
+
+priv const CELL: str = "pipeline-tracker"
+priv const ANSWER: str = "task.comms.telegram_reply_requested"
+
+priv fn step_done(run: str, step: str, began: i64, output: str) needs { Journal, Now } fails { sql.Error } {
+    let now = Now.ms()
+    let l = StepLine { ts: stamp(now), run_id: run.clone(), cell: CELL, step: step.clone(), name: step.clone(), executor: "code", ms: now - began, output_hash: output_hash(output), status: "ok" }
+    Journal.append(Event { cell: CELL, step: step.clone(), kind: .None, at_ms: now, body: std.json.encode(l) })?
+}
+
+/// Takes questions until none has come for two seconds, and answers each into the queue of the cell that sends.
+pub fn track(dir: str, who: str) needs { sql.Db, Journal, Now, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError, std.json.Bad, BadBook } {
+    let bus = Spool {}
+    let last = Now.ms()
+    while Now.ms() - last < 2000 {
+        if bus.claim_next(CELL, .None)? is .Some(c) {
+            let taken = Now.ms()
+            let asked = std.json.decode<Asked>(c.body)?
+            let run = asked.id.clone()
+            let q = asked.metadata.payload
+            let found = collect(dir, q.today)?
+            step_done(run, "collect", taken, std.json.encode(found))?
+            let began = Now.ms()
+            let text = render(found)
+            let key = "crm-tracker:tg:${q.source}"
+            let told = Told { text: text.clone(), counts: found.counts, told: 1, decisions: 0, emit: [Emit { kind: ANSWER, payload: Reply { chat_id: q.chat_id, text: text.clone() }, idempotency_key: key.clone() }] }
+            step_done(run, "notify", began, std.json.encode(told))?
+            // first the answer, then the line of the run, and only then is the question settled: a crash in between repeats, it never loses
+            let _ = bus.enqueue("telegram-gateway", Wire { idem_key: key.clone(), kind: ANSWER, body: std.json.encode(Reply { chat_id: q.chat_id, text }) }, 0)?
+            let now = Now.ms()
+            let l = RunLine { ts: stamp(now), kind: "run", step: "run", executor: "code", output_hash: "", status: "ok", cell: CELL, run_id: run.clone(), asked: asked.metadata.asked.clone(), outcome: "ok", ms: now - taken, spend: Spend { cost_usd: 0 }, trace: asked.trace.clone(), source: asked.metadata.source.clone(), emitted: [ANSWER] }
+            Journal.append(Event { cell: CELL, step: "run", kind: .Some("run"), at_ms: now, body: std.json.encode(l) })?
+            let settled = bus.complete(c.seq, c.attempts)?
+            last = Now.ms()
+            std.sys.Stdio.write_out("${c.seq} $who ${c.attempts} $settled $taken $last\n")?
+        } else {
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+}

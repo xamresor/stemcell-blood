@@ -1,0 +1,138 @@
+/// A step in another language (cell/src/worker.ts): a program that gets one line of JSON and answers with one.
+namespace cells
+
+/// Runs a program to its end with `input` on its stdin.
+pub fn run_program(argv: Vec<str>, cwd: str, env: Option<Vec<str>>, input: str, timeout_ms: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    cmd.timeout_ns = timeout_ms * 1_000_000
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    // a program that does not read to the end is no mistake by itself: its answer decides
+    let _ = try c.write_all(input)
+    c.close()?
+}
+
+pub fn Paths.value(p: Paths) -> std.json.Value {
+    let paths = Obj.new()
+    paths.text("cellRoot", p.cell_root)
+    paths.text("instanceRoot", p.instance)
+    paths.text("cellOut", p.cell_out)
+    paths.text("cellRuns", p.cell_runs)
+    paths.done()
+}
+
+pub fn read_paths(v: std.json.Value) -> Paths { Paths { cell_root: str_in(v, "cellRoot") ?? "", cell_out: str_in(v, "cellOut") ?? "", cell_runs: str_in(v, "cellRuns") ?? "", instance: str_in(v, "instanceRoot") ?? "" } }
+
+/// What a step is asked, in the words of the protocol.
+pub fn request_of(step: str, ctx: Ctx) -> Obj {
+    let q = Obj.new()
+    q.whole("protocol", 1)
+    q.text("runId", ctx.run_id)
+    q.text("messageKey", ctx.message_key)
+    q.text("cell", ctx.cell)
+    q.maybe("workflow", ctx.workflow)
+    q.text("type", ctx.kind)
+    q.text("step", step)
+    q.set("input", ctx.input.clone())
+    q.set("state", ctx.state_value())
+    q.set("config", ctx.config.clone())
+    q.set("trust", ctx.trust.value())
+    q.set("paths", ctx.paths.value())
+    q
+}
+
+/// The command as it is, or the same one behind the walls.
+pub fn behind_walls(around: Around, argv: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(j) = around.jail else { return argv.clone() }
+    let all: Vec<str> = ["bwrap"]
+    for w in walls(j) { all.push(w.clone()) }
+    all.push("--")
+    for w in argv { all.push(w.clone()) }
+    all
+}
+
+pub fn run_worker(step: Step, ctx: Ctx, line: str, around: Around) -> Done needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let argv: Vec<str> = []
+    for w in line.split(" ") { if !w.trim().is_empty() { argv.push(w.trim().clone()) } }
+    if argv.is_empty() { fail Trouble.Failed { message: "worker command is empty" } }
+    let out = try { run_program(behind_walls(around, argv), ctx.paths.cell_root, .Some(around.env.clone()), "${std.json.encode(request_of(step.name, ctx).done())}\n", 300_000)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail Trouble.Silent { who: "its worker", message: "worker \"$line\" timed out after 300000 ms" }
+        std.sys.IoError { kind, .. } => fail Trouble.Failed { message: "worker \"$line\" could not be started: $kind" }
+    }
+    read_answer(out)?
+}
+
+/// One of the steps of this program, started once more behind the walls. The engine stays outside.
+pub fn run_inside(code: str, step: Step, ctx: Ctx, around: Around) -> Done needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let .Ok(me) = try std.sys.Process.self_path() else { fail Trouble.Failed { message: "this program does not know where it lies" } }
+    let q = request_of(step.name, ctx)
+    q.text("trace", ctx.trace)
+    q.text("source", ctx.source)
+    q.maybe("cause", ctx.cause)
+    q.set("spent", real(ctx.spent))
+    q.set("counted", real(ctx.counted))
+    // as long as one run may keep its message (lease.blood)
+    let out = try { run_program(behind_walls(around, [me, "step", code.clone()]), ctx.paths.cell_root, .Some(around.env.clone()), "${std.json.encode(q.done())}\n", 1_800_000)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail Trouble.Silent { who: "its own step", message: "\"${step.name}\" timed out after 1800000 ms" }
+        std.sys.IoError { kind, .. } => fail Trouble.Failed { message: "\"${step.name}\" could not be started in its jail: $kind" }
+    }
+    read_answer(out)?
+}
+
+/// The other side of it: reads the question, runs the step and writes the answer.
+pub fn serve_step(at: str, line: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Env, stem.Now, Web, Keys } {
+    let q = normal(std.json.Value.parse(line) ?? std.json.Value.Null)
+    let r = Obj.new()
+        let .Some(code) = find_code(at) else { r.set("ok", truth(false)); r.text("error", "no such step: $at"); return std.json.encode(r.done()) }
+    let state: Vec<Named> = []
+    if child(q, "state") is .Object { keys, values } { for i in 0..keys.len() { state.push(Named { name: keys.get(i).clone(), value: values.get(i).clone() }) } }
+    let ctx = Ctx {
+        run_id: str_in(q, "runId") ?? "", message_key: str_in(q, "messageKey") ?? "", cell: str_in(q, "cell") ?? "", workflow: str_in(q, "workflow"), kind: str_in(q, "type") ?? "",
+        trace: str_in(q, "trace") ?? "", source: str_in(q, "source") ?? "", cause: str_in(q, "cause"), input: child(q, "input"), state, config: child(q, "config"),
+        paths: read_paths(child(q, "paths")),
+        trust: read_trust(child(q, "trust")), spent: num_in(q, "spent") ?? 0.0, counted: num_in(q, "counted") ?? 0.0,
+    }
+    match (try run_code(code, ctx)) {
+        .Ok(d) => {
+            r.set("ok", truth(true))
+            r.set("output", d.output.clone())
+            r.set("evidence", texts(d.evidence))
+            if d.trust is .Some(t) { r.set("trust", t.value()) }
+            if d.cost_usd is .Some(c) { r.set("costUsd", real(c)) }
+            if d.did is .Some(x) { r.set("did", list(x)) }
+            r.maybe("person", d.person)
+            r.maybe("askModel", d.ask_model)
+        }
+        .Err(t) => {
+            r.set("ok", truth(false))
+            r.text("error", t.message())
+            match t { .Person { .. } => r.set("needsHuman", truth(true)), .Silent { who, .. } => r.text("silent", who), .Fault { code, .. } => r.text("code", code), .Failed { .. } => () }
+        }
+    }
+    std.json.encode(r.done())
+}
+
+/// The last line of what it has written is the answer. Anything else is silence: nobody knows what it has done.
+priv fn read_answer(out: std.sys.Output) -> Done fails { Trouble } {
+    let last = ""
+    for l in out.stdout.lines() { if !l.trim().is_empty() { last = l.trim().clone() } }
+    let wrong = if last.is_empty() { "worker wrote nothing to stdout (a worker answers with exactly one JSON line)" } else { "" }
+    let r = normal(std.json.Value.parse(last) ?? std.json.Value.Null)
+    if wrong.is_empty() && bool_in(r, "ok").is_none() { wrong = if r.is_object() { "worker response must be an object with \"ok\": ${cut(last, 200)}" } else { "worker's last stdout line is not JSON: ${cut(last, 200)}" } }
+    if !wrong.is_empty() {
+        let detail = if out.stderr.trim().is_empty() { "" } else { " — stderr: ${cut(out.stderr.trim(), 300)}" }
+        let code = match out.status { .Code { code } => "$code", _ => "null" }
+        fail Trouble.Silent { who: "its worker", message: "$wrong$detail (exit $code)" }
+    }
+    if bool_in(r, "ok") != .Some(true) {
+        let message = str_in(r, "error") ?? "worker reported failure without a reason"
+        if bool_in(r, "needsHuman") ?? false { fail Trouble.Person { message } }
+        if str_in(r, "silent") is .Some(who) { fail Trouble.Silent { who, message } }
+        if str_in(r, "code") is .Some(code) { fail Trouble.Fault { code, message } }
+        fail Trouble.Failed { message }
+    }
+    let trust: Option<Trust> = if there(r, "trust") { .Some(read_trust(child(r, "trust"))) } else { .None }
+    Done { output: child(r, "output"), evidence: strs_in(r, "evidence"), trust, cost_usd: num_in(r, "costUsd"), person: str_in(r, "person"), ask_model: str_in(r, "askModel"), did: read_deeds(child(r, "did")) }
+}

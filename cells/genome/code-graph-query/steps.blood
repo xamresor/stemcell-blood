@@ -1,0 +1,46 @@
+/// code-graph-query: one question to the graph of the code, and its answer as a page and as plain text.
+/// The same rules and words as genome/code-graph-query/steps/*.ts of the release; the page itself is in page.blood.
+namespace cells.code_graph_query
+
+pub fn ask(ctx: cells.Ctx) -> cells.Done needs { std.sys.Process } {
+    let query = cells.child(ctx.input, "query")
+    let kind = cells.trimmed(cells.said(query, "kind", ""))
+    let a = cells.trimmed(cells.said(query, "a", ""))
+    let b = cells.trimmed(cells.said(query, "b", ""))
+    let o = cells.Obj.new()
+    if !["explain", "path", "affected", "query"].to_vec().contains(kind) {
+        o.text("a", "")
+        o.text("answer", "")
+        o.set("ok", cells.truth(true))
+        o.set("idle", cells.truth(true))
+        return cells.Done { output: o.done() }
+    }
+    let argv: Vec<str> = ["graphify", kind.clone(), a.clone()]
+    if kind == "path" { argv.push(b.clone()) }
+    argv.push("--graph")
+    argv.push(cells.said(ctx.config, "graphPath", ""))
+    let (ok, words) = if (kind != "query" && a.is_empty()) || (kind == "path" && b.is_empty()) { (false, "bad query: kind=$kind needs ${if kind == "path" { "two symbols" } else { "a symbol" }}") } else { cells.ask_program(argv, "", cells.setting(ctx.config, "queryTimeoutMs", 15000.0)) }
+    o.text("kind", kind)
+    o.text("a", a)
+    if !b.is_empty() { o.text("b", b) }
+    o.text("answer", if words.is_empty() { "(пусто)" } else { words })
+    o.set("ok", cells.truth(ok))
+    o.set("idle", cells.truth(false))
+    cells.Done { output: o.done() }
+}
+
+/// Both files every time, and empty when nobody has asked: what was left by the last one would answer this one.
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let a = ctx.gave("ask")
+    let idle = cells.bool_in(a, "idle") == .Some(true)
+    let asked = if idle { "" } else { "${cells.word(a, "kind")} ${cells.word(a, "a")}${if cells.truthy(a, "b") { " → ${cells.word(a, "b")}" } else { "" }}" }
+    let page = "${ctx.paths.cell_out}/answer.html"
+    let plain = "${ctx.paths.cell_out}/answer.txt"
+    cells.write_text(page, "$HEAD${cells.embedded(a, "\\u003c/")?}, ASKED=${cells.embedded(cells.text(asked), "\\u003c/")?}$TAIL")?
+    cells.write_text(plain, if idle { "" } else { cells.word(a, "answer") })?
+    let o = cells.Obj.new()
+    o.set("asked", cells.child(a, "kind"))
+    o.set("ok", cells.child(a, "ok"))
+    o.set("idle", cells.child(a, "idle"))
+    cells.Done { output: o.done(), evidence: [page, plain] }
+}

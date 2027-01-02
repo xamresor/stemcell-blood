@@ -5,6 +5,8 @@
 !/stem/
 !/panel/
 !/race/
+!/cells/
+/cells/tests/db.*
 !/public/
 /panel/deploy/
 /race/db.*

@@ -1,0 +1,113 @@
+/// When each occasion happens (cell/src/schedule.ts): the file of the release, and over it the one of this machine.
+namespace cells
+
+pub struct Occasion { pub emit: str, pub every: str, at_hour: Option<i64>, from: Option<i64>, to: Option<i64>, tz: Option<str> }
+
+priv const PERIODS: [str; 8] = ["minute", "five", "quarter", "half", "hour", "day", "week", "none"]
+priv const SUB_DAY: [str; 5] = ["minute", "five", "quarter", "half", "hour"]
+
+priv fn one_of(word: str, all: [str]) -> bool { for x in all { if x == word { return true } }; false }
+
+priv fn whole_in(v: std.json.Value, name: str) -> Option<i64> {
+    let .Some(n) = num_in(v, name) else { return .None }
+    if n == std.f64.floor(n) { .Some(n.to_i64()) } else { .None }
+}
+
+/// This moment on the clock of `tz` when one is named, else of this machine: milliseconds, as if that clock showed UTC.
+pub fn clock_in(now_ms: i64, tz: Option<str>) -> Option<i64> needs { std.sys.Fs, std.sys.Env } {
+    let name = tz ?? std.sys.Env.var("TZ") ?? ""
+    let zone: Option<time.TimeZone> = if name.is_empty() {
+        let raw: Option<Vec<u8>> = try std.sys.Fs.read("/etc/localtime")
+        match raw { .Some(b) => { let z: Option<time.TimeZone> = try time.TimeZone.parse(b); z }, .None => .Some(time.TimeZone.utc()) }
+    } else { let z: Option<time.TimeZone> = try time.load_system(name); z }
+    let .Some(z) = zone else { return .None }
+    .Some(now_ms + z.offset_at(std.i64.div_floor(now_ms, 1000)).offset_secs.to_i64() * 1000)
+}
+
+/// The hour of the day at this moment.
+pub fn hour_in(now_ms: i64, tz: Option<str>) -> Option<i64> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(here) = clock_in(now_ms, tz) else { return .None }
+    .Some((here - std.i64.div_floor(here, 86_400_000) * 86_400_000) / 3_600_000)
+}
+
+/// Every entry that can be understood, and a line for each that cannot.
+pub fn read_schedule(raw: std.json.Value, mut problems: Vec<str>) -> Vec<Occasion> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Occasion> = []
+    if !(child(raw, "entries") is .List { .. }) { problems.push("schedule: expected { entries: [...] }"); return out }
+    let entries = list_in(raw, "entries")
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        let at = "entries[$i]"
+        let emit = str_in(e, "emit") ?? ""
+        let every = str_in(e, "every") ?? ""
+        if emit.is_empty() { problems.push("$at.emit: an occasion type is required"); continue }
+        if !one_of(every, PERIODS) { problems.push("$at.every: one of ${std.text.join(PERIODS.to_vec(), " | ")}"); continue }
+        let hour = whole_in(e, "atHour")
+        if there(e, "atHour") {
+            if hour.is_none() || (hour ?? 0) < 0 || (hour ?? 0) > 23 { problems.push("$at.atHour: an hour of the day, 0–23"); continue }
+            if every != "day" && every != "week" { problems.push("$at.atHour: only meaningful for every = day | week"); continue }
+        }
+        if there(e, "fromHour") != there(e, "toHour") { problems.push("$at: fromHour and toHour come together"); continue }
+        let from = whole_in(e, "fromHour")
+        let to = whole_in(e, "toHour")
+        if there(e, "fromHour") {
+            if from.is_none() || to.is_none() || (from ?? 0) < 0 || (from ?? 0) > 24 || (to ?? 0) < 0 || (to ?? 0) > 24 { problems.push("$at.fromHour/toHour: whole hours, 0–24"); continue }
+            if !one_of(every, SUB_DAY) { problems.push("$at.fromHour/toHour: only meaningful for every = ${std.text.join(SUB_DAY.to_vec(), " | ")}"); continue }
+        }
+        let tz: Option<str> = if there(e, "tz") { .Some(said(e, "tz", "")) } else { .None }
+        if tz is .Some(z) { if !z.is_empty() && hour_in(0, tz).is_none() { problems.push("$at.tz: not a time zone this machine knows: $z"); continue } }
+        out.push(Occasion { emit, every, at_hour: hour, from, to, tz: if tz == .Some("") { .None } else { tz } })
+    }
+    out
+}
+
+/// Is it its hour? Everything else is due whenever it is asked: the key of a tick stops a repeat.
+pub fn Occasion.is_due(o: Occasion, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let hour = hour_in(now_ms, o.tz) ?? 0
+    if o.at_hour is .Some(h) { if h != hour { return false } }
+    let (.Some(from), .Some(to)) = (o.from, o.to) else { return true }
+    if from == to { true } else if from < to { hour >= from && hour < to } else { hour >= from || hour < to }
+}
+
+/// The file of the release with the one of this machine over it, name by name.
+pub fn load_schedule(p: Place) -> std.json.Value needs { std.sys.Fs } fails { Trouble } {
+    let all = Obj.new()
+    for path in ["${p.root}/config/schedule.json", "${p.out()}/config/schedule.json"] {
+        if !exists(path) { continue }
+        if read_json(path)? is .Object { keys, values } { for i in 0..keys.len() { all.set(keys.get(i), values.get(i).clone()) } }
+    }
+    all.done()
+}
+
+priv fn pad(s: str, n: u64) -> str { let out = s.clone(); while out.len() < n { out.push(" ") }; out }
+
+/// `stem-cell due`: called once a minute by a timer. Gives the lines to print, and whether anybody heard.
+pub fn announce_due(p: Place, registry: Vec<Listener>, bus: stem.Spool, mut lines: Vec<str>) -> bool
+    needs { sql.Db, stem.Now, std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error, Trouble }
+{
+    // where nobody works any more, a tick a minute would only fill the queue
+    if bus.paused()?.is_some() { return true }
+    let problems: Vec<str> = []
+    let all = read_schedule(load_schedule(p)?, mut problems)
+    if !problems.is_empty() {
+        for x in problems { lines.push("  ✗ $x") }
+        fail Trouble.Failed { message: "the schedule does not parse — nothing was emitted, which is better than emitting the wrong thing" }
+    }
+    let now = stem.Now.ms()
+    let due: i64 = 0
+    let silent: i64 = 0
+    for o in all {
+        if !o.is_due(now) { continue }
+        due += 1
+        let l = tick(o.emit, o.every, now)
+        let wire = stem.Wire { idem_key: l.key.clone(), kind: o.emit.clone(), body: seal(l, now) }
+        let to = listeners(registry, o.emit)
+        let new_: Vec<str> = []
+        for name in to { if bus.enqueue(name, wire, 0)? { new_.push(name.clone()) } }
+        if !new_.is_empty() { bus.record_output("schedule", wire)? }
+        if to.is_empty() { silent += 1 }
+        lines.push("⏱  ${pad(o.emit, 28)} ${if !new_.is_empty() { "→ ${std.text.join(new_, ", ")}" } else if !to.is_empty() { "· already had it this ${o.every}" } else { "· nobody consumes this" }}")
+    }
+    if due == 0 { lines.push("nothing is due this minute"); return true }
+    silent < due
+}

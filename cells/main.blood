@@ -1,0 +1,248 @@
+/// The workers of Stem Cell in one program, without Node.
+///
+///   cells list                         every worker that is found, and whether this program can run it
+///   cells pump [WORKER] [--max N]      takes what waits in the queue, for one worker or for all that it knows
+///   cells stay [WORKER]                the same, and goes on until it is told to stop; --idle MS ends it after a quiet time
+///   cells look WORKER                  one look at the place outside that this worker watches
+///   cells due                          announces what has come round; a timer calls it once a minute
+///   cells tick TYPE                    announces an occasion of the schedule now
+///   cells send TYPE JSON KEY           puts a message on the wire
+///
+/// --root DIR is the release (config/, genome/, registry/), --instance DIR what this machine owns (out/, runs/, genome/).
+namespace cells
+
+/// What is due reaches nobody: an end of its own (3), as the release has it. The lines have said it already.
+priv const NOBODY: str = "nobody consumes what is due"
+
+priv struct Asked { does: str, names: Vec<str>, place: Place, max: i64, idle: i64, lease: i64 }
+
+priv fn read_args(a: Vec<str>) -> Option<Asked> needs { std.sys.Env } {
+    let q = Asked { does: "", names: [], place: Place { root: std.sys.Env.var("STEM_CELL_ROOT") ?? ".", instance: std.sys.Env.var("STEM_CELL_INSTANCE") ?? "" }, max: 10, idle: 0, lease: 120_000 }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i].starts_with("--") {
+            if i + 1 >= a.len() { return .None }
+            let v = a[i + 1].clone()
+            match a[i] {
+                "--root" => q.place.root = v
+                "--instance" => q.place.instance = v
+                "--max" => q.max = std.num.parse_i64(v) ?? 10
+                "--idle" => q.idle = std.num.parse_i64(v) ?? 0
+                "--lease" => q.lease = std.num.parse_i64(v) ?? 120_000
+                _ => return .None
+            }
+            i += 2
+        } else {
+            if q.does.is_empty() { q.does = a[i].clone() } else { q.names.push(a[i].clone()) }
+            i += 1
+        }
+    }
+    if q.place.instance.is_empty() { q.place.instance = q.place.root.clone() }
+    if q.does.is_empty() { .None } else { .Some(q) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, stem.Now.Live, Lease.Live } {
+        let .Some(q) = read_args(std.os.args()) else {
+            std.sys.Stdio.eprintln("usage: cells list | pump [WORKER] [--max N] | stay [WORKER] [--idle MS] | tick TYPE | send TYPE JSON KEY   [--root DIR] [--instance DIR]")
+            return 2
+        }
+        let roots = std.sys.Env.var("NODE_EXTRA_CA_CERTS") ?? ""
+        try {
+            provide {
+                std.sys.Env.Overlay(with_env_file(q.place)), crypto.awslc.Sys, crypto.awslc.Live, RootsWith(roots), tls.awslc.Sys, tls.awslc.Live,
+                http.DnsLookup, http.HostLookup.Cached(60_000_000_000), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Web.Live, Keys.Live
+            } { begin(q) }
+        } catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("✗ $path: $kind"); 1 } }
+    }
+}
+
+priv fn begin(q: Asked) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Signals, std.tasks.Tasks, stem.Now, Web, Keys, Lease }
+{
+    // this program once more, in the jail of one step: it gets the question on its stdin and never sees the queue
+    if q.does == "step" && q.names.len() == 1 {
+        let asked = std.sys.Stdio.read_all_bytes(268_435_456) ?? std.bytes.Bytes.new()
+        say(serve_step(q.names[0], std.text.from_utf8_lossy(asked.view_of())))
+        return 0
+    }
+    if q.does == "look-inside" && q.names.len() == 1 {
+        let asked = std.sys.Stdio.read_all_bytes(268_435_456) ?? std.bytes.Bytes.new()
+        say(serve_look(q.names[0], std.text.from_utf8_lossy(asked.view_of())))
+        return 0
+    }
+    let why = try { run(q)?; "" } catch {
+        Wrong { message } => message
+        Trouble.Failed { message } | Trouble.Person { message } | Trouble.Silent { message, .. } | Trouble.Fault { message, .. } => message
+        stem.NewerSchema { found, known } => "the files are of a newer release (schema $found, known here: $known)"
+        std.sys.IoError { kind, path } => "$path: $kind"
+        std.json.Bad { at, .. } => "a message in the queue is no JSON, from byte $at on"
+        _ => "the store: cannot be used"
+    }
+    if why.is_empty() { return 0 }
+    if why == NOBODY { return 3 }
+    std.sys.Stdio.eprintln("✗ $why")
+    1
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn run(q: Asked)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Signals, std.tasks.Tasks, stem.Now, Web, Keys, Lease }
+    fails { Wrong, Trouble, sql.Error, stem.NewerSchema, std.sys.IoError, std.json.Bad }
+{
+    let found = found_cells(q.place)
+    if q.does == "list" {
+        for f in found {
+            let m = load_manifest("${f.root}/cell.toml")?
+            say("${if m.lacks.is_empty() { "✓" } else { "·" }} ${f.name}${if m.lacks.is_empty() { "" } else { " — ${std.text.join(m.lacks, ", ")}" }}")
+        }
+        return
+    }
+    let registry = load_registry(q.place)?
+    let declared = secrets_declared(q.place, found)?
+    let out = q.place.out()
+    std.sys.Fs.make_dir_all(out)?
+    if !exists("$out/bus.sqlite.bell") { std.sys.write_text("$out/bus.sqlite.bell", "")? }
+    provide { sql.sqlite.Open("$out/events.sqlite", .{ busy_ms: 20_000, trusted: true }), stem.Journal.Live, Diary.Live } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        stem.migrate_events()?
+        let day = day_limit(q.place)?
+        let limit: Option<f64> = if std.sys.Env.var("STEM_CELL_BUDGET") is .Some(b) { if b.is_empty() { .None } else { .Some(std.num.parse_f64(b) ?? -1.0) } } else { .None }
+        // four files, and each service sees only its own: whoever holds Purse cannot reach the queue
+        provide { sql.sqlite.Open("$out/budget.sqlite", .{ busy_ms: 20_000, trusted: true }), Purse.Live(day) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        open_budget(limit)?
+        provide { sql.sqlite.Open("$out/progress.sqlite", .{ busy_ms: 20_000, trusted: true }), Kept.Live } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        open_progress()?
+        provide { sql.sqlite.Open("$out/bus.sqlite", .{ busy_ms: 20_000, trusted: true }) } {
+            // the adapter opens with NORMAL, which may forget the last commits when the power goes; Stem Cell lives with FULL
+            sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+            stem.migrate()?
+            let bus = stem.Spool { lease_ms: q.lease }
+            match q.does {
+                "tick" | "send" => {
+                    if q.names.is_empty() { fail Wrong { message: "which type?" } }
+                    let now = stem.Now.ms()
+                    let kind = q.names[0]
+                    let l = if q.does == "tick" { tick(kind, period_of(q.place, kind)?, now) } else {
+                        if q.names.len() < 3 { fail Wrong { message: "send TYPE JSON KEY" } }
+                        Letter { kind: kind.clone(), payload: normal(std.json.Value.parse(q.names[1])?), source: "invoke", key: q.names[2].clone() }
+                    }
+                    let wire = stem.Wire { idem_key: l.key.clone(), kind: kind.clone(), body: seal(l, now) }
+                    let new_: u64 = 0
+                    let to = listeners(registry, kind)
+                    for name in to { if bus.enqueue(name, wire, 0)? { new_ += 1 } }
+                    if q.does == "tick" && new_ > 0 { bus.record_output("pulse", wire)? }
+                    if to.is_empty() { fail Wrong { message: "nobody listens to $kind" } }
+                    say("${l.key}: $new_ of ${to.len()} listener(s) have it now")
+                }
+                "due" => {
+                    let lines: Vec<str> = []
+                    let heard: Result<bool, str> = try { .Ok(announce_due(q.place, registry, bus, mut lines)?) } catch { Trouble.Failed { message } => .Err(message), _ => .Err("the store cannot be used") }
+                    for l in lines { if heard is .Err(_) { std.sys.Stdio.eprintln(l) } else { say(l) } }
+                    match move heard { .Ok(x) => if !x { fail Wrong { message: NOBODY } }, .Err(why) => fail Wrong { message: why } }
+                }
+                "pump" | "stay" | "look" => {
+                    let cells: Vec<Cell> = []
+                    for f in found {
+                        if !q.names.is_empty() && !q.names.contains(f.name) { continue }
+                        // one that cannot be opened must not stop the others; asked for by its name, it says so loudly
+                        match (try open_cell(q.place, f.name, f.root, registry, bus, true, declared)) {
+                            .Ok(c) => if c.m.lacks.is_empty() { cells.push(c) } else if !q.names.is_empty() { fail Wrong { message: "${f.name}: this program cannot run it yet — ${std.text.join(c.m.lacks, ", ")}" } }
+                            .Err(w) => if q.names.is_empty() { if bus.depth(f.name)? > 0 { say("  · not opened here — ${w.message}") } } else { fail w }
+                        }
+                    }
+                    if cells.is_empty() { fail Wrong { message: if q.names.is_empty() { "there is no worker here that this program can run" } else { "no such worker: ${q.names[0]}" } } }
+                    if q.does == "look" { for c in cells { if c.m.watches && c.enabled { say("  ${c.m.name}: ${c.look()?} new") } }; return }
+                    work(q, cells, bus)?
+                }
+                _ => fail Wrong { message: "no such command: ${q.does}" }
+            }
+        }
+        }
+        }
+    }
+}
+
+/// Takes what waits. A thread beside it keeps the lease of the message that is being worked on.
+priv fn work(q: Asked, cells: Vec<Cell>, bus: stem.Spool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks, stem.Now, Web, Keys, Lease, sql.Db, Purse, Diary, Kept, stem.Journal }
+    fails { Trouble, sql.Error, std.json.Bad }
+{
+    let over = std.tasks.CancelSource.new()
+    defer over.close()
+    scope {
+        let keeper = fork { keep_lease(bus, over.token()) }
+        // whatever ends the work, the keeper is told first and waited for then
+        defer std.tasks.Task.join_ok(move keeper)
+        defer over.cancel()
+        // what a worker looks at outside is looked at once, by whoever stays
+        let seers: Vec<Cell> = []
+        if q.does == "stay" { for c in cells { if c.m.watches && c.enabled { seers.push(c.clone()) } } }
+        let seen_env = whole_env()
+        let eyes = fork { provide { std.sys.Env.Fixed(env_map(seen_env)) } { watch_places(seers, over.token()) } }
+        defer std.tasks.Task.join_ok(move eyes)
+        let quiet = stem.Now.ms()
+        while true {
+            let worked = false
+            for c in cells {
+                for got in c.pump(if q.does == "stay" { 1 } else { q.max })? {
+                    say("  ${c.m.name}: ${got.status}${if got.error is .Some(x) { " — $x" } else { "" }}")
+                    if !got.deferred { worked = true }
+                }
+            }
+            if q.does == "pump" { break }
+            let now = stem.Now.ms()
+            if worked { quiet = now } else {
+                if q.idle > 0 && now - quiet >= q.idle { break }
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+    }
+}
+
+// ── the clock ──
+
+/// How often the schedule announces this type; once a day when it does not say.
+priv fn period_of(p: Place, kind: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    for path in ["${p.out()}/config/schedule.json", "${p.root}/config/schedule.json"] {
+        if !exists(path) { continue }
+        let v = try { read_json(path)? } catch { e => fail Wrong { message: e.message() } }
+        for e in list_in(v, "entries") { if str_in(e, "emit") == .Some(kind.clone()) { return str_in(e, "every") ?? "day" } }
+    }
+    "day"
+}
+
+/// A tick is known by its time, so that announcing it twice is one message.
+pub fn tick(kind: str, period: str, now: i64) -> Letter {
+    let bucket = bucket_key(period, now)
+    let o = Obj.new()
+    o.text("bucket", bucket)
+    o.text("period", period)
+    o.text("date", stem.stamp(now)[0..10])
+    Letter { kind: kind.clone(), payload: o.done(), source: "pulse", key: "$kind:$bucket", trust: .Some(high()) }
+}
+
+pub fn bucket_key(period: str, now: i64) -> str {
+    let iso = stem.stamp(now)
+    let minute = std.num.parse_u64(iso[14..16]) ?? 0
+    match period {
+        "minute" => iso[0..16].clone()
+        "five" => "${iso[0..13]}:F${minute / 5}"
+        "quarter" => "${iso[0..13]}:Q${minute / 15}"
+        "half" => "${iso[0..13]}:H${minute / 30}"
+        "hour" => iso[0..13].clone()
+        "week" => {
+            // the Thursday of this week decides the year
+            let day = std.i64.div_floor(now, 86_400_000)
+            let thursday = std.time.civil_from_days(day - (day + 3) % 7 + 3)
+            let first = std.time.days_from_civil(std.time.Date { year: thursday.year, month: 1, day: 1 })
+            let week = (std.time.days_from_civil(thursday) - first) / 7 + 1
+            "${thursday.year}-W${if week < 10 { "0" } else { "" }}$week"
+        }
+        "none" => "$now"
+        _ => iso[0..10].clone()
+    }
+}

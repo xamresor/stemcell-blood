@@ -1,0 +1,37 @@
+/// How far the content of a message can be relied on (cell/src/trust.ts). A label only goes down.
+namespace cells
+
+@derive(Eq, Show)
+pub struct Trust { pub level: str, pub reasons: Vec<str> }
+
+pub fn high() -> Trust { Trust { level: "high", reasons: [] } }
+pub fn low(reason: str) -> Trust { Trust { level: "low", reasons: [reason.clone()] } }
+
+priv fn depth(level: str) -> u64 { match level { "high" => 0, "low" => 1, _ => 2 } }
+
+pub fn read_trust(raw: std.json.Value) -> Trust {
+    if raw.is_null() { return low("unlabelled") }
+    let level = str_in(raw, "level") ?? ""
+    let sound = raw is .Object { .. } && (level == "high" || level == "low" || level == "quarantined")
+    if raw is .Object { keys, .. } { for i in 0..keys.len() { if keys.get(i) != "level" && keys.get(i) != "reasons" { sound = false } } }
+    let reasons = strs_in(raw, "reasons")
+    if raw.get_view("reasons") is .Some(r) && (!r.is_array() || r.len() != reasons.len()) { sound = false }
+    if !sound { return low("malformed-label") }
+    let kept: Vec<str> = []
+    for r in reasons { if kept.len() < 8 { kept.push(cut(r, 120)) } }
+    Trust { level, reasons: kept }
+}
+
+pub fn worst(a: Trust, b: Trust) -> Trust {
+    let reasons: Vec<str> = []
+    for r in a.reasons { if !reasons.contains(r) && reasons.len() < 8 { reasons.push(r.clone()) } }
+    for r in b.reasons { if !reasons.contains(r) && reasons.len() < 8 { reasons.push(r.clone()) } }
+    Trust { level: if depth(a.level) >= depth(b.level) { a.level.clone() } else { b.level.clone() }, reasons }
+}
+
+pub fn Trust.value(t: Trust) -> std.json.Value {
+    let o = Obj.new()
+    o.text("level", t.level)
+    o.set("reasons", texts(t.reasons))
+    o.done()
+}

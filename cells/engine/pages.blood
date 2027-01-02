@@ -1,0 +1,128 @@
+/// Reading a page of some site: patterns, the text of it without its tags. For the workers that collect (sslv-it-collect,
+/// getapro-collect, getapro-bid-send); in the release each of them has its own copy of these few lines.
+namespace cells
+
+/// What a pattern has found: the whole of it first, then its groups; a group that took no part is an empty text.
+pub struct PageHit { pub lo: u64, pub hi: u64, pub parts: Vec<str> }
+
+pub fn find_in(pattern: str, s: str, any_case: bool = false, from: u64 = 0) -> Option<PageHit> {
+    let re: Option<regex.PcreMatcher> = try regex.compile_pcre_with(pattern, case_insensitive: any_case)
+    let .Some(m) = re else { return .None }
+    first(m, s, from)
+}
+
+priv fn first(m: regex.PcreMatcher, s: str, from: u64) -> Option<PageHit> {
+    let .Some(c) = m.captures_at(s, from) else { return .None }
+    let .Some(all) = c[0] else { return .None }
+    let parts: Vec<str> = []
+    for i in 0..c.len() { parts.push(match c[i] { .Some(x) => s[x.lo..x.hi].clone(), .None => "" }) }
+    .Some(PageHit { lo: all.lo, hi: all.hi, parts })
+}
+
+pub fn all_in(pattern: str, s: str, any_case: bool = false) -> Vec<PageHit> {
+    let out: Vec<PageHit> = []
+    let re: Option<regex.PcreMatcher> = try regex.compile_pcre_with(pattern, case_insensitive: any_case)
+    let .Some(m) = re else { return out }
+    let from = 0u64
+    while from <= s.len() {
+        let .Some(f) = first(m, s, from) else { break }
+        from = if f.hi > f.lo { f.hi } else { f.hi + 1 }
+        out.push(f)
+    }
+    out
+}
+
+pub fn swap_all(pattern: str, s: str, with_: str, any_case: bool = false) -> str {
+    let out = ""
+    let from = 0u64
+    for f in all_in(pattern, s, any_case) { out.push(s[from..f.lo]); out.push(with_); from = f.hi }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// The sign with this number, as JavaScript's String.fromCharCode gives it.
+priv fn sign_of(number: str) -> str {
+    let n = (std.num.parse_i64(number) ?? 0) % 65_536
+    let b: Vec<u8> = []
+    if n < 0x80 { b.push(n.to_u8()) } else if n < 0x800 { b.push((0xC0 + n / 64).to_u8()); b.push((0x80 + n % 64).to_u8()) }
+    else { b.push((0xE0 + n / 4096).to_u8()); b.push((0x80 + n / 64 % 64).to_u8()); b.push((0x80 + n % 64).to_u8()) }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Tags out, entities back, white space together.
+pub fn text_of(html: str, each_line: bool) -> str {
+    let s = swap_all(r#"<br\s*/?>"#, html, "\n", true)
+    s = swap_all("</(?:p|div|li)>", s, "\n", true)
+    s = swap_all("<[^>]+>", s, " ")
+    s = s.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+    let out = ""
+    let from = 0u64
+    for f in all_in(r#"&#(\d+);"#, s) { out.push(s[from..f.lo]); out.push(sign_of(f.parts[1])); from = f.hi }
+    out.push(s[from..s.len()])
+    s = swap_all("\n{3,}", swap_all(r#"[ \t\x{a0}]+"#, out, " "), "\n\n")
+    if each_line { s = std.text.join(s.split("\n").map { l => l.trim().clone() }, "\n") }
+    s.trim().clone()
+}
+
+/// What stands inside the first div whose opening tag fits, with the divs inside it.
+pub fn inside_of(html: str, open: str) -> Option<str> {
+    let .Some(m) = find_in(open, html, true) else { return .None }
+    let depth: i64 = 1
+    let at = m.hi
+    let re: Option<regex.PcreMatcher> = try regex.compile_pcre_with(r#"</?div\b[^>]*>"#, case_insensitive: true)
+    let .Some(tags) = re else { return .None }
+    while first(tags, html, at) is .Some(t) {
+        depth += if t.parts[0].starts_with("</") { -1 } else { 1 }
+        if depth == 0 { return .Some(html[m.hi..t.lo].clone()) }
+        at = t.hi
+    }
+    .Some(html[m.hi..html.len()].clone())
+}
+
+/// "Fri, 14 Aug 2026 11:43:57 +0300" as milliseconds.
+pub fn mail_time(s: str) -> Option<i64> {
+    let .Some(f) = find_in(r#"^(?:\w{3},\s*)?(\d{1,2}) (\w{3}) (\d{4}) (\d\d):(\d\d)(?::(\d\d))? (?:([+-]\d\d):?(\d\d)|GMT|UTC|Z)$"#, s.trim()) else { return .None }
+    let p = f.parts
+    let month: Option<u64> = try "JanFebMarAprMayJunJulAugSepOctNovDec".find(p[2])
+    let .Some(m) = month else { return .None }
+    let two = "0${m / 3 + 1}"
+    let day = "0${p[1]}"
+    ms_of("${p[3]}-${two[two.len() - 2..two.len()]}-${day[day.len() - 2..day.len()]}T${p[4]}:${p[5]}:${if p[6].is_empty() { "00" } else { p[6].clone() }}${if p[7].is_empty() { "Z" } else { "${p[7]}:${p[8]}" }}")
+}
+
+// ── a worker that reads a site ──
+
+/// The folder of pages that stands in for the site, when one is set.
+pub fn pages_folder(ctx: Ctx) -> str {
+    let d = str_in(ctx.config, "fixtureDir") ?? ""
+    if d.is_empty() || d.starts_with("/") { d } else { "${ctx.paths.cell_root}/$d" }
+}
+
+/// One page, and why there is none. We are a guest there: 20 seconds, and a server that never answers costs one named gap.
+pub fn read_page(url: str, headers: Vec<(str, str)>) -> Result<str, str> needs { Web } {
+    let r: Result<WebAnswer, Trouble> = try fetch(WebAsk { method: "GET", url: url.clone(), headers: headers.clone(), timeout_ms: 20_000, follow: true })
+    match r {
+        .Ok(a) => if a.status < 200 || a.status > 299 { .Err("HTTP ${a.status}") } else { .Ok(without_mark(a.text())) }
+        .Err(e) => .Err(match e { .Failed { message } => message.clone(), _ => "fetch failed" })
+    }
+}
+
+/// The mark at the head of a text that says how it is written is no part of it.
+priv fn without_mark(s: str) -> str { if s.starts_with("\u{feff}") { s[3..s.len()].clone() } else { s.clone() } }
+
+pub fn seen_file(ctx: Ctx) -> str { let p = str_in(ctx.config, "seenPath") ?? "seen.json"; if p.starts_with("/") { p } else { "${ctx.paths.cell_out}/$p" } }
+
+pub fn read_seen(path: str) -> Vec<str> needs { std.sys.Fs } fails { Trouble } {
+    let out: Vec<str> = []
+    if exists(path) { for x in items_of(read_json(path)?) { if x is .Str { value } { out.push(value.clone()) } } }
+    out
+}
+
+/// The names that are announced now stand in front; the list does not grow for ever.
+pub fn save_seen(path: str, fresh: Vec<std.json.Value>, keep: i64) needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let all: Vec<str> = []
+    for l in fresh { all.push(str_in(l, "id") ?? "") }
+    for s in read_seen(path)? { all.push(s.clone()) }
+    while all.len().to_i64() > keep { let _ = try all.pop() }
+    save_json(path, texts(all))?
+}

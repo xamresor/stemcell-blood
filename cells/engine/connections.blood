@@ -1,0 +1,282 @@
+/// The outside services of this machine, out/config/connections.json (medium/src/connections.ts), and the step that calls a tool
+/// of one of them (cell/src/executors.ts, makeToolExecutor). Nothing is allowed by itself, and a worker never sees a key.
+namespace cells
+
+pub struct Link {
+    pub name: str, pub command: str = "", pub args: Vec<str> = [], pub env: Vec<(str, str)> = [], pub url: str = "", pub headers: Vec<(str, str)> = [],
+    pub tools: std.json.Value = std.json.Value.Null, pub timeout_ms: i64 = 120_000, pub reads: Vec<str> = [], pub writes: Vec<str> = [], pub jailed: bool = true,
+}
+
+priv const TAKES: [str; 10] = ["command", "args", "env", "url", "headers", "tools", "timeout_ms", "reads", "writes", "jail"]
+/// What other clients keep in the same place. It means nothing here and does no harm.
+priv const OTHERS: [str; 7] = ["type", "transport", "disabled", "autoApprove", "alwaysAllow", "description", "enabled"]
+/// What a program needs to start at all. It gets this, what its entry names, and nothing else of this process.
+priv const BASICS: [str; 10] = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "TZ", "TMPDIR"]
+
+priv fn found_in(pattern: str, s: str) -> bool { let .Ok(m) = try regex.compile_pcre_with(pattern, case_insensitive: true) else { return false }; m.captures_at(s, 0).is_some() }
+
+/// Puts something in the place of every `${NAME}`.
+priv fn filled(s: str, with_: [(str, str)], other: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    while (try rest.find("$${")) is .Ok(i) {
+        out.push(rest[0..i])
+        let .Ok(end) = try rest.find_from("}", i) else { break }
+        let name = rest[i + 2..end].clone()
+        let value = other.clone()
+        for (k, v) in with_ { if k == name { value = v.clone() } }
+        out.push(if is_variable(name) { value } else { rest[i..end + 1].clone() })
+        rest = rest[end + 1..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn is_variable(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (i > 0 && b >= '0' && b <= '9')) { return false } }
+    !s.is_empty()
+}
+
+priv fn pairs_in(v: std.json.Value) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { let .Some(s) = values.get(i).as_str() else { return .None }; out.push((keys.get(i).clone(), s)) }; return .Some(out) }
+    .None
+}
+
+/// A key that stands in this file would be read by every worker, and pasted along with it.
+priv fn keys_are_named(kind: str, values: Vec<(str, str)>, server: str) fails { Wrong } {
+    for (k, v) in values {
+        if !found_in(r#"authorization|(?:^|[_-])(?:api[_-]?key|key|token|secret|password|passwd|pwd|session[_-]?string|credential)s?(?:[_-]|$)"#, k) || v.trim().is_empty() || v.contains("$${") { continue }
+        let name = k.clone()
+        if kind != "env" { name = ""; for c in std.text.upper(server).chars() { let n: u32 = c; if (n >= 'A' && n <= 'Z') || (n >= '0' && n <= '9') { name.push_byte(n.to_u8()) } else { name.push("_") } }; name.push("_KEY") }
+        let scheme = ""
+        if (try v.find(" ")) is .Ok(i) { if i > 0 && found_in(r#"^\w+$"#, v[0..i]) { scheme = v[0..i + 1].clone() } }
+        fail Wrong { message: "$kind.$k holds a key. Write \"$scheme$${$name}\" here, and the key itself into .env: stem-cell secret $name" }
+    }
+}
+
+priv fn no(why: str) -> Wrong { Wrong { message: why.clone() } }
+
+priv fn read_link_(name: str, raw: std.json.Value) -> Link fails { Wrong } {
+    if !raw.is_object() { fail no("this is not a connection, like {\"command\": \"npx\", \"args\": [\"-y\", \"some-server@1.2.3\"]}") }
+    if str_in(raw, "type") == .Some("sse") || str_in(raw, "transport") == .Some("sse") { fail no("sse is the older way to speak over HTTP, and it is not spoken here. Most services have a newer address, often the same with /mcp at the end") }
+    if raw is .Object { keys, .. } { for i in 0..keys.len() { if !TAKES.to_vec().contains(keys.get(i)) && !OTHERS.to_vec().contains(keys.get(i)) { fail no("\"${keys.get(i)}\" is not known here: a connection takes ${std.text.join(TAKES.to_vec(), ", ")}") } } }
+    let command = str_in(raw, "command")
+    let url = str_in(raw, "url")
+    if command.is_some() == url.is_some() { fail no("it needs one of the two: command (a program of this machine) or url (a service)") }
+    let tools = child(raw, "tools")
+    if there(raw, "tools") && !tools.is_object() { fail no("tools says who may call what, like {\"send_message\": [\"courier\"], \"search\": \"any\"}") }
+    if tools is .Object { keys, values } { for i in 0..keys.len() { let w = values.get(i); let o = Obj.new(); o.set("l", w.clone()); if w.as_str() != .Some("any") && !(w.is_array() && strs_in(o.done(), "l").len() == w.len()) { fail no("tools.${keys.get(i)} must be \"any\" (every worker whose manifest names it) or a list of workers") } } }
+    let l = Link { name: name.clone(), tools }
+    if url is .Some(u) {
+        let at = read_address(filled(u, [], "x"))
+        let sound = at is .Some(a) && (a.scheme == "http" || a.scheme == "https")
+        if !sound { fail no("url: ${std.json.encode(text(u))} is not an address, like https://api.example.com/mcp") }
+        let .Some(h) = pairs_in(if there(raw, "headers") { child(raw, "headers") } else { Obj.new().done() }) else { fail no("headers must be texts by name") }
+        keys_are_named("headers", h, name)?
+        let names_key = u.contains("$${")
+        for (_, v) in h { if v.contains("$${") { names_key = true } }
+        if at is .Some(a) { if a.scheme == "http" && !is_near(a.host) && names_key { fail no("a key would travel there for everybody to read. Use https") } }
+        l.url = u
+        l.headers = h
+    } else {
+        let args = strs_in(raw, "args")
+        if there(raw, "args") && (!child(raw, "args").is_array() || args.len() != child(raw, "args").len()) { fail no("args must be a list of texts") }
+        for a in args { if a.contains("$${") { fail no("args: a key there is seen by everybody who lists the programs of this machine. Give it in env") } }
+        let .Some(e) = pairs_in(if there(raw, "env") { child(raw, "env") } else { Obj.new().done() }) else { fail no("env must be texts by name") }
+        keys_are_named("env", e, name)?
+        l.command = command ?? ""
+        l.args = args
+        l.env = e
+    }
+    if there(raw, "timeout_ms") { let n = num_in(raw, "timeout_ms") ?? 0.0; if !(n > 0.0) { fail no("timeout_ms must be a number above zero") }; l.timeout_ms = n.to_i64() }
+    for key in ["reads", "writes"] {
+        if !there(raw, key) { continue }
+        let f = strs_in(raw, key)
+        let fine = child(raw, key).is_array() && f.len() == child(raw, key).len()
+        for x in f { if !x.starts_with("/") && !x.starts_with("~/") { fine = false } }
+        if !fine { fail no("$key must be a list of folders, each with its whole path or beginning with ~/") }
+        if key == "reads" { l.reads = f } else { l.writes = f }
+    }
+    if there(raw, "jail") { if bool_in(raw, "jail") != .Some(false) { fail no("jail can only be false: this program runs outside the jail, and the machine's own setting decides about the rest") }; l.jailed = false }
+    l
+}
+
+/// Strict, because a typo here is a door that stands open, or a letter that is never sent. A mistake stops the calls and
+/// nothing else, so it comes back as words for whoever wants to call.
+pub fn read_connections(instance: str) -> Result<Vec<Link>, str> needs { std.sys.Fs } {
+    let path = "$instance/out/config/connections.json"
+    if !exists(path) { return .Ok([]) }
+    let raw = match (try read_json(path)) { .Ok(v) => v, .Err(t) => return .Err(t.message()) }
+    if !raw.is_object() { return .Err("$path: this is not a list of connections, like {\"servers\": {\"calendar\": {\"command\": \"…\"}}}") }
+    let servers = if there(raw, "servers") { child(raw, "servers") } else if there(raw, "mcpServers") { child(raw, "mcpServers") } else { Obj.new().done() }
+    let .Object { keys, values } = servers else { return .Err("$path: servers must be connections by name") }
+    let out: Vec<Link> = []
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        if !found_in(r#"^[\w.-]{1,60}$"#, name) { return .Err("$path: ${std.json.encode(text(name))} cannot be a name: letters, digits and . _ - only") }
+        match (try read_link_(name, values.get(i))) { .Ok(l) => out.push(l), .Err(w) => return .Err("$path: $name: ${w.message}") }
+    }
+    .Ok(out)
+}
+
+priv fn Link.variables(l: Link) -> Vec<str> {
+    let o = Obj.new()
+    o.text("url", l.url)
+    for (k, v) in l.headers { o.text("h$k", v) }
+    for (k, v) in l.env { o.text("e$k", v) }
+    variables_of(o.done())
+}
+
+/// What the name stands for never leaves here, wherever a service puts it.
+priv fn Link.hide(l: Link, s: str) -> str needs { std.sys.Env } {
+    let out = s.clone()
+    for v in l.variables() { let x = std.sys.Env.var(v) ?? ""; if x.len() >= 4 { out = out.replace(x, "[$v]") } }
+    out
+}
+
+/// Why this worker may not call it, in words for the owner.
+priv fn why_not(links: Vec<Link>, cell: str, server: str, tool: str, named: bool) -> Result<Link, str> needs { std.sys.Env } {
+    let found: Option<Link> = .None
+    for l in links { if l.name == server { found = .Some(l.clone()) } }
+    let .Some(l) = found else { return .Err("\"$server\" is not connected on this machine: stem-cell connect") }
+    let allow = "stem-cell connect allow $server $tool --worker $cell"
+    if !there(l.tools, tool) { return .Err("the tool $tool of \"$server\" is not allowed here. To allow it: $allow") }
+    let anybody = str_in(l.tools, tool) == .Some("any") || strs_in(l.tools, tool).contains("any")
+    if cell == "any" || !(strs_in(l.tools, tool).contains(cell) || (named && anybody)) { return .Err("$cell may not call $tool of \"$server\". To allow it: $allow") }
+    for v in l.variables() { if (std.sys.Env.var(v) ?? "").is_empty() { return .Err("$v is not set, and \"$server\" needs it: stem-cell secret $v") } }
+    .Ok(l)
+}
+
+/// What to open for this program: the package it belongs to, because its libraries stand there, and never the whole home.
+priv fn service_folder(file: str, home: str, instance: str) -> str needs { std.sys.Fs } {
+    let d = if (try std.sys.Fs.list(file)) is .Ok(_) { file.clone() } else { parent_of(file) }
+    let first = d.clone()
+    while d != home && d != instance && d != "/tmp" && d != "/" && !d.is_empty() && d != "." {
+        for f in ["package.json", "pyproject.toml", "requirements.txt", "pyvenv.cfg"] { if exists("$d/$f") { return d } }
+        d = parent_of(d)
+    }
+    if first == home || first == instance || first == "/tmp" || first.is_empty() { file.clone() } else { first }
+}
+
+/// Where the workers run in a jail, a program that holds a key runs in one too, in another.
+priv fn Link.address(l: Link, instance: str, jailed: bool) -> ServerAt needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ToolFailure } {
+    let known: Vec<(str, str)> = []
+    for v in l.variables() { known.push((v.clone(), std.sys.Env.var(v) ?? "")) }
+    if !l.url.is_empty() { return ServerAt { url: filled(l.url, known, ""), headers: l.headers.map { h => (h.0.clone(), filled(h.1, known, "")) }, call_ms: l.timeout_ms } }
+    let env: Vec<str> = []
+    for k in BASICS { if std.sys.Env.var(k) is .Some(v) { let own = false; for (n, _) in l.env { if n == k { own = true } }; if !own { env.push("$k=$v") } } }
+    for (k, v) in l.env { env.push("$k=${filled(v, known, "")}") }
+    let argv: Vec<str> = [l.command.clone()]
+    for a in l.args { argv.push(a.clone()) }
+    if !jailed || !l.jailed { return ServerAt { argv, env, call_ms: l.timeout_ms } }
+    if !can_jail() { fail ToolFailure { why: NO_JAIL.clone(), kind: "closed" } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let own = "$instance/out/connections/${l.name}"
+    let _ = try std.sys.Fs.make_dir_all(parent_of(own))
+    let _ = try std.sys.Fs.create_dir_mode(own, 0o700)
+    let reads = whole_paths(l.reads, home)
+    let writes = whole_paths(l.writes, home)
+    let node = node_folder(home)
+    let files: Vec<str> = []
+    for a in argv { if (try a.find("/")) is .Ok(i) { files.push(a[i..a.len()].clone()) } }   // also in "--config=/home/…"
+    let hint: Option<str> = .None
+    if unseen_by(own, instance, home, node, reads, writes, files) is .Some(f) {
+        let folder = service_folder(f, home, instance)
+        hint = .Some("It runs in a jail that does not show $f. To open the folder for it: stem-cell connect open ${l.name} ${if folder.contains(" ") { "'$folder'" } else { folder }}")
+    }
+    let all: Vec<str> = ["bwrap"]
+    for w in server_walls(own, instance, home, node, reads, writes) { all.push(w.clone()) }
+    all.push("--")
+    for a in argv { all.push(a.clone()) }
+    ServerAt { argv: all, env, hint, call_ms: l.timeout_ms }
+}
+
+priv fn whole_paths(folders: Vec<str>, home: str) -> Vec<str> { folders.map { x => if x.starts_with("~/") { "$home${x[1..x.len()]}" } else { x.clone() } } }
+
+priv fn reach(l: Link, instance: str, jailed: bool, tool: str, args: std.json.Value) -> ToolAnswer needs { Web, stem.Now, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ToolFailure } {
+    call_server(l.address(instance, jailed)?, l.name, tool, args)?
+}
+
+// ── the step ──
+
+/// A template that is one name whole gives the value as it is, and a text otherwise. A name that may be missing leaves its
+/// place out.
+pub fn fill_all(v: std.json.Value, ctx: Ctx, mut missing: Vec<str>) -> Option<std.json.Value> {
+    match v {
+        .List { items } => { let out: Vec<std.json.Value> = []; for i in 0..items.len() { if fill_all(items.get(i), ctx, mut missing) is .Some(x) { out.push(x) } }; .Some(list(out)) }
+        .Object { keys, values } => { let o = Obj.new(); for i in 0..keys.len() { if fill_all(values.get(i), ctx, mut missing) is .Some(x) { o.set(keys.get(i), x) } }; .Some(o.done()) }
+        .Str { value } => {
+            let t = value.clone()
+            if t.starts_with("{{") && t.ends_with("}}") && t.len() > 4 {
+                let inside = t[2..t.len() - 2].trim().clone()
+                let optional = inside.ends_with("?")
+                let path = if optional { inside[0..inside.len() - 1].clone() } else { inside }
+                if is_name(path) {
+                    let got = value_at(ctx, path)
+                    if got.is_none() && !optional && !missing.contains(path) { missing.push(path) }
+                    return got
+                }
+            }
+            .Some(text(fill(t, ctx, mut missing)))
+        }
+        _ => .Some(v.clone())
+    }
+}
+
+priv const LOOK_AGAIN_MS: i64 = 900_000
+
+pub fn use_tool(m: Manifest, step: Step, ctx: Ctx, around: Around) -> Gave
+    needs { Diary, stem.Journal, stem.Now, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, Web } fails { Trouble, sql.Error }
+{
+    if ctx.kind == SELF_TYPE { return Gave { done: nothing_yet(), waits: .Some(Waits { why: "\"${step.name}\" calls an outside service, and a look at a page may not: that would happen again for everybody who opens it. Let the page show the last result, with kind = \"artifact\" for its route" }) } }
+    let missing: Vec<str> = []
+    let server = shown(fill_all(text(step.server), ctx, mut missing) ?? std.json.Value.Null)
+    let tool = shown(fill_all(text(step.tool), ctx, mut missing) ?? std.json.Value.Null)
+    let args = fill_all(if step.args.is_null() { Obj.new().done() } else { step.args.clone() }, ctx, mut missing) ?? std.json.Value.Null
+    if !missing.is_empty() { return person("\"${step.name}\" was not done: it names ${std.text.join(missing, ", ")}, and this run has no such value. A name that may be missing is written with a question mark: {{${missing[0]}?}}") }
+    if !args.is_object() { return person("\"${step.name}\" was not done: ${shown(step.args)} leads to no table of values") }
+    let service = Door { name: server.clone(), source: "connection" }
+    let permission = Door { name: "$server/$tool for ${m.name}", source: "connection" }
+    if service.shut()? is .Some(w) { return Gave { done: nothing_yet(), waits: .Some(w) } }
+    let link: Result<Link, str> = match read_connections(ctx.paths.instance) { .Ok(all) => why_not(all, m.name, server, tool, server == step.server && tool == step.tool), .Err(w) => .Err(w) }
+    let answer: Result<ToolAnswer, ToolFailure> = match link {
+        .Err(why) => .Err(ToolFailure { why, kind: "forbidden" })
+        .Ok(l) => match (try reach(l, ctx.paths.instance, around.jail.is_some(), tool, args)) {
+            .Ok(a) => {
+                let hidden: Option<std.json.Value> = .None
+                if a.data is .Some(d) { hidden = .Some(std.json.Value.parse(l.hide(std.json.encode(d))) ?? std.json.Value.Null) }
+                .Ok(ToolAnswer { text: l.hide(a.text), data: hidden, is_error: a.is_error })
+            }
+            .Err(f) => .Err(ToolFailure { why: l.hide(f.why), kind: f.kind.clone(), retry_ms: f.retry_ms })
+        }
+    }
+    let act = step.acts_once(ctx.kind)
+    match answer {
+        .Err(f) => {
+            let door = if f.kind == "forbidden" { permission } else { service }
+            if f.kind != "forbidden" { permission.answered()? }
+            if f.kind == "forbidden" || f.kind == "closed" {
+                if door.refused(f.why, .Some(f.retry_ms ?? LOOK_AGAIN_MS), ctx.message_key)? is .Some(w) { return Gave { done: nothing_yet(), waits: .Some(w) } }
+                return person("\"${step.name}\" was not done: ${f.why}")
+            }
+            service.answered()?
+            if f.kind == "unknown" { fail Trouble.Silent { who: "\"$server\"", message: f.why } }
+            person("\"${step.name}\" was not done: ${f.why}")
+        }
+        .Ok(a) => {
+            permission.answered()?
+            service.answered()?
+            if a.is_error {
+                let words = "\"$server\" says that $tool did not work: ${if a.text.is_empty() { "without a reason" } else { cut(a.text, 500) }}"
+                if !act { fail Trouble.Failed { message: words } }
+                return person("$words. \"${step.name}\" acts outside, so look whether a part of it happened. It will not start again by itself")
+            }
+            let o = Obj.new()
+            o.text("text", a.text)
+            if a.data is .Some(d) { o.set("data", d.clone()) }
+            let did: Option<Vec<std.json.Value>> = if act { .Some([deed("$server/$tool", server, args)]) } else { .None }
+            Gave { done: Done { output: o.done(), trust: .Some(low("tool:$server/$tool")), did } }
+        }
+    }
+}

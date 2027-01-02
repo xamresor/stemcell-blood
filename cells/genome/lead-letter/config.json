@@ -1,0 +1,19 @@
+{
+  "_comment": "A CARTRIDGE CARRIES NO PERSON. `applicant`, `facts` and `stack` are empty here on purpose: they are the deployment's truth about whoever this instance writes for, and they live in the target's out/config/cells/lead-letter.json. Shipping a name and a biography inside a signed package would make the cartridge one person's, mean every copy leaks that person, and put a fact that changes with a job into a file that changes with a release. The cell refuses to write until the machine fills them in — see steps/pick-step.ts. Everything below the blank line is a knob, not an identity. maxChars: GetaPro's own limit for a bid is 2000 characters; a longer letter would pass here and be refused at the send.",
+  "enabled": true,
+  "applicant": "",
+  "facts": [],
+  "stack": [],
+  "floorEurPerHour": 0,
+  "maxLettersPerRun": 5,
+  "dueHours": 48,
+  "maxYears": 60,
+  "minChars": 350,
+  "maxChars": 2000,
+  "undercut": 0.1,
+  "undercutBySource": {},
+  "buttons": { "send": "отправлю сам", "rewrite": "перепишу сам", "drop": "не надо" },
+  "marketRateText": "40–60 EUR/hour",
+  "_comment_price": "undercut: the offer is the market estimate minus this share (the owner, 2026-11-03: 10% under the market). undercutBySource: another share for one board, by the listing's `source`. marketRateText: the market hourly rate the model reasons with — a deployment fact, overridable per machine.",
+  "_comment_buttons": "the words on the buttons under the question, in the language the question is written in. An empty \"rewrite\" takes that button away: nothing listens to it, it only notes that you write the letter yourself."
+}

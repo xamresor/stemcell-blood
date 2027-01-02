@@ -1,0 +1,207 @@
+/// Which code stands behind a step. A worker that is ported gets its steps here, in three places, and the compiler names
+/// the one that was forgotten.
+namespace cells
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    TrackerCollect,
+    TrackerNotify,
+    LeadlogRemember,
+    LeadlogDraw,
+    TriageVerify,
+    RunsDraw,
+    CellDraw,
+    DashboardDraw,
+    ReportRemember,
+    ReportWrite,
+    RevisionRemember,
+    RevisionDraw,
+    TriageBrief,
+    TriageJudge,
+    LeadsVerify,
+    LetterPick,
+    LetterVerify,
+    InboxPending,
+    InboxDraw,
+    OfficeDraw,
+    NurseJudge,
+    DaybriefDeliver,
+    TicketVerify,
+    JiraVerify,
+    RevisionBrief,
+    RevisionVerify,
+    DigestCollect,
+    DigestVerify,
+    ImportParse,
+    ImportWrite,
+    IntakeBrief,
+    IntakeRecord,
+    CrmGather,
+    CrmKeep,
+    CrmDraw,
+    TgDesk,
+    IntakeRoute,
+    GraphAsk,
+    GraphDraw,
+    GraphQueryAsk,
+    GraphQueryDraw,
+    DocAsk,
+    DocDraw,
+    AuditGather,
+    AuditVerify,
+    Learn,
+    TelegramBridge,
+    CourierLetter,
+    CourierConclude,
+    PartnerBridge,
+    SslvFetch,
+    SslvPick,
+    SslvEnrich,
+    SslvCommit,
+    GetaproFetch,
+    GetaproPick,
+    GetaproEnrich,
+    GetaproCommit,
+    GetaproSend,
+}
+
+pub fn find_code(at: str) -> Option<Code> {
+    match at {
+        "pipeline-tracker/collect" => .Some(.TrackerCollect)
+        "pipeline-tracker/notify" => .Some(.TrackerNotify)
+        "lead-log/remember" => .Some(.LeadlogRemember)
+        "lead-log/draw" => .Some(.LeadlogDraw)
+        "triage-lite/verify" => .Some(.TriageVerify)
+        "runs-page/draw" => .Some(.RunsDraw)
+        "cell-page/draw" => .Some(.CellDraw)
+        "dashboard/draw" => .Some(.DashboardDraw)
+        "owner-report/remember" => .Some(.ReportRemember)
+        "owner-report/write" => .Some(.ReportWrite)
+        "revision-page/remember" => .Some(.RevisionRemember)
+        "revision-page/draw" => .Some(.RevisionDraw)
+        "lead-triage/brief" => .Some(.TriageBrief)
+        "lead-triage/judge" => .Some(.TriageJudge)
+        "lead-triage/verify" => .Some(.LeadsVerify)
+        "lead-letter/pick" => .Some(.LetterPick)
+        "lead-letter/verify" => .Some(.LetterVerify)
+        "human-inbox/pending" => .Some(.InboxPending)
+        "human-inbox/draw" => .Some(.InboxDraw)
+        "office/draw" => .Some(.OfficeDraw)
+        "nurse/judge" => .Some(.NurseJudge)
+        "day-brief/deliver" => .Some(.DaybriefDeliver)
+        "ticket-triage/verify" => .Some(.TicketVerify)
+        "jira-spec-drafter/verify" => .Some(.JiraVerify)
+        "revision-manifest/brief" => .Some(.RevisionBrief)
+        "revision-manifest/verify" => .Some(.RevisionVerify)
+        "weekly-digest/collect" => .Some(.DigestCollect)
+        "weekly-digest/verify" => .Some(.DigestVerify)
+        "contacts-import/parse" => .Some(.ImportParse)
+        "contacts-import/write" => .Some(.ImportWrite)
+        "contact-intake/brief" => .Some(.IntakeBrief)
+        "contact-intake/record" => .Some(.IntakeRecord)
+        "crm-gather/gather" => .Some(.CrmGather)
+        "crm-view/keep" => .Some(.CrmKeep)
+        "crm-view/draw" => .Some(.CrmDraw)
+        "tg-desk/desk" => .Some(.TgDesk)
+        "task-intake/route" => .Some(.IntakeRoute)
+        "code-graph/ask" => .Some(.GraphAsk)
+        "code-graph/draw" => .Some(.GraphDraw)
+        "code-graph-query/ask" => .Some(.GraphQueryAsk)
+        "code-graph-query/draw" => .Some(.GraphQueryDraw)
+        "doc-search/ask" => .Some(.DocAsk)
+        "doc-search/draw" => .Some(.DocDraw)
+        "revision-audit/gather" => .Some(.AuditGather)
+        "revision-audit/verify" => .Some(.AuditVerify)
+        "apprentice/learn" => .Some(.Learn)
+        "telegram-gateway/bridge" => .Some(.TelegramBridge)
+        "courier/letter" => .Some(.CourierLetter)
+        "courier/conclude" => .Some(.CourierConclude)
+        "partner-gateway/bridge" => .Some(.PartnerBridge)
+        "sslv-it-collect/fetch" => .Some(.SslvFetch)
+        "sslv-it-collect/pick" => .Some(.SslvPick)
+        "sslv-it-collect/enrich" => .Some(.SslvEnrich)
+        "sslv-it-collect/commit" => .Some(.SslvCommit)
+        "getapro-collect/fetch" => .Some(.GetaproFetch)
+        "getapro-collect/pick" => .Some(.GetaproPick)
+        "getapro-collect/enrich" => .Some(.GetaproEnrich)
+        "getapro-collect/commit" => .Some(.GetaproCommit)
+        "getapro-bid-send/send" => .Some(.GetaproSend)
+        _ => .None
+    }
+}
+
+/// A step gets its message, its settings and the files of this machine. It gets no way to the queue, the journal or the
+/// budget: what it does not name in `needs` it cannot reach, and those three are not here at all.
+pub fn run_code(code: Code, ctx: Ctx) -> Done needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Env, stem.Now, Web, Keys } fails { Trouble } {
+    match code {
+        .TrackerCollect => cells.pipeline_tracker.collect(ctx)?
+        .TrackerNotify => cells.pipeline_tracker.notify(ctx)?
+        .LeadlogRemember => cells.lead_log.remember(ctx)?
+        .LeadlogDraw => cells.lead_log.draw(ctx)?
+        .TriageVerify => cells.triage_lite.verify(ctx)?
+        .RunsDraw => cells.runs_page.draw(ctx)?
+        .CellDraw => cells.cell_page.draw(ctx)?
+        .DashboardDraw => cells.dashboard.draw(ctx)?
+        .ReportRemember => cells.owner_report.remember(ctx)?
+        .ReportWrite => cells.owner_report.write(ctx)?
+        .RevisionRemember => cells.revision_page.remember(ctx)?
+        .RevisionDraw => cells.revision_page.draw(ctx)?
+        .TriageBrief => cells.lead_triage.brief(ctx)
+        .TriageJudge => cells.lead_triage.judge(ctx)
+        .LeadsVerify => cells.lead_triage.verify(ctx)
+        .LetterPick => cells.lead_letter.pick(ctx)
+        .LetterVerify => cells.lead_letter.verify(ctx)?
+        .InboxPending => cells.human_inbox.pending(ctx)?
+        .InboxDraw => cells.human_inbox.draw(ctx)?
+        .OfficeDraw => cells.office.draw(ctx)?
+        .NurseJudge => cells.nurse.judge_all(ctx)?
+        .DaybriefDeliver => cells.day_brief.deliver(ctx)?
+        .TicketVerify => cells.ticket_triage.verify(ctx)?
+        .JiraVerify => cells.jira_spec_drafter.verify(ctx)?
+        .RevisionBrief => cells.revision_manifest.brief(ctx)?
+        .RevisionVerify => cells.revision_manifest.verify(ctx)?
+        .DigestCollect => cells.weekly_digest.collect(ctx)?
+        .DigestVerify => cells.weekly_digest.verify(ctx)?
+        .ImportParse => cells.contacts_import.parse(ctx)?
+        .ImportWrite => cells.contacts_import.write(ctx)?
+        .IntakeBrief => cells.contact_intake.brief(ctx)?
+        .IntakeRecord => cells.contact_intake.record(ctx)?
+        .CrmGather => cells.crm_gather.gather(ctx)?
+        .CrmKeep => cells.crm_view.keep(ctx)?
+        .CrmDraw => cells.crm_view.draw(ctx)?
+        .TgDesk => cells.tg_desk.desk(ctx)?
+        .IntakeRoute => cells.task_intake.route(ctx)?
+        .GraphAsk => cells.code_graph.ask(ctx)?
+        .GraphDraw => cells.code_graph.draw(ctx)?
+        .GraphQueryAsk => cells.code_graph_query.ask(ctx)
+        .GraphQueryDraw => cells.code_graph_query.draw(ctx)?
+        .DocAsk => cells.doc_search.ask(ctx)?
+        .DocDraw => cells.doc_search.draw(ctx)?
+        .AuditGather => cells.revision_audit.gather(ctx)?
+        .AuditVerify => cells.revision_audit.verify(ctx)?
+        .Learn => cells.apprentice.learn(ctx)?
+        .TelegramBridge => cells.telegram_gateway.bridge(ctx)?
+        .CourierLetter => cells.courier.letter(ctx)?
+        .CourierConclude => cells.courier.conclude(ctx)?
+        .PartnerBridge => cells.partner_gateway.bridge(ctx)?
+        .SslvFetch => cells.sslv_it_collect.fetch(ctx)?
+        .SslvPick => cells.sslv_it_collect.pick(ctx)?
+        .SslvEnrich => cells.sslv_it_collect.enrich(ctx)?
+        .SslvCommit => cells.sslv_it_collect.commit(ctx)?
+        .GetaproFetch => cells.getapro_collect.fetch(ctx)?
+        .GetaproPick => cells.getapro_collect.pick(ctx)?
+        .GetaproEnrich => cells.getapro_collect.enrich(ctx)?
+        .GetaproCommit => cells.getapro_collect.commit(ctx)?
+        .GetaproSend => cells.getapro_bid_send.send(ctx)?
+    }
+}
+
+/// The workers that look at a place outside all the time (watch.blood).
+pub fn has_eyes(cell: str) -> bool { cell == "telegram-gateway" }
+
+pub fn run_look(cell: str, ctx: WatchCtx) -> Glance needs { Web, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    match cell {
+        "telegram-gateway" => cells.telegram_gateway.look(ctx)?
+        _ => fail Trouble.Failed { message: "$cell: this program has no watcher for it" }
+    }
+}

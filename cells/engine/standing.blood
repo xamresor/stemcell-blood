@@ -1,0 +1,308 @@
+/// How far a step is on its way from the model to code: what the code beside the model has shown (cell/src/projections.ts,
+/// lesson.ts, learned.ts). Only looked at here; the code itself belongs to the release.
+namespace cells
+
+/// What a page about other workers has to know.
+pub struct World { pub place: Place, pub policy: Policy, pub now: i64, pub quarantine: Vec<std.json.Value> }
+
+pub fn World.cells_out(w: World) -> str { "${w.place.instance}/out/cells" }
+
+// ── what is good enough ──
+
+@derive(Copy)
+pub struct Policy { pub inbox_days: f64 = 90.0, pub confirm_after: f64 = 2.0, pub window: i64 = 10, pub min_runs: i64 = 3 }
+
+priv fn quiet_json(path: str) -> std.json.Value needs { std.sys.Fs } { if exists(path) { read_json(path) ?? std.json.Value.Null } else { .Null } }
+
+pub fn load_policy(p: Place) -> Policy needs { std.sys.Fs } {
+    let out = Policy {}
+    for path in ["${p.root}/config/organism.json", "${p.out()}/config/organism.json"] {
+        let v = child(quiet_json(path), "policy")
+        out.inbox_days = num_in(v, "inboxWindowDays") ?? out.inbox_days
+        out.confirm_after = num_in(v, "confirmAfter") ?? out.confirm_after
+        let c = child(v, "codability")
+        if num_in(c, "window") is .Some(n) { out.window = n.to_i64() }
+        if num_in(c, "minRuns") is .Some(n) { out.min_runs = n.to_i64() }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Goal { pub goal: f64 = 95.0, pub sample: f64 = 50.0, pub every: f64 = 20.0, pub tries: f64 = 5.0, pub own: bool = false }
+
+pub fn Goal.value(g: Goal) -> std.json.Value {
+    let o = Obj.new()
+    o.set("goal", real(g.goal))
+    o.set("sample", real(g.sample))
+    o.set("every", real(g.every))
+    o.set("tries", real(g.tries))
+    if g.own { o.set("own", truth(true)) }
+    o.done()
+}
+
+/// A number that cannot be meant is nobody's goal: the page opens with the usual one.
+pub fn goal_for(p: Place, cell: str) -> Goal needs { std.sys.Fs } {
+    let g = Goal {}
+    for (path, mine) in [("${p.root}/config/organism.json", false), ("${p.out()}/config/organism.json", true), ("${p.out()}/config/cells/$cell.json", true)] {
+        if !exists(path) { continue }
+        let .Ok(all) = try read_json(path) else { return Goal {} }
+        let v = child(all, "learned")
+        for name in ["goal", "sample", "every", "tries"] {
+            if !there(v, name) { continue }
+            let n = num_in(v, name) ?? -1.0
+            let fits = if name == "goal" { n >= 50.0 && n <= 100.0 } else { n == n.floor() && n >= 1.0 && n <= 1000.0 }
+            if !fits { return Goal {} }
+            match name { "goal" => g.goal = n, "sample" => g.sample = n, "every" => g.every = n, _ => g.tries = n }
+            if mine && (name == "goal" || name == "sample") { g.own = true }
+        }
+    }
+    g
+}
+
+// ── what the journal says about a step ──
+
+pub fn went_well(e: std.json.Value) -> bool { (str_in(e, "status") ?? "ok") == "ok" }
+
+/// A run that went well, and no repetition of another one.
+pub fn is_fresh(e: std.json.Value) -> bool { went_well(e) && !yes_in(e, "replayed") && !yes_in(e, "resumed") }
+
+/// The model has answered in this run: alone, beside a code, after one that was not sure, or to check one.
+pub fn asked_model(e: std.json.Value) -> bool {
+    let who = str_in(e, "executor") ?? ""
+    is_fresh(e) && (who == "ai" || who == "shadow" || bool_in(e, "unsure") == .Some(true) || bool_in(e, "canary") == .Some(true))
+}
+
+/// What one answer of the model costs, by the last 200 that had a price.
+pub fn price_of_answer(events: Vec<std.json.Value>) -> Option<f64> {
+    let paid: Vec<f64> = []
+    for e in events { let c = num_in(e, "costUsd") ?? 0.0; if asked_model(e) && c != 0.0 { paid.push(c) } }
+    if paid.is_empty() { return .None }
+    let from: u64 = if paid.len() > 200 { paid.len() - 200 } else { 0 }
+    let sum = 0.0f64
+    for i in from..paid.len() { sum += paid[i] }
+    .Some(sum / (paid.len() - from).to_f64())
+}
+
+/// How often the last answers were the same one. Nothing: there were too few to tell.
+pub fn measured_stability(cell: str, step: str, window: i64, least: i64) -> Option<f64> needs { Diary } fails { sql.Error } {
+    let good: Vec<str> = []
+    for e in Diary.read(Look { cell: cell.clone(), step: step.clone(), most: window * 5 })? { if !yes_in(e, "replayed") && went_well(e) { good.push(said(e, "outputHash", "undefined")) } }
+    let from: u64 = if good.len().to_i64() > window { good.len() - window.to_u64() } else { 0 }
+    let of = good.len() - from
+    if of.to_i64() < least { return .None }
+    let best: u64 = 0
+    for i in from..good.len() {
+        let n: u64 = 0
+        for k in from..good.len() { if good[k] == good[i] { n += 1 } }
+        best = std.num.max(best, n)
+    }
+    .Some(best.to_f64() / of.to_f64())
+}
+
+@derive(Copy)
+pub struct Shown { pub judged: i64 = 0, pub matched: i64 = 0, pub lost: i64 = 0, pub unsure: i64 = 0, pub exam: i64 = 0 }
+
+priv fn shown_value(s: Shown, since: Option<str>, lost_last: bool) -> std.json.Value {
+    let o = Obj.new()
+    o.whole("judged", s.judged)
+    o.whole("matched", s.matched)
+    if s.lost != 0 && !lost_last { o.whole("lost", s.lost) }
+    if s.unsure != 0 { o.whole("unsure", s.unsure) }
+    o.maybe("since", since)
+    if s.lost != 0 && lost_last { o.whole("lost", s.lost) }
+    if s.exam != 0 { o.whole("exam", s.exam) }
+    o.done()
+}
+
+/// The last answers of one version of the code that were compared, no more of them than the goal wants.
+priv fn shown_so_far(cell: str, step: str, sample: f64, version: Option<f64>, since: Option<str>) -> Shown needs { Diary } fails { sql.Error } {
+    let from_day = match since { .Some(t) => t.clone(), .None => "" }
+    let events = Diary.read(Look { cell: cell.clone(), step: step.clone(), since: from_day, most: sample.to_i64() * 20 })?
+    let of = version ?? if events.is_empty() { 0.0 } else { num_in(events[events.len() - 1], "learned") ?? 0.0 }
+    let out = Shown {}
+    let judged: Vec<(bool, bool)> = []
+    for e in events {
+        if yes_in(e, "replayed") || (num_in(e, "learned") ?? 0.0) != of { continue }
+        if there(e, "shadowMatched") { judged.push((yes_in(e, "shadowMatched"), yes_in(e, "lost"))) }
+        if bool_in(e, "unsure") == .Some(true) { out.unsure += 1 }
+    }
+    let from: u64 = if judged.len().to_i64() > sample.to_i64() { judged.len() - sample.to_u64() } else { 0 }
+    for i in from..judged.len() { out.judged += 1; if judged[i].0 { out.matched += 1 }; if judged[i].1 { out.lost += 1 } }
+    out
+}
+
+priv fn round4(n: f64) -> f64 { (n * 10_000.0 + 0.5).floor() / 10_000.0 }
+
+/// How often the code was sure, times how often it was right where somebody looked, in its last 50 runs.
+priv fn codability(runs: Vec<std.json.Value>, least: i64) -> Option<(f64, i64)> {
+    let from: u64 = if runs.len() > 50 { runs.len() - 50 } else { 0 }
+    let of = (runs.len() - from).to_i64()
+    if of < least { return .None }
+    let n: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in from..runs.len() {
+        if there(runs[i], "shadowMatched") { n.0 += 1.0; if yes_in(runs[i], "shadowMatched") { n.1 += 1.0 } }
+        if yes_in(runs[i], "unsure") { n.2 += 1.0 }
+    }
+    let right = if n.0 > 0.0 { n.1 / n.0 } else { 1.0 }
+    if of == 0 { return .Some((0.0 / 0.0, 0)) }
+    .Some((round4((1.0 - n.2 / of.to_f64()) * right), of))
+}
+
+// ── where a step stands ──
+
+/// Can code never take this step over? Then there is nothing to say about it.
+priv fn not_learnable(s: std.json.Value) -> bool {
+    let who = str_in(s, "executor") ?? ""
+    if who != "ai" && who != "shadow" { return true }
+    !list_in(s, "tools").is_empty() || !list_in(s, "mcp_tools").is_empty() || there(s, "files_to") || yes_in(s, "shape_only") || num_in(s, "cases") == .Some(0.0)
+}
+
+/// The names of the values that a template asks for.
+pub fn places_in(template: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = template.clone()
+    while (try rest.find("{{")) is .Ok(a) {
+        let after = rest[a + 2..rest.len()].clone()
+        let .Ok(b) = try after.find("}}") else { rest = after; continue }
+        let inside = after[0..b].trim().clone()
+        let name = if inside.ends_with("?") { inside[0..inside.len() - 1].clone() } else { inside }
+        if !is_name(name) { rest = after; continue }
+        if !out.contains(name) { out.push(name) }
+        rest = after[b + 2..after.len()].clone()
+    }
+    out
+}
+
+/// Stands for what the model is asked: the prompt, which fields are the decision, the owner's words, and the settings in it.
+priv fn fingerprint(s: std.json.Value, config: std.json.Value, corrections: Vec<str>) -> str {
+    let prompt = str_in(s, "prompt") ?? ""
+    let settings: Vec<std.json.Value> = []
+    for p in places_in(prompt) {
+        if !p.starts_with("config.") { continue }
+        let at = config.clone()
+        let parts = p.split(".")
+        for i in 1..parts.len() { at = child(at, parts[i]) }
+        settings.push(at)
+    }
+    let decision = std.json.Value.Null
+    if there(s, "compare") { let d = Obj.of(child(s, "compare")); d.drop_name("dear"); decision = d.done() }
+    sha(std.json.encode(list([text(prompt), decision, texts(corrections), list(settings)])))[0..16].clone()
+}
+
+priv fn asked_today(w: World, cell: str, s: std.json.Value, before: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Ok(config) = try load_config(w.place, w.place.cell_root(cell), cell) else { return before.clone() }
+    let words: Vec<str> = []
+    match read_corrections(w.place.instance, cell) { .Ok(l) => words = l, .Err(why) => words.push(why) }
+    fingerprint(s, config, words)
+}
+
+/// What is known only where this machine has tried to write code, or its owner has said who answers.
+priv fn learned_so_far(w: World, cell: str, s: std.json.Value, l: std.json.Value, g: Goal, today: str) -> Obj needs { std.sys.Fs, Diary } fails { sql.Error } {
+    let step = str_in(s, "name") ?? ""
+    let lost: Option<str> = .None
+    for q in w.quarantine { if lost.is_none() && str_in(q, "cell") == .Some(cell.clone()) && str_in(q, "step") == .Some(step.clone()) { lost = .Some(said(q, "since", "")) } }
+    let state = said(l, "state", "")
+    let use_ = num_in(l, "use") ?? 0.0
+    let back: Option<str> = .None
+    if state == "on" {
+        let then = child(l, "goal")
+        if lost.is_some() { back = .Some("differs") }
+        else if str_in(l, "question") != .Some(today.clone()) { back = .Some("question") }
+        else if !then.is_null() && (g.goal > (num_in(then, "goal") ?? 0.0) || g.sample > (num_in(then, "sample") ?? 0.0)) { back = .Some("goal") }
+    }
+    let tried = child(l, "tried")
+    let misses = if str_in(tried, "question") == .Some(today.clone()) { num_in(tried, "misses") ?? 0.0 } else { 0.0 }
+
+    // since when its answers count
+    let asked = std.json.Value.Null
+    if use_ != 0.0 { let had = quiet_json("${w.cells_out()}/$cell/ways/$step.json"); if num_in(had, "version") == .Some(use_) { asked = had } }
+    let since: Option<str> = .None
+    if asked.is_null() || str_in(asked, "question") == .Some(today.clone()) {
+        let latest = str_in(l, "counts") ?? str_in(l, "since") ?? ""
+        for other in [str_in(asked, "since") ?? "", lost ?? ""] { if other > latest { latest = other.clone() } }
+        since = .Some(latest)
+    }
+    let real_since: Option<str> = if since == .Some("") { .None } else { since.clone() }
+    let ran = if since.is_none() { Shown {} } else { shown_so_far(cell, step, g.sample, .Some(use_), real_since)? }
+    let had_lost = ran.lost != 0
+    for v in list_in(l, "versions") {
+        if num_in(v, "n") != .Some(use_) { continue }
+        if str_in(v, "question") == .Some(today.clone()) && since.is_some() && str_in(v, "at") == since {
+            let exam = child(v, "exam")
+            let differed = (num_in(exam, "differed") ?? 0.0).to_i64()
+            let n = std.num.min(g.sample.to_i64() - ran.judged, (num_in(exam, "agreed") ?? 0.0).to_i64() + differed)
+            if n > 0 {
+                ran.judged += n
+                ran.matched += std.num.max(0, n - differed)
+                ran.lost += (num_in(exam, "lost") ?? 0.0).to_i64()
+                ran.exam = n
+            }
+        }
+        break
+    }
+    let o = Obj.new()
+    o.text("state", state)
+    o.set("stateSince", child(l, "since"))
+    if misses != 0.0 { o.set("misses", real(misses)) }
+    if misses >= g.tries { o.set("givenUp", truth(true)) }
+    o.set("checked", shown_value(ran, real_since, !had_lost))
+    o.maybe("back", back)
+    o
+}
+
+/// Where a step stands on its way to code. Nothing: it never will be code.
+pub fn standing_of(w: World, cell: str, step: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env, Diary } fails { Trouble, sql.Error } {
+    let path = "${w.place.cell_root(cell)}/cell.toml"
+    if !exists(path) { return .None }
+    let m = try { load_toml(path)? } catch { Wrong { message } => fail Trouble.Failed { message } }
+    let s = std.json.Value.Null
+    for x in list_in(m, "steps") { if str_in(x, "name") == .Some(step.clone()) { s = x.clone(); break } }
+    if s.is_null() || not_learnable(s) { return .None }
+    let g = goal_for(w.place, cell)
+    let all: Vec<std.json.Value> = []
+    for e in Diary.read(Look { cell: cell.clone(), step: step.clone(), most: std.num.max(1000, g.every.to_i64() * 20) })? { if is_fresh(e) { all.push(e.clone()) } }
+    let asked: Vec<std.json.Value> = []
+    for e in all { if asked_model(e) { asked.push(e.clone()) } }
+    let each = price_of_answer(asked)
+    let l = quiet_json("${w.place.instance}/out/learned/$cell/$step/state.json")
+    let version = num_in(l, "use") ?? 0.0
+    let tried = str_in(child(l, "tried"), "at")
+    let mine: Vec<std.json.Value> = []
+    let earlier: Vec<std.json.Value> = []
+    let fresh: i64 = 0
+    let sum = 0.0f64
+    for e in asked { if !is_before(e, tried) { fresh += 1; sum = sum + (num_in(e, "costUsd") ?? 0.0) + (num_in(e, "countedUsd") ?? 0.0) } }
+    for e in all {
+        if (num_in(e, "learned") ?? 0.0) != version || !(there(e, "shadowMatched") || yes_in(e, "unsure") || str_in(e, "executor") == .Some("code")) { continue }
+        mine.push(e.clone())
+        if is_before(e, tried) { earlier.push(e.clone()) }
+    }
+    let now = codability(mine, w.policy.min_runs)
+    let was: Option<(f64, i64)> = if tried.is_none() { .None } else { codability(earlier, w.policy.min_runs) }
+    let learned = if l.is_null() { let o = Obj.new(); o.set("checked", shown_value(shown_so_far(cell, step, g.sample, .None, .None)?, .None, false)); o } else { learned_so_far(w, cell, s, l, g, asked_today(w, cell, s, str_in(l, "question") ?? ""))? }
+    let o = Obj.new()
+    o.set("version", real(version))
+    if now is .Some(n) { o.set("now", real(n.0)); o.whole("nowOf", n.1) }
+    if was is .Some(n) { o.set("was", real(n.0)); o.whole("wasOf", n.1) }
+    if now is .Some(n) && 100.0 * n.0 >= g.goal - 1e-9 && !there(child(learned.done(), "checked"), "lost") { o.set("covered", truth(true)) }
+    o.maybe("tried", tried)
+    o.whole("runs", fresh)
+    o.set("usd", real(round4(sum)))
+    if each is .Some(x) { o.set("usdEach", real(round4(x))) }
+    o.whole("examples", json_files("${w.cells_out()}/$cell/cases/$step").len().to_i64())
+    o.set("goal", g.value())
+    if there(child(s, "compare"), "dear") { o.set("dear", truth(true)) }
+    for i in 0..learned.names.len() { o.set(learned.names[i], learned.values[i].clone()) }
+    .Some(o.done())
+}
+
+priv fn is_before(e: std.json.Value, when: Option<str>) -> bool { if when is .Some(t) { (str_in(e, "ts") ?? "") < t } else { false } }
+
+/// Code that answers beside a step's model: what it has shown, and what is good enough for it here. Also for a draft that
+/// this machine did not write.
+pub fn beside_the_model(w: World, cell: str, step: str, code: Option<std.json.Value>, mut o: Obj) needs { std.sys.Fs, Diary } fails { sql.Error } {
+    if code is .Some(c) { o.set("shadow", child(c, "checked")); o.set("goal", child(c, "goal")); return }
+    let g = goal_for(w.place, cell)
+    o.set("shadow", shown_value(shown_so_far(cell, step, g.sample, .None, .None)?, .None, false))
+    o.set("goal", g.value())
+}

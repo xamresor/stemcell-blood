@@ -1,0 +1,50 @@
+/// The files that a model leaves in its answer, between `=== file: NAME ===` and `=== end ===` (cell/src/files.ts). They are
+/// written by this program, and only below the folder that the step names.
+namespace cells
+
+/// A path without `.` and `..`; a relative one starts from `base`.
+pub fn resolve(base: str, path: str) -> str {
+    let out: Vec<str> = []
+    let whole = if path.starts_with("/") { path.clone() } else { "$base/$path" }
+    for p in whole.split("/") {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." { let _ = try out.pop() } else { out.push(p.clone()) }
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+priv fn inside(root: str, p: str) -> bool { p == root || p.starts_with("$root/") }
+
+/// Asked before the model is: an answer that can be put nowhere is not bought.
+pub fn answer_folder(filled: str, allowed: Vec<str>) -> str fails { Trouble } {
+    if filled.contains("{{") { fail Trouble.Failed { message: "files_to has a value this run does not carry: $filled" } }
+    let dir = resolve("/", filled)
+    for r in allowed { if inside(resolve("/", r), dir) { return dir } }
+    fail Trouble.Failed { message: "files_to points outside what this cell may write: $dir" }
+}
+
+/// Everything is looked at before anything is written.
+pub fn write_answer_files(answer: str, dir: str) -> Vec<str> needs { std.sys.Fs } fails { Trouble } {
+    let paths: Vec<str> = []
+    let bodies: Vec<str> = []
+    let name: Option<str> = .None
+    let body = ""
+    for l in answer.split("\n") {
+        let bare = l.trim_end()
+        if name is .Some(n) {
+            if bare == "=== end ===" { paths.push(n.trim().clone()); bodies.push(body); body = ""; name = .None } else { body.push("$l\n") }
+        } else if bare.starts_with("=== file: ") && bare.ends_with(" ===") && bare.len() > 14 { name = .Some(bare[10..bare.len() - 4].clone()); body = "" }
+    }
+    if paths.len() > 60 { fail Trouble.Failed { message: "the answer holds too many files (${paths.len()}, at most 60)" } }
+    let out: Vec<str> = []
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if p.is_empty() || p.starts_with("/") { fail Trouble.Failed { message: "a file in the answer has an absolute or empty path: ${cut(p, 80)}" } }
+        let to = resolve(dir, p)
+        if !inside(dir, to) || to == dir { fail Trouble.Failed { message: "a file in the answer points outside its folder: ${cut(p, 80)}" } }
+        if bodies[i].len() > 1_048_576 { fail Trouble.Failed { message: "a file in the answer is too large: ${cut(p, 80)}" } }
+        out.push(to)
+    }
+    for i in 0..out.len() { write_text(out[i], bodies[i])? }
+    out
+}

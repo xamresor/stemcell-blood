@@ -1,0 +1,155 @@
+/// The contact book on the disk, as the workers of the desk read and write it: one file for each person, organisation and piece
+/// of work, and two lists (store.ts of contacts-import, contact-intake and weekly-digest). A card stays as it is written, with
+/// every field that nobody here knows.
+namespace cells
+
+pub struct Book { pub people: Vec<std.json.Value>, pub companies: Vec<std.json.Value>, pub assignments: Vec<std.json.Value>, pub candidacies: Vec<std.json.Value>, pub activities: Vec<std.json.Value> }
+
+priv fn folder_of(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Trouble } {
+    let out: Vec<std.json.Value> = []
+    for f in json_files(path) { out.push(read_json(f)?) }
+    out
+}
+
+priv fn list_of_file(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Trouble } {
+    if !exists(path) { return [] }
+    let v = read_json(path)?
+    // the release stops at such a file too; a worker that took it for an empty list would write over it
+    if !(v is .List { .. }) { fail Trouble.Failed { message: "$path holds no list" } }
+    let o = Obj.new()
+    o.set("all", move v)
+    list_in(o.done(), "all")
+}
+
+pub fn read_book(dir: str) -> Book needs { std.sys.Fs } fails { Trouble } {
+    Book { people: folder_of("$dir/person")?, companies: folder_of("$dir/company")?, assignments: folder_of("$dir/assignment")?, candidacies: list_of_file("$dir/candidacies.json")?, activities: list_of_file("$dir/activities.json")? }
+}
+
+/// Where the book is, or nothing when the settings do not say it.
+pub fn book_folder(ctx: Ctx) -> Option<str> {
+    let declared = trimmed(said(ctx.config, "dataDir", ""))
+    if declared.is_empty() { return .None }
+    .Some(if declared.starts_with("/") { declared } else { path_in(ctx.paths.cell_root, declared) })
+}
+
+/// `${first_name} ${last_name}`.trim()
+pub fn full_name(p: std.json.Value) -> str { trimmed("${word(p, "first_name")} ${word(p, "last_name")}") }
+
+/// The names behind the ids; the last card of an id counts.
+pub fn by_id(cards: Vec<std.json.Value>, name: (std.json.Value) -> str) -> std.Map<str, str> {
+    let out: std.Map<str, str> = std.Map.new()
+    for c in cards { out.insert(word(c, "id"), name(c)) }
+    out
+}
+
+pub fn card_of(cards: Vec<std.json.Value>, id: str) -> std.json.Value {
+    let out = std.json.Value.Null
+    for c in cards { if word(c, "id") == id { out = c.clone() } }
+    out
+}
+
+/// `YYYY-MM-DD`
+pub fn is_day(s: str) -> bool {
+    if s.len() != 10 { return false }
+    for i in 0..10u64 { let b = s.byte(i); if i == 4 || i == 7 { if b != '-' { return false } } else if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// The number of the day, as `Math.floor(Date.parse(s) / 86400000)`
+pub fn day_of(s: str) -> Option<i64> { if date_ms(s) is .Some(ms) { .Some(std.i64.div_floor(ms, 86_400_000)) } else { .None } }
+
+pub fn day_text(day: i64) -> str { stem.stamp(day * 86_400_000)[0..10].clone() }
+
+/// The card with one field set: in its old place, or at the end when it is new.
+pub fn with(card: std.json.Value, name: str, move value: std.json.Value) -> std.json.Value {
+    let o = Obj.of(card)
+    o.set(name, move value)
+    o.done()
+}
+
+/// `list.includes(text)` and `list.push(text)` on a field of a card
+pub fn with_text(card: std.json.Value, name: str, one: str) -> std.json.Value {
+    let all = list_in(card, name)
+    all.push(text(one))
+    with(card, name, list(all))
+}
+
+/// A name in lower case that no card has yet: `co_bon_cafe`, `co_bon_cafe_2`
+pub fn fresh_id(prefix: str, base: str, l: Letters, mut taken: std.Set<str>) -> str {
+    let first = "${prefix}_${l.slug(base)}"
+    let id = first.clone()
+    let n: i64 = 2
+    while taken.contains(id) { id = "${first}_$n"; n += 1 }
+    taken.insert(id.clone())
+    id
+}
+
+pub fn company_card(id: str, name: str, now: str) -> std.json.Value {
+    let c = Obj.new()
+    c.text("id", id)
+    c.text("name", trimmed(name))
+    c.text("status", "prospect")
+    c.text("created", now)
+    c.text("updated", now)
+    c.done()
+}
+
+pub fn gdpr_card(basis: str, source: str, last: str, days: f64) -> std.json.Value fails { Trouble } {
+    let end = (date_ms(last) ?? 0).to_f64() + days * 86_400_000.0
+    if end != end || std.f64.abs(end) > 8_640_000_000_000_000.0 { fail Trouble.Failed { message: "Invalid time value" } }
+    let g = Obj.new()
+    g.text("legal_basis", basis)
+    g.text("source_of_data", source)
+    g.text("outcome_status", "active")
+    g.text("last_contact_date", last)
+    g.text("delete_after", cut(stem.stamp(end.to_i64()), 10))
+    g.done()
+}
+
+/// Whether one of the addresses on the card is one of these, in lower case
+pub fn has_address(card: std.json.Value, addresses: Vec<str>) -> bool fails { Trouble } {
+    let _ = must(card, "emails", "some")?
+    for e in strs_in(card, "emails") { if addresses.contains(lower(e)) { return true } }
+    false
+}
+
+/// The answer to the one who wrote, the way he wrote: into his chat, to his address, or both.
+pub fn replies(input: std.json.Value, words: str, subject: str, source: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let chat = setting(input, "chat_id", 0.0)
+    if chat - chat == 0.0 && chat != 0.0 {
+        let p = Obj.new()
+        p.set("chat_id", real(chat))
+        p.text("text", words)
+        out.push(letter("task.comms.telegram_reply_requested", p.done(), "reply:tg:$source"))
+    }
+    let to = trimmed(said(input, "reply_to", ""))
+    if !to.is_empty() {
+        let p = Obj.new()
+        p.text("to", to)
+        p.text("subject", subject)
+        p.text("text", words)
+        out.push(letter("task.comms.mail_send_requested", p.done(), "reply:mail:$source"))
+    }
+    out
+}
+
+/// `list.sort((a, b) => a - b)` of V8 on these numbers, or the other way round with `down`; gives the places. A number that is
+/// none is equal to every other one, so the order then depends on the way of sorting: this is the way of V8 for up to 63 items.
+pub fn order_of(keys: Vec<f64>, down: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if keys.is_empty() { return out }
+    let run: u64 = 1
+    let falls = keys.len() > 1 && before(keys, 1, 0, down)
+    while run < keys.len() && before(keys, run, run - 1, down) == falls { run += 1 }
+    for i in 0..run { out.push(if falls { run - 1 - i } else { i }) }
+    for i in run..keys.len() {
+        let lo: u64 = 0
+        let hi = i
+        while lo < hi { let mid = lo + (hi - lo) / 2; if before(keys, i, out[mid], down) { hi = mid } else { lo = mid + 1 } }
+        let _ = try out.insert(lo, i)
+    }
+    out
+}
+
+priv fn before(keys: Vec<f64>, a: u64, b: u64, down: bool) -> bool { if down { keys[b] < keys[a] } else { keys[a] < keys[b] } }

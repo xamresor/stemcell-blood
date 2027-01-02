@@ -1,0 +1,68 @@
+# A worker for the tests only: its steps have two answers to one question, the model's and a program's.
+name = "twin"
+domain = "test"
+workflow = "pair"
+cell_contract_version = 1
+consumes = ["task.test.beside", "task.test.checked", "task.test.unsure"]
+produces = ["task.test.heard"]
+queue_limit = 10
+max_runs_per_hour = 90
+needs = ["delivery", "journal", "budget", "clock", "model"]
+effects = ["corpus.egress"]
+
+[budget]
+max_usd_per_run = 0.5
+
+[[steps]]
+name = "beside"
+executor = "shadow"
+when = "input.beside > 0"
+worker = "python3 steps/say.py code"
+prompt = "Judge: {{input.text}}"
+record = "output"
+cases = 3
+[steps.compare]
+format = "jsonl"
+key = "id"
+equal = ["fit", "price.from"]
+dear = ["keep", 5]
+
+[[steps]]
+name = "bare"
+executor = "shadow"
+when = "input.bare > 0"
+worker = "python3 steps/say.py code"
+prompt = "Say it: {{input.text}}"
+
+[[steps]]
+name = "checked"
+executor = "code"
+when = "input.checked > 0"
+canary = 1.0
+worker = "python3 steps/say.py code"
+prompt = "Check: {{input.text}}"
+[steps.compare]
+format = "json"
+equal = ["fit"]
+dear = ["keep"]
+
+[[steps]]
+name = "sampled"
+executor = "code"
+when = "input.sampled > 0"
+canary = 0.4
+worker = "python3 steps/say.py code"
+prompt = "Check: {{input.text}}"
+
+[[steps]]
+name = "unsure"
+executor = "code"
+when = "input.unsure > 0"
+worker = "python3 steps/say.py code"
+prompt = "Tell: {{input.text}}"
+
+[[steps]]
+name = "mute"
+executor = "code"
+when = "input.mute > 0"
+worker = "python3 steps/say.py code"

@@ -1,0 +1,167 @@
+/// dashboard: what the organism owes, what it has done in a week, and who works here. It only reads. The same page, letter
+/// by letter, as genome/dashboard/steps/*.mjs of the release.
+namespace cells.dashboard
+
+priv const MOST_NAMES: u64 = 8
+
+priv fn n(v: std.json.Value, name: str) -> f64 { cells.num_in(v, name) ?? 0.0 }
+priv fn shown(v: std.json.Value, name: str) -> str { cells.said(v, name, "") }
+priv fn count(v: std.json.Value, name: str) -> str { cells.js_number(n(v, name)) }
+
+/// One of two words: the page speaks the language of its owner.
+priv fn say(ru: bool, en: str, russian: str) -> str { if ru { russian.clone() } else { en.clone() } }
+
+priv fn ago(now: i64, ts: str, ru: bool) -> str {
+    if ts.is_empty() { return say(ru, "never", "ни разу") }
+    let .Some(at) = cells.ms_of(ts) else { return "?" }
+    let ms = (now - at).to_f64()
+    if ms < 60_000.0 { return "${std.num.max(0, cells.round(ms / 1000.0))}${say(ru, "s", " с")}" }
+    if ms < 3_600_000.0 { return "${cells.round(ms / 60_000.0)}${say(ru, "m", " мин")}" }
+    if ms < 86_400_000.0 { return "${cells.round(ms / 3_600_000.0)}${say(ru, "h", " ч")}" }
+    "${cells.round(ms / 86_400_000.0)}${say(ru, "d", " д")}"
+}
+
+priv fn rank(ui: std.json.Value) -> i64 { if !cells.there(ui, "group") { 1 } else if shown(ui, "group") == "core" { 0 } else { 2 } }
+
+priv fn by_name(a: std.json.Value, b: std.json.Value) -> Ordering { shown(a, "name").cmp(shown(b, "name")) }
+
+/// The way to the other pages, out of the [ui] tables and not out of a list that somebody keeps.
+priv fn nav(all: Vec<std.json.Value>) -> str {
+    let tabs: Vec<std.json.Value> = []
+    for c in all { if cells.yes_in(cells.child(c, "ui"), "tab") { tabs.push(c.clone()) } }
+    tabs.sort_by({ a, b => {
+        let x = cells.child(a, "ui")
+        let y = cells.child(b, "ui")
+        match rank(x).cmp(rank(y)) {
+            .Equal => match cells.bigger_first(cells.num_in(y, "order") ?? 99.0, cells.num_in(x, "order") ?? 99.0) { .Equal => by_name(a, b), other => other }
+            other => other
+        }
+    } })
+    std.text.join(tabs.map { c => "<a class=\"nav\" href=\"${cells.esc("/cell/${shown(c, "name")}/")}\">${cells.esc_in(cells.child(c, "ui"), "icon")} ${cells.esc_in(cells.child(c, "ui"), "tab")}</a>" }, "")
+}
+
+priv fn name_of(cell: str) -> str { "<a href=\"/cell/cell-page/?cell=${cells.for_address(cell)}\"><b>${cells.esc(cell)}</b></a>" }
+
+priv fn row(c: std.json.Value, now: i64, ru: bool) -> str {
+    let hourly = if cells.yes_in(c, "maxRunsPerHour") { "<div class=\"muted\">${count(c, "runsLastHour")}/${count(c, "maxRunsPerHour")} ${say(ru, "an hour", "в час")}</div>" } else { "" }
+    "<tr>\n  <td>${name_of(shown(c, "name"))}<div class=\"muted\">${cells.esc_in(c, "domain")}${if cells.yes_in(c, "version") { " · v${cells.esc_in(c, "version")}" } else { "" }}</div></td>\n  <td class=\"${tone(c, "backlog", "warnc")}\">${count(c, "backlog")}$hourly</td>\n  <td class=\"${tone(c, "dead", "badc")}\">${count(c, "dead")}</td>\n  <td class=\"${tone(c, "waitingForAPerson", "warnc")}\">${count(c, "waitingForAPerson")}</td>\n  <td class=\"muted\">${cells.esc(ago(now, shown(c, "lastEventTs"), ru))}</td>\n</tr>"
+}
+
+priv fn tone(c: std.json.Value, name: str, bad: str) -> str { if n(c, name) > 0.0 { bad.clone() } else { "muted" } }
+
+priv struct Group { priv title: str, priv cells_: Vec<std.json.Value> }
+
+priv fn worst(g: Group, of: str) -> f64 { let most = -1.0f64; for c in g.cells_ { most = std.f64.max(most, n(c, of)) }; most }
+
+/// A chain stands together, in the order its messages go, and the rest under a heading of their own. What needs a look
+/// comes first.
+priv fn people(all: Vec<std.json.Value>, chains: Vec<std.json.Value>, now: i64, ru: bool) -> str {
+    let groups: Vec<Group> = []
+    let taken: Vec<str> = []
+    for ch in chains {
+        let of: Vec<std.json.Value> = []
+        for name in cells.strs_in(ch, "cells") { taken.push(name.clone()); for c in all { if shown(c, "name") == name { of.push(c.clone()); break } } }
+        groups.push(Group { title: "${say(ru, "chain", "цепочка")}: <b>${cells.esc_in(ch, "name")}</b>", cells_: of })
+    }
+    let rest: Vec<std.json.Value> = []
+    for c in all { if !taken.contains(shown(c, "name")) { rest.push(c.clone()) } }
+    groups.push(Group { title: say(ru, "on their own, or for everybody", "сами по себе или для всех"), cells_: rest })
+    groups.sort_by({ a, b => match cells.bigger_first(worst(a, "dead"), worst(b, "dead")) { .Equal => cells.bigger_first(worst(a, "waitingForAPerson"), worst(b, "waitingForAPerson")), other => other } })
+    let out = ""
+    for g in groups {
+        if g.cells_.is_empty() { continue }
+        if !chains.is_empty() { out.push("<tr><td colspan=\"5\" class=\"chain\">${g.title}</td></tr>") }
+        for c in g.cells_ { out.push(row(c, now, ru)) }
+    }
+    out
+}
+
+/// The facts are the engine's, the same that the owner's letter is made of.
+priv fn done_in(week: std.json.Value, ru: bool, zone: str) -> str needs { std.sys.Fs } fails { cells.Trouble } {
+    let lines: Vec<str> = []
+    let deeds = cells.list_in(week, "deeds")
+    if !deeds.is_empty() { lines.push(cells.esc("${say(ru, "outside this machine", "снаружи этой машины")}: ${cells.first_ones(deeds.map { d => "${shown(d, "what")} ${shown(d, "times")}" }, MOST_NAMES)}")) }
+    let gave: Vec<std.json.Value> = []
+    for x in cells.list_in(week, "workers") { if cells.yes_in(x, "gave") { gave.push(x.clone()) } }
+    gave.sort_by({ a, b => cells.bigger_first(n(a, "gave"), n(b, "gave")) })
+    if !gave.is_empty() { lines.push(cells.esc("${say(ru, "results", "результаты")}: ${cells.first_ones(gave.map { x => "${shown(x, "cell")} ${shown(x, "gave")}" }, MOST_NAMES)}")) }
+    let spent = n(cells.child(week, "spend"), "costUsd")
+    if cells.yes_in(week, "asked") { lines.push(cells.esc("${say(ru, "questions to models", "вопросов к моделям")}: ${shown(week, "asked")}${if spent != 0.0 { ", ${cells.usd2(spent)}" } else { "" }}")) }
+    let by_code = 0.0f64
+    for s in cells.list_in(week, "saved") { by_code += n(s, "answers") }
+    if by_code != 0.0 { lines.push(cells.esc("${say(ru, "answered by code instead of a model", "ответил код вместо модели")}: ${cells.js_number(by_code)}")) }
+    for t in cells.list_in(week, "trouble") {
+        if cells.yes_in(t, "until") { continue }
+        let since = cells.day_words(cells.zone_of(zone)?, shown(t, "since"), ru)
+        let words = if ru { "стоит с $since, попыток: ${shown(t, "times")}" } else { "stands since $since, tried ${shown(t, "times")} times" }
+        lines.push("${name_of(shown(t, "cell"))} <span class=\"warnc\">${cells.esc(words)}</span>")
+    }
+    if lines.is_empty() { return "<span class=\"muted\">${say(ru, "nothing yet", "пока ничего")}</span>" }
+    "<ul>${std.text.join(lines.map { l => "<li>$l</li>" }, "")}</ul>"
+}
+
+priv fn total(t: std.json.Value, name: str, bad: str, good: str, words: str) -> str { "  <div class=\"tot\"><b class=\"${if cells.yes_in(t, name) { bad } else { good }}\">${count(t, name)}</b><span>$words</span></div>\n" }
+
+pub fn render(view: std.json.Value, week: std.json.Value, now: i64, ru: bool, zone: str) -> str needs { std.sys.Fs } fails { cells.Trouble } {
+    let t = cells.child(view, "totals")
+    let all = cells.list_in(view, "cells")
+    let sorted = all.clone()
+    sorted.sort_by({ a, b => match cells.bigger_first(n(a, "dead"), n(b, "dead")) { .Equal => match cells.bigger_first(n(a, "waitingForAPerson"), n(b, "waitingForAPerson")) { .Equal => by_name(a, b), other => other }, other => other } })
+    let counted = n(t, "assumedUsd")
+    let limit = n(t, "limitUsd")
+    let pct = if limit > 0.0 { std.num.min(100, cells.round((n(t, "spentUsd") + counted) / limit * 100.0)) } else { 0 }
+    let money: Vec<str> = [say(ru, "of ${cells.usd2(limit)}", "из ${cells.usd2(limit)}")]
+    if counted != 0.0 { money.push(say(ru, "${cells.usd2(counted)} more is taken: price unknown", "ещё ${cells.usd2(counted)} занято: цена неизвестна")) }
+    if cells.num_in(t, "dayLimitUsd") is .Some(d) { money.push(say(ru, "up to ${cells.usd2(d)} a day", "до ${cells.usd2(d)} в сутки")) }
+    let title = say(ru, "overview", "обзор")
+    let off = n(t, "disabled")
+    let many = count(t, "cells")
+    let workers = if ru { "клеток: $many${if off != 0.0 { " · выключено здесь: ${cells.js_number(off)}" } else { "" }}" } else { "$many ${if many == "1" { "worker" } else { "workers" }}${if off != 0.0 { " · ${cells.js_number(off)} more switched off here" } else { "" }}" }
+    let heads = if ru { ["клетка", "очередь", "брошено", "ждёт человека", "последнее событие"] } else { ["worker", "queue", "given up", "wait for a person", "last event"] }
+    let who = people(sorted, cells.list_in(view, "chains"), now, ru)
+    let out = "<!doctype html><html lang=\"${say(ru, "en", "ru")}\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>stem-cell · $title</title>\n"
+    out.push("$STYLE${if pct > 85 { "var(--bad)" } else { "var(--ok)" }}$STYLE_END\n<h1>🧬 $title <span class=\"muted\">$workers</span>${nav(all)}</h1>\n<div class=\"card totals\">\n")
+    out.push(total(t, "dead", "badc", "okc", say(ru, "given up after every try", "брошено после всех попыток")))
+    out.push(total(t, "waitingForAPerson", "warnc", "okc", say(ru, "wait for a person", "ждёт человека")))
+    out.push(total(t, "backlog", "warnc", "muted", say(ru, "in the queues", "в очередях")))
+    out.push("  <div class=\"tot\"><b>${cells.usd2(n(t, "spentUsd"))}</b><span>${std.text.join(money, " · ")}<div class=\"bar\"><i style=\"width:$pct%\"></i></div></span></div>\n</div>\n")
+    out.push("<h2>${say(ru, "Done in seven days", "Сделано за семь дней")}</h2>\n<div class=\"card\">${done_in(week, ru, zone)?}</div>\n<h2>${say(ru, "Workers", "Клетки")}</h2>\n<div class=\"card\"><table>\n<thead><tr>")
+    for h in heads { out.push("<th>$h</th>") }
+    out.push("</tr></thead>\n<tbody>${if who.is_empty() { "<tr><td colspan=\"5\" class=\"muted\">${say(ru, "there is nobody here", "здесь никого нет")}</td></tr>" } else { who }}</tbody>\n</table></div>\n")
+    out.push("<div class=\"muted\">${say(ru, "This page only reads. It changes nothing, so reload it as often as you like.", "Страница только читает. Она ничего не меняет, перезагружай сколько угодно.")}</div>\n<script>\n// the journal stream: something happened, so what is on screen is already old\nnew EventSource(\"events\").onmessage = () => { document.title = \"• stem-cell · $title\"; };\n</script></body></html>")
+    out
+}
+
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let view = ctx.gave("look")
+    let week = ctx.gave("week")
+    let page = "${ctx.paths.cell_out}/dashboard.html"
+    let state = "${ctx.paths.cell_out}/state.json"
+    cells.write_text(page, render(view, week, stem.Now.ms(), cells.str_in(ctx.config, "language") == .Some("ru"), cells.said(ctx.config, "timezone", "UTC"))?)?
+    let all = cells.Obj.of(view)
+    all.set("week", week)
+    cells.write_text(state, cells.pretty(all.done()))?
+    let t = cells.child(view, "totals")
+    let o = cells.Obj.new()
+    o.set("cells", cells.real(n(t, "cells")))
+    o.set("dead", cells.real(n(t, "dead")))
+    o.set("waiting", cells.real(n(t, "waitingForAPerson")))
+    cells.Done { output: o.done(), evidence: [page, state] }
+}
+
+priv const STYLE: str = r##"<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--warn:#d29922;--bad:#f85149;--ok:#3fb950}
+@media (prefers-color-scheme: light){:root{--bg:#f6f8fa;--panel:#fff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76}}
+*{box-sizing:border-box}body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;max-width:1000px}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:13px;margin:20px 0 8px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+a{color:#58a6ff;text-decoration:none}a:hover{text-decoration:underline}.nav{font-size:12px;margin-left:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;overflow-x:auto}
+.totals{display:flex;gap:28px;flex-wrap:wrap}.tot b{font-size:20px}.tot span{color:var(--muted);font-size:12px;display:block}
+ul{margin:0;padding-left:18px}li{padding:2px 0}
+table{border-collapse:collapse;width:100%}th{color:var(--muted);text-align:left;font-weight:normal;font-size:12px}
+th,td{padding:6px 8px;border-top:1px solid var(--border);vertical-align:top}thead th{border-top:0}.chain{color:var(--muted);font-size:12px;padding-top:16px}
+.bar{height:6px;background:var(--border);border-radius:3px;overflow:hidden;margin-top:6px;width:180px}
+.bar i{display:block;height:100%;background:"##
+priv const STYLE_END: str = r##"}
+.muted{color:var(--muted)}.warnc{color:var(--warn)}.badc{color:var(--bad)}.okc{color:var(--ok)}
+</style></head><body>"##

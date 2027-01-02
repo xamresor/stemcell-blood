@@ -1,0 +1,114 @@
+/// What a program sees of the environment: the .env of this machine, and never a secret that only others have a use for
+/// (scripts/cli/own-process.ts, scripts/cli/context.ts).
+namespace cells
+
+/// The pairs of an .env file, as Node's loadEnvFile reads them: `export` is passed over, quotes go, and `#` begins a remark.
+pub fn read_env(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let rest = raw.replace("\r\n", "\n")
+    while !rest.is_empty() {
+        let end: u64 = match (try rest.find("\n")) { .Ok(i) => i, .Err(_) => rest.len() }
+        let l = rest[0..end].trim().clone()
+        let after = if end < rest.len() { rest[end + 1..rest.len()].clone() } else { "" }
+        if l.starts_with("export ") { l = l[7..l.len()].trim().clone() }
+        let .Ok(at) = try l.find("=") else { rest = after; continue }
+        if l.starts_with("#") || at == 0 { rest = after; continue }
+        let k = l[0..at].trim().clone()
+        let v = l[at + 1..l.len()].trim().clone()
+        let quote = if v.starts_with("\"") { "\"" } else if v.starts_with("'") { "'" } else if v.starts_with("`") { "`" } else { "" }
+        if !quote.is_empty() {
+            let from = rest.find(quote) ?? 0
+            let .Ok(close) = try rest.find_from(quote, from + 1) else { out.push((k, v)); rest = after; continue }
+            let inside = rest[from + 1..close].clone()
+            out.push((k, if quote == "\"" { inside.replace("\\n", "\n") } else { inside }))
+            let tail = rest[close + 1..rest.len()].clone()
+            rest = match (try tail.find("\n")) { .Ok(i) => tail[i + 1..tail.len()].clone(), .Err(_) => "" }
+            continue
+        }
+        if (try v.find("#")) is .Ok(i) { v = v[0..i].trim().clone() }
+        out.push((k, v))
+        rest = after
+    }
+    out
+}
+
+/// This machine's secrets and switches. What is set already wins.
+pub fn with_env_file(p: Place) -> std.sys.EnvPatch needs { std.sys.Fs, std.sys.Env } {
+    let patch = std.sys.EnvPatch.new()
+    let raw: Option<str> = try std.sys.Fs.read_text("${p.instance}/.env")
+    for (k, v) in read_env(raw ?? "") { if std.sys.Env.var(k).is_none() { patch = patch.set(k, v) ?? std.sys.EnvPatch.new() } }
+    patch
+}
+
+/// The variables that only others have a use for: secrets that other manifests declare, the keys of the outside services and of
+/// the models, the keys of the door and the engine's own.
+pub fn foreign_names(mine: Vec<str>, all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all { if !mine.contains(k) && !out.contains(k) { out.push(k.clone()) } }
+    // the door of the pages is not opened here
+    for k in ["STEM_CELL_CONSOLE_PASSWORD", "STEM_CELL_CONSOLE_TOKEN", "STEM_CELL_SIGNING_KEY", "STEM_CELL_KEY"] { if !mine.contains(k) && !out.contains(k) { out.push(k.clone()) } }
+    out
+}
+
+/// The environment of a step: everything but the names above.
+pub fn step_env(foreign: Vec<str>, jailed: bool, instance: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k.is_empty() || foreign.contains(k) || k == "STEM_CELL_INSTANCE" || k == "STEM_CELL_SANDBOXED" { continue }
+        out.push("$k=$v")
+    }
+    out.push("STEM_CELL_INSTANCE=$instance")
+    if jailed { out.push("STEM_CELL_SANDBOXED=1") }
+    out
+}
+
+/// Where the steps of one worker run: in which jail, and with what of the environment.
+pub struct Around { pub jail: Option<JailSpec>, pub env: Vec<str> }
+
+/// Every worker of this machine says in `[health] env` which secrets it uses; the keys of the services and of the models stand
+/// under the names that their lists give.
+pub fn secrets_declared(p: Place, found: Vec<Found>) -> Vec<str> needs { std.sys.Fs } fails { Wrong } {
+    let out: Vec<str> = []
+    for f in found {
+        // one worker that cannot be read must not stop the others, as in registry.blood
+        let .Ok(t) = try load_toml("${f.root}/cell.toml") else { continue }
+        for k in strs_in(child(t, "health"), "env") { if !out.contains(k) { out.push(k.clone()) } }
+    }
+    let servers = child(try { read_json("${p.out()}/config/connections.json")? } catch { _ => std.json.Value.Null }, "servers")
+    if servers is .Object { keys, values } { for i in 0..keys.len() { for k in variables_of(values.get(i)) { if !out.contains(k) { out.push(k.clone()) } } } }
+    let models = child(try { read_json("${p.out()}/config/models.json")? } catch { _ => std.json.Value.Null }, "models")
+    if models is .Object { keys, values } { for i in 0..keys.len() { if str_in(values.get(i), "key_env") is .Some(k) { if !out.contains(k) { out.push(k) } } } }
+    out
+}
+
+pub fn around_for(p: Place, m: Manifest, declared: Vec<str>) -> Around needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Wrong } {
+    let policy = load_jail(p)?
+    let jail: Option<JailSpec> = if policy.on { .Some(jail_for(p, policy, m)?) } else { .None }
+    Around { env: step_env(foreign_names(m.secrets, declared), policy.on, p.instance), jail }
+}
+
+/// `${NAME}` and `${NAME:-other}` anywhere in an entry of connections.json.
+pub fn variables_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = std.json.encode(v)
+    while (try rest.find("$${")) is .Ok(i) {
+        rest = rest[i + 2..rest.len()].clone()
+        let n: u64 = 0
+        while n < rest.len() && ((rest.byte(n) >= 'A' && rest.byte(n) <= 'Z') || (rest.byte(n) >= 'a' && rest.byte(n) <= 'z') || (rest.byte(n) >= '0' && rest.byte(n) <= '9') || rest.byte(n) == '_') { n += 1 }
+        if n > 0 && !out.contains(rest[0..n].clone()) { out.push(rest[0..n].clone()) }
+    }
+    out
+}
+
+pub fn env_map(pairs: Vec<str>) -> std.sys.EnvMap {
+    let all: Vec<(str, str)> = []
+    for p in pairs { if (try p.find("=")) is .Ok(i) { all.push((p[0..i].clone(), p[i + 1..p.len()].clone())) } }
+    std.sys.EnvMap.from(all) ?? std.sys.EnvMap.empty()
+}
+
+/// Everything this process knows, with the file of this machine: for the program of a model.
+pub fn whole_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { if !k.is_empty() { out.push("$k=$v") } }
+    out
+}

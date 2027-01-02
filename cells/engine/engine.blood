@@ -1,0 +1,291 @@
+/// The steps of one run, in their order (cell/src/steps.ts). Every step leaves a line in the journal, also one that did not run.
+namespace cells
+
+pub struct Stepped { pub name: str, pub executor: str, pub status: str }
+
+pub struct Outcome {
+    pub status: str,
+    pub steps: Vec<Stepped>,
+    pub evidence: Vec<str>,
+    pub spend: Spend,
+    /// the owner's words that a model has read
+    pub corrections: Vec<str>,
+    pub error: Option<str>,
+    /// another copy has the message now, and this one stopped before it paid
+    pub lost: bool = false,
+    /// the message waits for money or for the model: nothing was decided
+    pub waits: Option<Waits> = .None,
+}
+
+pub struct Waits { pub why: str, pub until_ms: i64 = 0, pub needs_usd: Option<f64> = .None }
+
+/// The length of a list or a text, the number itself, 1 or 0 for yes and no, the count of names of an object. Nothing there is 0.
+priv fn measure(ctx: Ctx, path: str) -> f64 {
+    let parts = path.split(".")
+    let at = match parts[0] { "input" => ctx.input.clone(), "state" => ctx.state_value(), "config" => ctx.config.clone(), _ => std.json.Value.Null }
+    for i in 1..parts.len() {
+        at = match at {
+            .Object { .. } => child(at, parts[i])
+            .List { items } => if parts[i] == "length" { whole(items.len().to_i64()) } else { child_at(at, parts[i]) }
+            _ => return 0.0
+        }
+    }
+    match at {
+        .Null => 0.0
+        .Str { value } => js_len(value).to_f64()
+        .Number { .. } => at.as_f64() ?? 0.0
+        .Bool { value } => if value { 1.0 } else { 0.0 }
+        .List { .. } | .Object { .. } => at.len().to_f64()
+    }
+}
+
+priv fn child_at(v: std.json.Value, index: str) -> std.json.Value {
+    let n: Option<u64> = try std.num.parse_u64(index)
+    if n is .Some(i) && v.at_view(i) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+/// Why the step does not run now, or nothing.
+priv fn closed_gate(step: Step, ctx: Ctx) -> Option<str> {
+    let .Some(raw) = step.when else { return .None }
+    let .Some(c) = parse_when(raw) else { return .None }
+    let actual = measure(ctx, c.path)
+    if c.holds(actual) { .None } else { .Some("${c.path} is ${js_number(actual)}, and this step runs when $raw") }
+}
+
+priv fn line_of(ctx: Ctx, note: Option<str>) -> Obj {
+    let l = Obj.new()
+    l.maybe("note", note)
+    l.text("runId", ctx.run_id)
+    if ctx.message_key != ctx.run_id { l.text("key", ctx.message_key) }
+    l.text("cell", ctx.cell)
+    l
+}
+
+/// A line of trouble, with the circumstances frozen in it.
+priv fn trouble_line(ctx: Ctx, step: Step, code: str, note: str, cost: f64, input_mark: str) needs { stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    let f = Obj.new()
+    f.text("executor", step.executor)
+    f.text("inputHash", input_mark)
+    f.set("costUsd", real(cost))
+    f.text("note", note)
+    let l = Obj.new()
+    l.text("kind", "dtc")
+    l.text("code", code)
+    l.text("cell", ctx.cell)
+    l.text("step", step.name)
+    l.text("runId", ctx.run_id)
+    l.text("signature", input_mark)
+    l.set("freeze", f.done())
+    tell(l)?
+}
+
+/// How many messages a step wanted to send, asked only when its run goes to a person.
+priv fn unsent(output: std.json.Value) -> u64 {
+    match output.get_view("emit") { .Some(e) => if e.is_array() { e.len() } else if e.is_null() { 0 } else { 1 }, .None => 0 }
+}
+
+/// `record = "output"`: what a step concluded is kept on the disk, whether or not anything is sent.
+priv fn keep_record(step: Step, ctx: Ctx, output: std.json.Value) -> str needs { std.sys.Fs, std.sys.Random, stem.Now } fails { Trouble } {
+    let file = "${ctx.paths.cell_out}/records/${step.name}/${file_name(ctx.run_id, 120)}.json"
+    let o = Obj.new()
+    o.text("runId", ctx.run_id)
+    o.text("cell", ctx.cell)
+    o.text("step", step.name)
+    o.text("at", stem.stamp(stem.Now.ms()))
+    o.set("output", output.clone())
+    save_json(file, o.done())?
+    file
+}
+
+/// One step, by its kind.
+priv fn perform(bus: stem.Spool, m: Manifest, step: Step, ctx: Ctx, around: Around) -> Gave
+    needs { sql.Db, Purse, Diary, stem.Journal, stem.Now, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, Web, Keys } fails { Trouble, sql.Error }
+{
+    if step.executor == "tool" { return use_tool(m, step, ctx, around)? }
+    if step.executor == "code" && is_withdrawn(ctx, step.name) { let g = ask_alone(m, step, ctx, around)?; g.beside.withdrawn = true; return g }
+    match step.executor { "ai" => return ask_alone(m, step, ctx, around)?, "shadow" => return shadowed(m, step, ctx, around)?, "code" => return crystallized(m, step, ctx, around)?, _ => {} }
+    let d = match step.executor {
+        "maintain" => prune(bus, step, ctx)?
+        _ => observe(step, ctx, bus)?
+    }
+    let spend = Spend { cost_usd: d.cost_usd }
+    Gave { done: d, spend }
+}
+
+/// Settled history older than the worker keeps is forgotten. What is owed and what is dead stays.
+priv fn prune(bus: stem.Spool, step: Step, ctx: Ctx) -> Done needs { sql.Db, stem.Now } fails { Trouble, sql.Error } {
+    let said = num_in(ctx.config, "retentionDays") ?? 0.0
+    let days = if said > 0.0 { said } else { step.retention_days }
+    if !(days > 0.0) { fail Trouble.Failed { message: "step \"${step.name}\": retention_days is not set — refusing to guess how much history to forget" } }
+    let cutoff = stem.Now.ms().to_f64() - days * 86_400_000.0
+    let gone = bus.prune(cutoff.to_i64())?
+    let o = Obj.new()
+    o.text("action", step.action ?? "")
+    o.set("retentionDays", real(days))
+    o.set("cutoffMs", real(cutoff))
+    o.whole("messagesPruned", gone.messages)
+    o.whole("outputsPruned", gone.outputs)
+    Done { output: o.done() }
+}
+
+/// Runs them all, or as far as it goes. `way` is there when an earlier try may have got somewhere.
+pub fn run_steps(bus: stem.Spool, m: Manifest, mut ctx: Ctx, way: Option<Way>, got: stem.Claimed, around: Around) -> Outcome
+    needs { sql.Db, Purse, Diary, Kept, stem.Journal, stem.Now, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, Web, Keys } fails { sql.Error }
+{
+    let out = Outcome { status: "ok", steps: [], evidence: [], spend: Spend { cost_usd: .Some(0.0) }, corrections: [], error: .None }
+    // what the whole run took, with the steps that an earlier try had paid for: that is what its limit counts
+    let whole = out.spend
+    let input_mark = mark(.Some(ctx.input.clone()))
+    for step in m.steps {
+        let began = stem.Now.ms()
+        ctx.spent = whole.cost_usd ?? 0.0
+        ctx.counted = whole.counted_usd
+        if closed_gate(step, ctx) is .Some(why) {
+            let l = line_of(ctx, .None)
+            l.text("step", step.name)
+            l.text("executor", step.executor)
+            l.whole("ms", stem.Now.ms() - began)
+            l.text("outputHash", "")
+            l.text("status", "skipped")
+            l.text("note", why)
+            tell(l)?
+            out.steps.push(Stepped { name: step.name.clone(), executor: step.executor.clone(), status: "skipped" })
+            continue
+        }
+
+        let question = if step.may_ask() { question_of(ctx) } else { Obj.new() }
+        let kept: Option<KeptStep> = .None
+        let here = ""
+        if way is .Some(w) { here = w.place(ctx); kept = w.reuse(step.name, here) }
+        let act = way.is_some() && step.acts_once(ctx.kind)
+        if kept.is_none() && (act || step.may_ask() || is_withdrawn(ctx, step.name)) && !bus.renew(got.seq, got.attempts)? { out.lost = true; return out }
+        let unknown = false
+        if kept.is_none() && act && way is .Some(w) {
+            match w.begin(step.name, here)? {
+                .Go => ()
+                .Done { kept: k } => kept = .Some(k)
+                .Unknown => unknown = true
+                .Lost => { out.lost = true; return out }
+            }
+        }
+        let g = if unknown { Gave { done: nothing_yet(), broken: .Some(.Person { message: unknown_end(step.name, "an earlier try died in the middle of it") }) } }
+            else if kept is .Some(k) { Gave { done: Done { output: k.output.clone(), evidence: k.evidence.clone(), trust: k.trust.clone(), did: k.did.clone() } } }
+            else {
+                try { perform(bus, m, step, ctx, around)? } catch {
+                    Trouble.Failed { message } => broke(.Failed { message })
+                    Trouble.Person { message } => broke(.Person { message })
+                    Trouble.Silent { who, message } => broke(.Silent { who, message })
+                    Trouble.Fault { code, message } => broke(.Fault { code, message })
+                    _ => ?
+                }
+            }
+        if act && kept.is_none() && !unknown && way is .Some(w) {
+            // whoever ended without an answer said nothing at all, also not "I did not do it"
+            if g.broken is .Some(.Silent { who, message }) { g.broken = .Some(.Person { message: unknown_end(step.name, "$who gave no answer (${cut(message, 80)})") }) }
+            else if g.waits.is_some() || (g.broken is .Some(t) && !(t is .Person { .. })) { w.did_not_happen(step.name)? }
+        }
+        if g.waits is .Some(w) { out.waits = .Some(w.clone()); return out }
+        if around.jail.is_some() && g.broken is .Some(t) && (step.executor == "code") {
+            let hint = wall_hint(m.name, t.message(), [ctx.paths.instance.clone(), ctx.paths.cell_root.clone()])
+            if !hint.is_empty() { g.broken = .Some(t.with_more(hint)) }
+        }
+        let d = g.done
+        out.spend = out.spend.plus(g.spend)
+        whole = whole.plus(if kept is .Some(k) { k.spend } else { g.spend })
+        if g.over_cap is .Some(words) { trouble_line(ctx, step, "S0-budget-exceeded", words, out.spend.cost_usd ?? 0.0, input_mark)? }
+
+        // why a person has to look: a code, a note for the journal and the whole reason
+        let handed: Option<(str, str, str)> = .None
+        let broken = g.broken.clone()
+        let output: Option<std.json.Value> = .Some(d.output.clone())
+        let files = d.evidence.clone()
+        if broken is .Some(.Person { message }) { handed = .Some(("S0-needs-human", cut(message, 200), message.clone())); output = .None }
+        else if broken.is_none() {
+            if d.trust is .Some(t) { ctx.trust = worst(ctx.trust, t) }
+            // what a model has opened, nobody here has seen
+            if !step.tools.is_empty() || !step.mcp_tools.is_empty() { ctx.trust = worst(ctx.trust, low("model-read-outside:${m.name}/${step.name}")) }
+            if step.executor == "observe" { ctx.trust = worst(ctx.trust, low("read-other-runs:${m.name}/${step.name}")) }
+            // before anything else: what has left is a fact, however this run ends
+            let deeds: Vec<std.json.Value> = d.did ?? (if act && d.person.is_none() { [deed(ctx.kind, "?", ctx.input)] } else { [] })
+            let receipts: Vec<str> = write_receipts(step.name, deeds, ctx, whole)?
+            // the thing is done, so the run goes on to the mark that keeps it from being done again; but somebody has to know
+            if receipts.len() < deeds.len() { trouble_line(ctx, step, "S0-step-failed", "what this step did outside has no receipt: out/receipts cannot be written", out.spend.cost_usd ?? 0.0, input_mark)? }
+            if d.person is .Some(why) {
+                let n = unsent(d.output)
+                let reason = if n > 0 { "${cut(why, 120)} — and $n message(s) this step wanted to send were NOT sent" } else { why.clone() }
+                handed = .Some(("S0-needs-human", cut(reason, 200), reason))
+                if g.beside.by_model { output = .None }
+            } else {
+                // at once: from here on nobody may do it again
+                if act && kept.is_none() && way is .Some(w) { w.keep(step.name, here, KeptStep { output: d.output.clone(), evidence: files.clone(), trust: .Some(ctx.trust.clone()), spend: g.spend, did: d.did.clone() })? }
+                let gone: Vec<str> = []
+                for f in step.evidence { if !exists(f) { gone.push(f.clone()) } }
+                for f in files { if !exists(f) { gone.push(f.clone()) } }
+                if !gone.is_empty() {
+                    let all = std.text.join(gone, ", ")
+                    handed = .Some(("S0-schema-invalid", cut("claimed evidence missing: $all", 200), "step \"${step.name}\" claimed evidence that does not exist: $all"))
+                } else { for r in receipts { files.push(r.clone()) } }
+                if gone.is_empty() && kept.is_none() {
+                    if step.recorded { match (try keep_record(step, ctx, d.output)) { .Ok(f) => files.push(f), .Err(t) => broken = .Some(t) } }
+                    if broken.is_none() && !act && way is .Some(w) { w.keep(step.name, here, KeptStep { output: d.output.clone(), evidence: files.clone(), trust: .Some(ctx.trust.clone()), spend: g.spend, did: d.did.clone() })? }
+                    if step.may_ask() && step.cases > 0 && g.beside.said.is_some() { let _ = try keep_case(question, step, ctx, g) }
+                }
+            }
+        }
+
+        let failed = broken.is_some() && handed.is_none()
+        let status = if failed { "failed" } else if handed.is_some() { "needs_human" } else { "ok" }
+        let bad_note: Option<str> = match (handed, broken) { (.Some(h), _) => .Some(h.1.clone()), (_, .Some(t)) => .Some(cut(t.message(), 200)), _ => .None }
+        // the release writes the note of a good step first and the note of a bad one last
+        let b = g.beside.clone()
+        let asked: Option<str> = if b.unsure is .Some(why) { .Some(cut("${if step.executor == "shadow" { "the draft was not sure" } else { "the model was asked" }}: $why", 200)) } else { .None }
+        let good_note: Option<str> = if g.over_cap.is_some() { g.over_cap } else if b.note.is_some() { b.note } else { asked }
+        let l = line_of(ctx, if bad_note.is_none() { good_note } else { .None })
+        l.text("step", step.name)
+        l.text("name", step.name)
+        l.text("executor", step.executor)
+        l.whole("ms", stem.Now.ms() - began)
+        l.text("outputHash", if failed { "" } else { mark(if g.done.empty { .None } else { output }) })
+        l.text("status", status)
+        g.spend.write(mut l)
+        if status == "ok" {
+            if b.matched is .Some(same) { l.set("shadowMatched", truth(same)) }
+            if b.lost { l.set("lost", truth(true)) }
+            if kept.is_some() { l.set("replayed", truth(true)); l.set("resumed", truth(true)) }
+            if b.unsure.is_some() { l.set("unsure", truth(true)) }
+            if !g.corrections.is_empty() { l.whole("corrections", g.corrections.len().to_i64()) }
+            l.maybe("model", g.model)
+            l.maybe("provider", g.provider)
+            if b.canary { l.set("canary", truth(true)); l.text("inputHash", input_mark) }
+            if b.withdrawn { l.set("deoptimized", truth(true)) }
+        }
+        l.maybe("note", bad_note)
+        tell(l)?
+        out.steps.push(Stepped { name: step.name.clone(), executor: step.executor.clone(), status: status.clone() })
+        let cost = out.spend.cost_usd ?? 0.0
+
+        if handed is .Some(h) {
+            trouble_line(ctx, step, h.0, h.1, cost, input_mark)?
+            out.status = "needs_human"
+            out.error = .Some(h.2.clone())
+            return out
+        }
+        if broken is .Some(t) {
+            let code = code_for(t)
+            let words = cut(t.message(), 200)
+            if t is .Fault { .. } && !m.codes.is_empty() && !m.codes.contains(code) { words = cut("$words (undeclared domain code)", 200) }
+            trouble_line(ctx, step, code, words, cost, input_mark)?
+            out.status = "failed"
+            out.error = .Some(t.message())
+            return out
+        }
+        if b.canary && b.matched == .Some(false) {
+            let _: Option<bool> = try tell_drift(ctx, step, b, input_mark, mark(.Some(d.output.clone())))
+        }
+        for f in files { out.evidence.push(f.clone()) }
+        for c in g.corrections { if !out.corrections.contains(c) { out.corrections.push(c.clone()) } }
+        ctx.state.push(Named { name: step.name.clone(), value: d.output.clone() })
+    }
+    out
+}
+

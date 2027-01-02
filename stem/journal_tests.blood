@@ -1,0 +1,41 @@
+/// The journal: the words of the time, the mark of an output, the file made once, and no guessing about a newer file.
+namespace stem
+
+priv const NEW_YEAR: i64 = 1_767_225_600_000
+
+
+
+@derive(sql.Row, Eq, Show)
+priv struct Kept { priv ts: str, priv cell: str, priv step: str, priv kind: Option<str>, priv body: str }
+
+test "the time is written as JavaScript writes it, with three digits after the point" {
+    assert stamp(NEW_YEAR) == "2026-01-01T00:00:00.000Z"
+    assert stamp(NEW_YEAR + 45) == "2026-01-01T00:00:00.045Z"
+    assert stamp(NEW_YEAR + 61_999) == "2026-01-01T00:01:01.999Z"
+}
+
+test "the mark of an output is the one of the release" {
+    // printf '{"a":1}' | sha256sum
+    assert output_hash("{\"a\":1}") == "015abd7f5cc57a2d"
+}
+
+test "an event is kept whole, and a second opening keeps what is there" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Journal.Live } {
+        migrate_events()?
+        Journal.append(Event { cell: "worker", step: "read", kind: .None, at_ms: NEW_YEAR, body: "{\"n\":1}" })?
+        migrate_events()?
+        Journal.append(Event { cell: "worker", step: "run", kind: .Some("run"), at_ms: NEW_YEAR + 7, body: "{\"n\":2}" })?
+        let all = sql"SELECT ts, cell, step, kind, body FROM events ORDER BY seq".query_as<Kept>()?
+        assert all.len() == 2
+        assert all[0] == Kept { ts: "2026-01-01T00:00:00.000Z", cell: "worker", step: "read", kind: .None, body: "{\"n\":1}" }
+        assert all[1].kind == .Some("run")
+    }
+}
+
+test "a journal of a newer release is refused" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = sql"PRAGMA user_version = 2".exec()?
+        let done: Option<()> = try migrate_events()
+        assert done.is_none()
+    }
+}

@@ -1,0 +1,173 @@
+/// getapro-bid-send: one bid, posted once, from the owner's own session; the outcome goes back as data. The same requests, files
+/// and words as genome/getapro-bid-send/steps/*.ts of the release. Each job remembers which request is posting it: the same
+/// request run again finds its own bid and reports success, a new press finds somebody's bid and is refused.
+namespace cells.getapro_bid_send
+
+enum View { Form { token: str }, Placed { position: f64, total: f64 }, LoggedOut, Unknown { bytes: u64 } }
+
+fn read_view(html: str) -> View {
+    if cells.find_in(r#"piedāvājumu ar numuru (\d+)\.\s*Kopā šim pasūtījumam ir iesniegti (\d+)"#, html) is .Some(f) { return .Placed { position: std.num.parse_f64(f.parts[1]) ?? 0.0, total: std.num.parse_f64(f.parts[2]) ?? 0.0 } }
+    if (try html.find("id=\"bid-form\"")) is .Ok(at) {
+        if cells.find_in(r#"name="__RequestVerificationToken" type="hidden" value="([^"]+)""#, html, false, at) is .Some(f) { return .Form { token: f.parts[1].clone() } }
+    }
+    if html.contains("#loginRegisterModal") { return .LoggedOut }
+    .Unknown { bytes: cells.js_len(html) }
+}
+
+/// dd/mm/yyyy of the day after, on the owner's clock.
+priv fn tomorrow(now: i64, zone: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let s = stem.stamp(cells.clock_in(now + 86_400_000, .Some(zone.clone())) ?? (now + 86_400_000))
+    "${s[8..10]}/${s[5..7]}/${s[0..4]}"
+}
+
+/// A form as URLSearchParams writes it.
+priv fn in_a_form(fields: Vec<(str, str)>) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for (k, v) in fields {
+        if !out.is_empty() { out.push("&") }
+        out.push(k)
+        out.push("=")
+        for i in 0..v.len() {
+            let b = v.byte(i)
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '*' || b == '-' || b == '.' || b == '_' { out.push(v[i..i + 1]) }
+            else if b == ' ' { out.push("+") }
+            else { let n = b.to_u64(); out.push("%${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}") }
+        }
+    }
+    out
+}
+
+struct Job { ctx: cells.Ctx, id: str, base: std.json.Value, request: str, now: i64 }
+
+priv fn Job.answer(j: Job, ok: bool, why: str, place: View, dead: bool = false) -> cells.Done {
+    let p = cells.Obj.of(j.base)
+    p.set("ok", cells.truth(ok))
+    if !why.is_empty() { p.text("why", why) }
+    if place is .Placed { position, total } { p.set("position", cells.real(position)); p.set("total", cells.real(total)) }
+    if dead { p.set("sessionDead", cells.truth(true)) }
+    let said = p.done()
+    let o = cells.Obj.new()
+    o.set("emit", cells.list([cells.letter("task.leads.bid_sent", said, "bid:${j.id}:${if j.request.is_empty() { "${j.now}" } else { j.request.clone() }}")]))
+    if said is .Object { keys, values } { for i in 0..keys.len() { o.set(keys.get(i), values.get(i).clone()) } }
+    cells.Done { output: o.done() }
+}
+
+priv fn Job.no(j: Job, why: str) -> cells.Done { j.answer(false, why, .LoggedOut) }
+
+/// The bid stands on the site. The same request run again tells the same, and its receipt is the same file.
+priv fn Job.placed(j: Job, place: View, message: str) -> cells.Done {
+    let d = j.answer(true, "", place)
+    let c = cells.Obj.new()
+    c.set("cost", cells.child(j.base, "cost"))
+    if cells.there(j.base, "costTo") { c.set("costTo", cells.child(j.base, "costTo")) }
+    c.text("message", message)
+    d.evidence = ["${j.ctx.paths.cell_out}/sent.json"]
+    d.did = .Some([cells.deed("bid", cells.said(j.base, "url", ""), c.done())])
+    d
+}
+
+priv fn get(url: str, headers: Vec<(str, str)>) -> cells.WebAnswer needs { cells.Web } fails { cells.Trouble } {
+    let h = headers.clone()
+    h.push(("x-requested-with", "XMLHttpRequest"))
+    cells.fetch(cells.WebAsk { method: "GET", url: url.clone(), headers: h, timeout_ms: 20_000, follow: true })?
+}
+
+/// The site's own number for the bid. Nice to know, never a reason to call a placed bid a failed one.
+priv fn place_of(url: str, headers: Vec<(str, str)>) -> View needs { cells.Web } {
+    let a: Option<cells.WebAnswer> = try get(url, headers)
+    match a { .Some(x) => read_view(x.text()), .None => .LoggedOut }
+}
+
+priv fn whole_euros(v: std.json.Value, there: bool) -> Option<i64> {
+    let x = cells.js_to_number(v, there) ?? 0.5
+    if x == x.floor() && x >= 1.0 && x <= 99_999.0 { .Some(x.to_i64()) } else { .None }
+}
+
+pub fn send(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random, std.sys.Env, stem.Now, cells.Web } fails { cells.Trouble } {
+    let cookie = std.sys.Env.var("GETAPRO_COOKIE") ?? ""
+    if cookie.is_empty() { return cells.ask_person("GETAPRO_COOKIE is not set on this machine — a person must put the tradesman's session in .env") }
+    let q = ctx.input.clone()
+    let origin = cells.str_in(ctx.config, "origin") ?? "https://getapro.lv"
+    if origin.ends_with("/") { origin = origin[0..origin.len() - 1].clone() }
+    let id = cells.said(q, "jobId", "")
+    let file = "${ctx.paths.cell_out}/attempts.json"
+    let attempts = if cells.exists(file) { cells.items_of(cells.read_json(file)?) } else { [] }
+    let request = ctx.message_key.clone()
+    let mine: Option<std.json.Value> = .None
+    for a in attempts { if mine.is_none() && !request.is_empty() && cells.str_in(a, "jobId") == .Some(id.clone()) && cells.str_in(a, "request") == .Some(request.clone()) { mine = .Some(a.clone()) } }
+    let b = cells.Obj.new()
+    b.text("jobId", id)
+    b.text("title", cells.said(q, "title", ""))
+    b.text("url", cells.said(q, "url", "$origin/job/details/$id"))
+    b.set("cost", match cells.js_to_number(cells.child(q, "cost"), cells.there(q, "cost")) { .Some(x) => cells.real(x), .None => .Null })
+    if cells.there(q, "costTo") { b.set("costTo", match cells.js_to_number(cells.child(q, "costTo"), true) { .Some(x) => cells.real(x), .None => .Null }) }
+    let j = Job { ctx: ctx.clone(), id, base: b.done(), request, now: stem.Now.ms() }
+
+    if cells.find_in(r#"^\d+$"#, j.id).is_none() { return j.no("«${j.id}» is not a GetaPro job id") }
+    let .Some(cost) = whole_euros(cells.child(q, "cost"), cells.there(q, "cost")) else { return j.no("price ${if cells.there(q, "cost") { cells.shown(cells.child(q, "cost")) } else { "undefined" }} is not a whole number of euros between 1 and 99999") }
+    let cost_to: Option<i64> = .None
+    if cells.there(q, "costTo") {
+        cost_to = whole_euros(cells.child(q, "costTo"), true)
+        if (cost_to ?? 0) < cost { return j.no("range $cost–${cells.shown(cells.child(q, "costTo"))} is not whole euros, low to high, at most 99999") }
+    }
+    let message = cells.said(q, "message", "").trim().clone()
+    let most = (cells.num_in(ctx.config, "maxMessageChars") ?? 2000.0).to_u64()
+    if message.is_empty() { return j.no("the letter is empty") }
+    if cells.js_len(message) > most { return j.no("the letter is ${cells.js_len(message)} characters, GetaPro takes $most") }
+
+    let sent_file = "${ctx.paths.cell_out}/sent.json"
+    let sent = cells.read_seen(sent_file)?
+    if sent.contains(j.id) && mine.is_none() { return j.no("this machine already sent a bid on this job") }
+    if mine.is_none() { j.remember(file, attempts, false)? }
+    let headers: Vec<(str, str)> = [("user-agent", cells.str_in(ctx.config, "userAgent") ?? "Mozilla/5.0"), ("cookie", cookie)]
+    let view_url = "$origin/job/getdetailsactionview/${j.id}"
+    if sent.contains(j.id) { return j.placed(place_of(view_url, headers), message) }
+
+    let before = get(view_url, headers)?
+    if before.status != 200 { return j.no("GetaPro answered HTTP ${before.status} for the job") }
+    let view = read_view(before.text())
+    let token = match view {
+        .Placed { position, total } => {
+            if mine is .Some(m) && cells.bool_in(m, "posting") == .Some(true) { j.record(sent_file, sent)?; return j.placed(view, message) }
+            return j.answer(false, "a bid is already there (number ${cells.js_number(position)} of ${cells.js_number(total)})", view)
+        }
+        .LoggedOut => return j.answer(false, "the GetaPro session cookie is dead — log in again and replace GETAPRO_COOKIE", .LoggedOut, true)
+        .Unknown { bytes } => return j.no("the bid view has neither a form nor a placed bid ($bytes bytes) — the job is closed or the layout changed")
+        .Form { token } => token.clone()
+    }
+    // written down before the post: if this process dies now, the same request knows that the bid may be its own
+    j.remember(file, attempts, true)?
+    let range = (cost_to ?? 0) > cost
+    let zone = cells.str_in(ctx.config, "timeZone") ?? cells.str_in(ctx.config, "timezone") ?? "Europe/Riga"
+    let form = in_a_form([("__RequestVerificationToken", token), ("IsMoreDetailsRequired", if range { "true" } else { "false" }), ("CostFrom", if range { "$cost" } else { "0" }), ("CostTo", if range { "${cost_to ?? 0}" } else { "0" }),
+        ("Cost", "$cost"), ("UpfrontPaymentPart", "0"), ("AvailableDates", tomorrow(j.now, zone)), ("Message", message.clone()), ("JobId", j.id.clone())])
+    let h = headers.clone()
+    let site = cells.read_address(origin)
+    h.push(("referer", "$origin/job/details/${j.id}"))
+    h.push(("origin", match site { .Some(u) => "${u.scheme}://${cells.host_of(u)}", .None => origin.clone() }))
+    h.push(("content-type", "application/x-www-form-urlencoded"))
+    let posted = cells.fetch(cells.WebAsk { method: "POST", url: "$origin/bid/create", headers: h, body: .Some(form), timeout_ms: 20_000 })?
+    let to = posted.header("location") ?? ""
+    if posted.status != 302 || cells.find_in("posted=True", to, true).is_none() { return j.no("GetaPro did not take the bid: HTTP ${posted.status}${if to.is_empty() { "" } else { " → $to" }}") }
+    j.record(sent_file, sent)?
+    j.placed(place_of(view_url, headers), message)
+}
+
+priv fn Job.remember(j: Job, file: str, attempts: Vec<std.json.Value>, posting: bool) needs { std.sys.Fs, std.sys.Random } fails { cells.Trouble } {
+    if j.request.is_empty() { return }
+    let a = cells.Obj.new()
+    a.text("jobId", j.id)
+    a.text("request", j.request)
+    a.set("posting", cells.truth(posting))
+    let all: Vec<std.json.Value> = [a.done()]
+    for x in attempts { if cells.str_in(x, "jobId") != .Some(j.id.clone()) && all.len() < 200 { all.push(x.clone()) } }
+    cells.save_json(file, cells.list(all))?
+}
+
+priv fn Job.record(j: Job, file: str, sent: Vec<str>) needs { std.sys.Fs, std.sys.Random } fails { cells.Trouble } {
+    if sent.contains(j.id) { return }
+    let all: Vec<str> = [j.id.clone()]
+    for s in sent { if all.len() < 2000 { all.push(s.clone()) } }
+    cells.save_json(file, cells.texts(all))?
+}

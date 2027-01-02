@@ -1,0 +1,21 @@
+# A worker for the tests only: its first step does something outside that must not happen twice, and the second may fail.
+name = "poster"
+domain = "test"
+workflow = "test-post"
+cell_contract_version = 1
+consumes = ["task.test.post", "task.test.post_freely"]
+produces = ["task.test.posted"]
+max_runs_per_hour = 90
+needs = ["delivery", "journal", "clock"]
+effects = []
+
+[[steps]]
+name = "send"
+executor = "code"
+worker = "python3 steps/post.py send"
+once = ["task.test.post"]
+
+[[steps]]
+name = "after"
+executor = "code"
+worker = "python3 steps/post.py after"

@@ -1,0 +1,324 @@
+/// tg-desk: the owner's desk in Telegram. What waits for him goes out, what he presses comes back.
+/// The same rules and words as genome/tg-desk/steps/*.ts of the release.
+namespace cells.tg_desk
+
+priv const HELP: str = "Я понимаю: «статус», /send_<id> (или /send_<id>_<цена>, или вилкой /send_<id>_<от>_<до>), /drop_<id>, /letter_<id> (показать письмо). Новые подходящие заказы пришлю сама."
+
+// ── the words ──
+
+/// `n.toLocaleString("ru-RU")`, with plain spaces: 1234567.8915 is «1 234 567,892»
+pub fn grouped(n: f64) -> str {
+    if n != n { return "не число" }
+    let minus = if n < 0.0 || (n == 0.0 && 1.0 / n < 0.0) { "-" } else { "" }
+    if n - n != 0.0 { return "${minus}∞" }
+    let s = cells.js_number(std.f64.abs(n))
+    if s.contains("e-") { return "${minus}0" }
+    if s.contains("e") { return "$minus$s" }
+    let parts = s.split(".").map { x => x.clone() }
+    let whole = parts[0].clone()
+    let rest = if parts.len() > 1 { parts[1].clone() } else { "" }
+    if rest.len() > 3 {
+        // half goes up, on the digits as they are written
+        let up: i64 = if rest.byte(3) >= '5' { 1 } else { 0 }
+        let all = (std.num.parse_i64("$whole${rest[0..3]}") ?? 0) + up
+        whole = "${all / 1000}"
+        rest = "${all % 1000}"
+        while rest.len() < 3 { rest = "0$rest" }
+    }
+    while rest.ends_with("0") { rest = rest[0..rest.len() - 1].clone() }
+    let out = ""
+    for i in 0..whole.len() { if i > 0 && (whole.len() - i) % 3 == 0 { out.push(" ") }; out.push(whole[i..i + 1]) }
+    if rest.is_empty() { "$minus$out" } else { "$minus$out,$rest" }
+}
+
+priv fn price(cost: f64, to: Option<f64>) -> str { match to { .Some(t) if t != cost => "${grouped(cost)}–${grouped(t)} €", _ => "${grouped(cost)} €" } }
+
+priv fn clip(s: str, n: u64) -> str { if cells.js_len(s) > n { "${cells.cut(s, n - 1)}…" } else { s.clone() } }
+
+/// `Number(x)` of a field
+priv fn number(v: std.json.Value, name: str) -> f64 { if cells.there(v, name) { cells.counted(v, name, 0.0) ?? std.f64.NAN } else { std.f64.NAN } }
+
+priv fn is_whole(v: std.json.Value, name: str) -> bool { if cells.num_in(v, name) is .Some(x) { x - x == 0.0 && std.f64.trunc(x) == x } else { false } }
+
+/// The cost of a waiting order: none when nobody has named one
+priv fn cost_of_order(p: std.json.Value) -> Option<f64> { cells.num_in(p, "cost") }
+
+/// What the letter asks for its first step: the first «N EUR» or «N €» that is not for an hour
+priv fn cost_in(letter: str) -> Option<f64> fails { cells.Trouble } {
+    let .Some(h) = cells.rx(r"(\d{2,5})\s*(?:EUR|€)(?!\s*\/\s*h)", "gi")?.at(letter) else { return .None }
+    let n: Option<f64> = try std.num.parse_f64(h.groups[1])
+    n
+}
+
+priv fn offer_text(p: std.json.Value) -> str {
+    let id = cells.word(p, "id")
+    let cost = cost_of_order(p)
+    let to = cells.num_in(p, "costTo")
+    let basis = if cells.truthy(p, "basis") { "\nкак считала: ${cells.word(p, "basis")}" } else { "" }
+    let asks = if cost is .Some(c) { "${price(c, to)}$basis" } else { "оценки нет" }
+    let send = match cost {
+        .None => "/send_${id}_200 — отправить, цену впиши сам"
+        .Some(c) => match to {
+            .Some(t) => "/send_$id — отправить вилку ${price(c, to)}\n/send_${id}_${cells.js_number(c)}_${cells.js_number(t)} — своя вилка: поменяй числа\n/send_${id}_${cells.js_number(c)} — одной ценой"
+            .None => "/send_$id — отправить за ${price(c, .None)}\n/send_${id}_${cells.js_number(c)} — своя цена: поменяй число"
+        }
+    }
+    clip("🆕 ${cells.word(p, "title")}\n${cells.word(p, "url")}\nпочему подошло: ${cells.word(p, "why")}\nцена: $asks\n\n${cells.word(p, "letter")}\n\n$send\n/drop_$id — пропустить", 4000)
+}
+
+/// An order in a few lines: what it is, what they pay, what we would ask
+priv fn brief_text(title: str, url: str, why: str, pay: str, cost: Option<f64>, to: Option<f64>) -> str {
+    let asks = if cost is .Some(c) { price(c, to) } else { "оценки нет" }
+    let lines = ["🛠 $title", clip(why, 160), "Платят: ${if pay.is_empty() || pay == "unknown" { "не указано" } else { pay.clone() }}. Моя цена: $asks", url.clone()]
+    std.text.join(lines.to_vec().filter { l => !l.is_empty() }, "\n")
+}
+
+// ── the clock of the owner ──
+
+priv fn on_clock(iso: str, zone: str) -> std.time.DateTime needs { std.sys.Fs } fails { cells.Trouble } {
+    let tz = try { time.load_system(zone)? } catch { _ => fail cells.Trouble.Failed { message: "Invalid time zone specified: $zone" } }
+    let .Some(ms) = cells.date_ms(iso) else { fail cells.Trouble.Failed { message: "Invalid time value" } }
+    tz.date_time_at(std.time.Timestamp { ns: ms * 1_000_000 })
+}
+
+priv fn day_on(iso: str, zone: str) -> str needs { std.sys.Fs } fails { cells.Trouble } { std.time.format_date(on_clock(iso, zone)?.date) }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// «02.01, 00:05»
+priv fn local_time(iso: str, zone: str) -> str needs { std.sys.Fs } fails { cells.Trouble } {
+    if iso.is_empty() { return "—" }
+    let t = on_clock(iso, zone)?
+    let day = std.time.format_date(t.date)
+    "${day[8..10]}.${day[5..7]}, ${two(t.time.hour.to_i64())}:${two(t.time.minute.to_i64())}"
+}
+
+priv fn place_of(r: std.json.Value) -> str { if cells.truthy(r, "position") { ", ${cells.word(r, "position")}-й из ${cells.word(r, "total")}" } else { "" } }
+
+priv fn status_text(store: std.json.Value, now: str, zone: str) -> str needs { std.sys.Fs } fails { cells.Trouble } {
+    let found = cells.child(store, "found")
+    let today = cells.said(cells.child(found, "byDay"), day_on(now, zone)?, "0")
+    let waiting: Vec<std.json.Value> = []
+    if cells.child(store, "pending") is .Object { keys, values } { for i in 0..keys.len() { waiting.push(values.get(i).clone()) } }
+    let sent = cells.list_in(store, "sent")
+    let lines: Vec<str> = ["Статус GetaPro-бота", "Сайт смотрю: 08–18 каждые 5 минут, вечером и рано утром каждые 15, ночью каждые 30. Новые заказы последний раз: ${local_time(cells.said(found, "lastAt", ""), zone)?}, сегодня найдено: $today"]
+    lines.push(if waiting.is_empty() { "Ждут решения: нет" } else { "Ждут решения: ${waiting.len()}" })
+    for i in 0..std.num.min(waiting.len(), 5) {
+        let p = waiting[i]
+        let id = cells.word(p, "id")
+        lines.push("• ${clip(cells.word(p, "title"), 50)} — /send_$id · /drop_$id${if cells.word(p, "state") == "sending" { " (отправляю)" } else { "" }}")
+    }
+    lines.push(if sent.is_empty() { "Отправлено: пока ничего" } else { "Отправлено: ${sent.len()}" })
+    for i in 0..std.num.min(sent.len(), 5) { let r = sent[i]; let _ = cells.must(r, "cost", "toLocaleString")?; lines.push("• ${clip(cells.word(r, "title"), 50)} — ${price(cells.num_in(r, "cost") ?? 0.0, cells.num_in(r, "costTo"))}${place_of(r)}") }
+    std.text.join(lines, "\n")
+}
+
+// ── what goes out ──
+
+/// The answers of a question as buttons; the inbox knows a press by this code.
+priv fn buttons_for(question: std.json.Value) -> Vec<std.json.Value> {
+    let id = cells.trimmed(cells.said(question, "id", ""))
+    let options = cells.list_in(question, "options").map { x => cells.shown(x) }.filter { s => !s.is_empty() }
+    if id.is_empty() || options.len() < 2 { return [] }
+    let labels = cells.child(question, "labels")
+    let name = cells.sha(id)[0..12].clone()
+    let out: Vec<std.json.Value> = []
+    for i in 0..options.len() {
+        let b = cells.Obj.new()
+        let label = cells.child(labels, options[i])
+        b.set("text", if label.is_null() { cells.text(options[i]) } else { label })
+        b.text("code", "$name:$i")
+        out.push(b.done())
+    }
+    out
+}
+
+priv struct Desk { owner: f64, zone: str, now: str, store: cells.Obj }
+priv struct Said { emit: Vec<std.json.Value>, note: str }
+
+priv fn Desk.say(d: Desk, words: str, key: str, note: str, buttons: Vec<std.json.Value> = []) -> Said {
+    let p = cells.Obj.new()
+    p.set("chat_id", cells.real(d.owner))
+    p.text("text", words)
+    if !buttons.is_empty() { p.set("buttons", cells.list(buttons)) }
+    Said { emit: [cells.letter("task.comms.telegram_reply_requested", p.done(), "desk:$key")], note: note.clone() }
+}
+
+priv fn Desk.waiting(d: Desk, id: str) -> std.json.Value { cells.child(cells.child(d.store.done(), "pending"), id) }
+
+priv fn Desk.put(mut d: Desk, id: str, move p: std.json.Value) { d.store.set("pending", cells.with(cells.child(d.store.done(), "pending"), id, move p)) }
+
+priv fn Desk.forget(mut d: Desk, id: str) {
+    let all = cells.Obj.of(cells.child(d.store.done(), "pending"))
+    all.drop_name(id)
+    d.store.set("pending", all.done())
+}
+
+/// Put in front of a list, which keeps its newest
+priv fn Desk.first(mut d: Desk, name: str, move one: std.json.Value, most: u64) {
+    let all: Vec<std.json.Value> = [move one]
+    for x in cells.list_in(d.store.done(), name) { if all.len() < most { all.push(x.clone()) } }
+    d.store.set(name, cells.list(all))
+}
+
+priv fn collected(mut d: Desk, input: std.json.Value) -> Said needs { std.sys.Fs } fails { cells.Trouble } {
+    let fresh = cells.list_in(input, "fresh").len()
+    if fresh > 0 {
+        let day = day_on(d.now, d.zone)?
+        let found = cells.child(d.store.done(), "found")
+        let days = cells.Obj.new()
+        days.set(day, cells.real(cells.setting(cells.child(found, "byDay"), day, 0.0) + fresh.to_f64()))
+        d.store.set("found", cells.with(cells.with(found, "byDay", days.done()), "lastAt", cells.text(d.now)))
+    }
+    Said { emit: [], note: "counted $fresh new job(s) from ${cells.said(input, "source", "?")}" }
+}
+
+priv fn after(pattern: str, s: str) -> str fails { cells.Trouble } { if cells.rx(pattern)?.at(s) is .Some(h) { h.groups[1].clone() } else { "" } }
+
+priv fn decision(mut d: Desk, input: std.json.Value, config: std.json.Value) -> Said fails { cells.Trouble } {
+    let subject = cells.child(input, "subject")
+    let url = cells.said(subject, "url", "")
+    let of_letter = cells.str_in(input, "askedBy") == .Some("lead-letter")
+    let getapro = of_letter && (cells.str_in(input, "source") == .Some("getapro") || url.contains("getapro.lv"))
+    let detail = cells.said(input, "detail", "")
+    let why = after("почему подошло: (.*)", detail)?
+    let pay = after("оплата по объявлению: (.*)", detail)?
+    let title = cells.said(input, "title", cells.said(subject, "listing", ""))
+    if cells.rx("^Отклик на «(.*)»$")?.at(title) is .Some(h) { title = h.groups[1].clone() }
+    // the price is the one that lead-letter offers; a letter without an offer is searched for its first sum
+    let offer = cells.child(input, "offer")
+    let offered: Option<f64> = if is_whole(offer, "cost") { cells.num_in(offer, "cost") } else { .None }
+    let to: Option<f64> = if offered.is_some() && is_whole(offer, "costTo") && cells.num_in(offer, "costTo") != offered { cells.num_in(offer, "costTo") } else { .None }
+    let brief = cells.bool_in(config, "brief") == .Some(true)
+    let letter = cells.str_in(input, "letter")
+    if !getapro || letter.is_none() || !cells.truthy(subject, "listing") {
+        let words = if brief && of_letter && letter.is_some() { brief_text(title, url, why, pay, offered, to) } else { "✋ ${cells.said(input, "title", "нужно решение")}\n${cells.cut(detail, 3000)}" }
+        let buttons = buttons_for(input)
+        let key = "ask:${cells.said(input, "id", d.now)}"
+        if !buttons.is_empty() { return d.say(words, key, "shown, and the inbox takes the answer", buttons) }
+        return d.say("$words\n\n(это решается в консоли, не здесь)", key, "shown, not actionable here")
+    }
+    let id = cells.word(subject, "listing")
+    let cost = if offered.is_some() { offered } else { cost_in(letter ?? "")? }
+    let p = cells.Obj.new()
+    p.text("id", id)
+    p.text("title", title)
+    p.text("url", url)
+    p.text("why", why)
+    p.text("letter", letter ?? "")
+    p.set("cost", if cost is .Some(c) { cells.real(c) } else { .Null })
+    if to is .Some(t) { p.set("costTo", cells.real(t)) }
+    if offered.is_some() && cells.truthy(offer, "basis") {
+        let less = std.f64.floor((cells.counted(offer, "undercut", 0.1) ?? std.f64.NAN) * 100.0 + 0.5)
+        p.text("basis", "рынок ${cells.word(offer, "marketFrom")}–${cells.word(offer, "marketTo")} € минус ${if less != less { "NaN" } else { cells.js_number(less) }}% · ${cells.word(offer, "basis")}")
+    }
+    p.text("askedAt", d.now)
+    p.text("state", "waiting")
+    d.put(id, p.done())
+    let words = if brief && cost.is_some() { "${brief_text(title, url, why, pay, cost, to)}\n\n/send_$id — отправить\n/letter_$id — показать письмо\n/drop_$id — пропустить" } else { offer_text(p.done()) }
+    d.say(words, "offer:$id", "offered $id")
+}
+
+priv fn sent(mut d: Desk, input: std.json.Value) -> Said {
+    let id = cells.said(input, "jobId", "")
+    let p = d.waiting(id)
+    let title = if cells.truthy(input, "title") { cells.word(input, "title") } else if cells.truthy(p, "title") { cells.word(p, "title") } else { id.clone() }
+    if cells.bool_in(input, "ok") == .Some(true) {
+        d.forget(id)
+        let row = cells.Obj.new()
+        row.text("id", id)
+        row.text("title", title)
+        let cost = number(input, "cost")
+        row.set("cost", cells.real(cost))
+        let to: Option<f64> = if cells.truthy(input, "costTo") { .Some(number(input, "costTo")) } else { .None }
+        if to is .Some(t) { row.set("costTo", cells.real(t)) }
+        row.text("at", d.now)
+        if cells.truthy(input, "position") { row.set("position", cells.real(number(input, "position"))); row.set("total", cells.real(number(input, "total"))) }
+        let total = number(input, "total")
+        let place = number(input, "position")
+        let at = if cells.truthy(row.done(), "position") { ", ${cells.js_number(place)}-й из ${if total != total { "NaN" } else { cells.js_number(total) }}" } else { "" }
+        d.first("sent", row.done(), 200)
+        return d.say("✅ Отправила отклик на «$title» — ${price(cost, to)}$at\n${cells.said(input, "url", "")}", "sent:$id", "sent $id")
+    }
+    if p.is_object() { d.put(id, cells.with(p, "state", cells.text("waiting"))) }
+    d.say("❌ Отклик на «$title» не ушёл: ${cells.said(input, "why", "без причины")}", "failed:$id:${d.now}", "failed $id")
+}
+
+priv fn pressed(mut d: Desk, input: std.json.Value) -> Said needs { std.sys.Fs } fails { cells.Trouble } {
+    if number(input, "chat_id") != d.owner { return Said { emit: [], note: "ignored a message from chat ${cells.word(input, "chat_id")} — not the owner" } }
+    let press = cells.said(input, "update_id", d.now)
+    let key = "msg:$press"
+    let t = cells.trimmed(cells.said(input, "text", ""))
+    let send = cells.rx(r"^\/send_(\d+)(?:_(\d{1,5}))?(?:_(\d{1,5}))?(?:@\w+)?$", "i")?.at(t)
+    let drop = cells.rx(r"^\/drop_(\d+)(?:@\w+)?$", "i")?.at(t)
+    let letter = cells.rx(r"^\/letter_(\d+)(?:@\w+)?$", "i")?.at(t)
+    let hit = if send.is_some() { send.clone() } else if drop.is_some() { drop.clone() } else { letter.clone() }
+    let .Some(h) = hit else {
+        if cells.rx("статус|status", "i")?.is(t) { return d.say(status_text(d.store.done(), d.now, d.zone)?, key, "status") }
+        return d.say(HELP, key, "help")
+    }
+    let id = h.groups[1].clone()
+    let p = d.waiting(id)
+    if !p.is_object() { return d.say("Заказа $id среди ждущих нет — может, уже отправлен или пропущен. «статус» покажет, что ждёт.", key, "unknown $id") }
+    let mine = cells.word(p, "id")
+    let title = cells.word(p, "title")
+    if send.is_none() && drop.is_none() { return d.say(offer_text(p), key, "letter $mine") }
+    if send.is_none() {
+        d.forget(id)
+        d.first("dropped", cells.text(id), 500)
+        return d.say("Пропустила «$title».", key, "dropped $id")
+    }
+    // the number of the owner replaces the whole offer: «/send_1_900» is one price, and not the low end of the old range
+    let a: Option<f64> = try std.num.parse_f64(h.groups[2])
+    let b: Option<f64> = try std.num.parse_f64(h.groups[3])
+    let cost = cost_of_order(p)
+    let to = cells.num_in(p, "costTo")
+    if a is .Some(x) { cost = .Some(x); to = .None; if b is .Some(y) { cost = .Some(std.f64.min(x, y)); to = .Some(std.f64.max(x, y)) } }
+    let .Some(sum) = cost else { return d.say("В письме нет цены — пришли /send_${mine}_<цена>, например /send_${mine}_200.", key, "no price for $mine") }
+    // named after the press, not after the job and the price: after a send that failed the same command is a new one
+    let send_key = "send:$mine:${cells.js_number(sum)}:${if to is .Some(x) { cells.js_number(x) } else { "" }}:$press"
+    if cells.word(p, "state") == "sending" && cells.word(p, "sendKey") != send_key { return d.say("«$title» уже отправляется, жду ответа GetaPro.", key, "already sending $mine") }
+    d.put(id, cells.with(cells.with(p, "state", cells.text("sending")), "sendKey", cells.text(send_key)))
+    let q = cells.Obj.new()
+    q.set("jobId", cells.child(p, "id"))
+    q.set("cost", cells.real(sum))
+    if to is .Some(x) { q.set("costTo", cells.real(x)) }
+    q.set("message", cells.child(p, "letter"))
+    q.set("title", cells.child(p, "title"))
+    q.set("url", cells.child(p, "url"))
+    Said { emit: [cells.letter("task.leads.bid_send_requested", q.done(), send_key)], note: "send $mine for ${price(sum, to)}" }
+}
+
+pub fn desk(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random, stem.Now } fails { cells.Trouble } {
+    let owner = number(ctx.config, "ownerChatId")
+    if owner - owner != 0.0 || owner == 0.0 { fail cells.Trouble.Person { message: "config.ownerChatId is not set — the desk does not know whose chat it is" } }
+    let file = "${ctx.paths.cell_out}/desk.json"
+    let store = cells.Obj.of(empty_desk())
+    if cells.exists(file) { if cells.read_json(file)? is .Object { keys, values } { for i in 0..keys.len() { store.set(keys.get(i), values.get(i).clone()) } } }
+    let d = Desk { owner, zone: cells.said(ctx.config, "timeZone", cells.said(ctx.config, "timezone", "Europe/Riga")), now: stem.stamp(stem.Now.ms()), store }
+    let said = match ctx.kind {
+        "task.leads.collected" => collected(mut d, ctx.input)?
+        "task.human.decision_requested" => decision(mut d, ctx.input, ctx.config)?
+        "task.leads.bid_sent" => sent(mut d, ctx.input)
+        "task.comms.telegram_message" => pressed(mut d, ctx.input)?
+        _ => Said { emit: [], note: "nothing to do with ${ctx.kind}" }
+    }
+    cells.save_json(file, d.store.done())?
+    let o = cells.Obj.new()
+    o.set("emit", cells.list(said.emit))
+    o.text("note", said.note)
+    cells.Done { output: o.done(), evidence: [file] }
+}
+
+/// A desk on which nothing lies yet
+priv fn empty_desk() -> std.json.Value {
+    let found = cells.Obj.new()
+    found.text("lastAt", "")
+    found.set("byDay", cells.Obj.new().done())
+    let o = cells.Obj.new()
+    o.set("pending", cells.Obj.new().done())
+    o.set("sent", cells.list([]))
+    o.set("dropped", cells.list([]))
+    o.set("found", found.done())
+    o.done()
+}

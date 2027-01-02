@@ -1,0 +1,34 @@
+# A worker for the tests only: it asks a model, once without tools and, when the message wants it, once with them.
+name = "asker"
+domain = "test"
+cell_contract_version = 1
+consumes = ["task.test.ask"]
+produces = ["task.test.told"]
+queue_limit = 200
+max_runs_per_hour = 200
+needs = ["delivery", "journal", "budget", "clock", "model"]
+effects = ["corpus.egress"]
+
+[budget]
+max_usd_per_run = 0.5
+
+[[steps]]
+name = "ask"
+executor = "ai"
+when = "input.ask > 0"
+prompt = "{{input.text}}"
+record = "output"
+
+[[steps]]
+name = "look"
+executor = "ai"
+when = "input.look > 0"
+prompt = "{{input.text}}"
+tools = ["Read"]
+read_dirs = ["{{config.look}}", "{{config.nowhere}}"]
+record = "output"
+
+[[steps]]
+name = "check"
+executor = "code"
+worker = "python3 steps/check.py"

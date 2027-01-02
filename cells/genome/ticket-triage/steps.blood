@@ -1,0 +1,61 @@
+/// ticket-triage: a ticket becomes three documents. The model writes them, and code looks at what is on the disk.
+/// The same checks and words as genome/ticket-triage/steps/verify.ts of the release.
+namespace cells.ticket_triage
+
+priv const DELIVERABLES: [str; 3] = ["description.md", "technical-plan.md", "reasoning.md"]
+
+pub struct Looked { pub problems: Vec<str>, pub files: cells.Obj, pub paths: Vec<str> }
+
+/// What can be counted about the documents of a task: they are there, long enough, about it, and finished. `id` is what
+/// they have to name, `noun` what that is called.
+pub fn look(folder: str, names: [str], least: u64, id: str, noun: str) -> Looked needs { std.sys.Fs } fails { cells.Trouble } {
+    let out = Looked { problems: [], files: cells.Obj.new(), paths: [] }
+    for name in names {
+        let path = cells.path_in(folder, name)
+        out.paths.push(path.clone())
+        let .Some(size) = cells.size_of(path) else { out.problems.push("$name: was never written"); continue }
+        out.files.whole(name, size.to_i64())
+        if size < least { out.problems.push("$name: suspiciously small ($size bytes)") }
+        let text = cells.read_loose(path)?
+        if !text.contains(id) { out.problems.push("$name: does not mention the $noun $id") }
+        if !text.starts_with("---\n") { out.problems.push("$name: missing YAML frontmatter") }
+        for stub in [(r"\bTODO\b", ""), (r"\bTBD\b", ""), (r"\{\{[^}]+\}\}", ""), ("lorem ipsum", "i")] {
+            if cells.rx(stub.0, stub.1)?.is(text) { out.problems.push("$name: unfilled stub /${stub.0}/${stub.1}") }
+        }
+    }
+    out
+}
+
+priv fn frontmatter(text: str) -> str {
+    if !text.starts_with("---\n") { return "" }
+    let end: Option<u64> = try text.find_from("\n---", 4)
+    if end is .Some(at) { text[4..at].clone() } else { "" }
+}
+
+/// The two fields that the prompt asks for: whether the ticket is clear, and how many questions are open.
+pub fn triage_fields(fm: str) -> (Option<str>, u64) fails { cells.Trouble } {
+    let clarity: Option<str> = if cells.rx(r#"clarity:\s*["']?(clear|unclear)["']?"#, "i")?.at(fm) is .Some(h) { .Some(std.text.lower(h.groups[1])) } else { .None }
+    let .Some(h) = cells.rx(r"open_questions:\s*(\[[^\]]*\]|\n(?:[ \t]*-.*\n?)*)", "i")?.at("$fm\n") else { return (clarity, 0) }
+    let block = cells.trimmed(h.groups[1])
+    if !block.starts_with("[") { return (clarity, cells.rx(r"^[ \t]*-\s*\S", "m")?.all(h.groups[1]).len()) }
+    let n: u64 = 0
+    for s in block[1..block.len() - 1].clone().split(",") { if !cells.trimmed(s).is_empty() { n += 1 } }
+    (clarity, n)
+}
+
+pub fn verify(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let id = cells.trimmed(cells.said(ctx.input, "id", ""))
+    let folder = cells.path_in(ctx.paths.cell_out, id)
+    let seen = look(folder, DELIVERABLES, 150, id, "ticket")?
+    if !seen.problems.is_empty() { fail cells.Trouble.Person { message: "deliverables fail deterministic checks: ${std.text.join(seen.problems, "; ")}" } }
+    let (clarity, open) = triage_fields(frontmatter(cells.read_loose(seen.paths[0])?))?
+    let .Some(said) = clarity else { fail cells.Trouble.Person { message: "description.md frontmatter is missing clarity: clear|unclear" } }
+    if said == "unclear" { fail cells.Trouble.Person { message: "ticket $id flagged unclear by the draft step — needs a human answer before a spec can be trusted" } }
+    if open > 0 { fail cells.Trouble.Person { message: "ticket $id has $open open question(s) recorded in description.md — needs a human answer" } }
+    let o = cells.Obj.new()
+    o.set("verified", cells.texts(seen.files.names))
+    o.set("bytes", seen.files.done())
+    o.text("clarity", said)
+    o.text("id", id)
+    cells.Done { output: o.done(), evidence: seen.paths }
+}

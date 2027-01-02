@@ -1,0 +1,13 @@
+# A worker for the tests only: its step hangs at the first try, so that the worker can be killed in the middle.
+name = "slow"
+domain = "test"
+cell_contract_version = 1
+consumes = ["task.test.slow"]
+produces = ["task.test.heard"]
+needs = ["delivery", "journal", "clock"]
+effects = []
+
+[[steps]]
+name = "wait"
+executor = "code"
+worker = "python3 steps/wait.py"

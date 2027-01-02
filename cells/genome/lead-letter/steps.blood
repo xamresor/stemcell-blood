@@ -1,0 +1,194 @@
+/// lead-letter: a short reply to every listing that was kept. A model writes, code looks at each letter, and a person sends it.
+/// The same rules and words as genome/lead-letter/steps/*.ts of the release.
+namespace cells.lead_letter
+
+priv fn field(v: std.json.Value, name: str) -> str { cells.said(v, name, "") }
+priv fn trimmed(v: std.json.Value, name: str) -> str { cells.strip(field(v, name)) }
+priv fn either(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+priv fn words_in(v: std.json.Value, name: str) -> Vec<str> { cells.list_in(v, name).map { x => cells.shown(x) } }
+
+/// Which listings get a letter in this run, and what a letter may say about the applicant.
+pub fn pick(ctx: cells.Ctx) -> cells.Done {
+    let c = ctx.config.clone()
+    let facts = words_in(c, "facts")
+    if trimmed(c, "applicant").is_empty() || facts.is_empty() {
+        return cells.Done { output: .Null, person: .Some("this instance has not said who it writes for: set `applicant` and `facts` in out/config/cells/lead-letter.json — the cartridge deliberately ships without them") }
+    }
+    let most = cells.num_in(c, "maxLettersPerRun") ?? 5.0
+    let sent: Vec<std.json.Value> = []
+    let deferred: Vec<std.json.Value> = []
+    let parts: Vec<str> = []
+    for k in cells.list_in(ctx.input, "keep") {
+        if trimmed(k, "id").is_empty() { continue }
+        let o = cells.Obj.new()
+        o.text("id", field(k, "id"))
+        o.text("title", trimmed(k, "title"))
+        o.text("url", field(k, "url"))
+        if sent.len().to_f64() >= most { deferred.push(o.done()); continue }
+        o.text("source", cells.said(k, "source", "unknown"))
+        for name in ["text", "why", "role"] { o.text(name, trimmed(k, name)) }
+        o.text("pay", cells.strip(cells.said(k, "pay", "unknown")))
+        let l = o.done()
+        let lines: Vec<str> = ["### ${sent.len() + 1}. id=${field(l, "id")} (${field(l, "source")})", "title: ${either(field(l, "title"), "(none)")}"]
+        if !field(l, "role").is_empty() { lines.push("what it is: ${field(l, "role")}") }
+        if !field(l, "pay").is_empty() && field(l, "pay") != "unknown" { lines.push("pay as stated: ${field(l, "pay")}") }
+        lines.push(if field(l, "text").is_empty() { "text: (none — write to the title, and say what is unclear)" } else { "text: ${field(l, "text")}" })
+        parts.push(std.text.join(lines, "\n"))
+        sent.push(l)
+    }
+    let stack = words_in(c, "stack")
+    let known = facts.map { f => "- $f" }
+    known.push("- technologies actually used: ${std.text.join(stack, ", ")}")
+    let all = stack.clone()
+    for f in facts { all.push(f.clone()) }
+    let vocabulary: Vec<str> = []
+    for f in every("[a-zа-яēūīāšģķļņžčō0-9+#.]+", false, std.text.join(all, " ").lower()) { if cells.js_len(f.text) > 1 { vocabulary.push(f.text.clone()) } }
+    let o = cells.Obj.new()
+    o.text("text", either(std.text.join(parts, "\n\n"), "(nothing to write)"))
+    o.text("factsText", std.text.join(known, "\n"))
+    o.text("styleText", std.text.join(words_in(c, "styleRules").map { r => "- $r" }, "\n"))
+    o.set("sent", cells.list(sent))
+    o.set("deferred", cells.list(deferred))
+    o.set("vocabulary", cells.texts(vocabulary))
+    cells.Done { output: o.done() }
+}
+
+priv struct Draft { priv id: str, priv subject: str, priv letter: str, priv price: std.json.Value }
+priv struct Refused { priv id: str, priv problems: Vec<str> }
+
+priv fn Refused.value(r: Refused) -> std.json.Value { let o = cells.Obj.new(); o.text("id", r.id); o.set("problems", cells.texts(r.problems)); o.done() }
+
+priv fn listing(all: Vec<std.json.Value>, id: str) -> std.json.Value { let l = std.json.Value.Null; for x in all { if cells.str_in(x, "id") == .Some(id.clone()) { l = x.clone() } }; l }
+
+priv fn drafts_in(answer: str, sent: Vec<std.json.Value>, mut problems: Vec<str>) -> Vec<Draft> {
+    let objects = extract_objects(answer, mut problems)
+    let out: Vec<Draft> = []
+    for o in objects {
+        let id = trimmed(o, "id")
+        if listing(sent, id).is_null() { problems.push("a letter for a listing that was never sent: ${either(id, "(empty)")}"); continue }
+        let twice = false
+        for d in out { if d.id == id { twice = true } }
+        if twice { problems.push("two letters for $id — the second is ignored"); continue }
+        out.push(Draft { id, subject: trimmed(o, "subject"), letter: cells.strip(field(o, "letter").replace("\\n", "\n")), price: cells.child(o, "price") })
+    }
+    if objects.is_empty() { problems.push("the answer contained no JSON object at all") }
+    out
+}
+
+priv fn price_line(o: std.json.Value) -> str {
+    if o.is_null() { return "цена: оценки нет — назови сам" }
+    let cost = if cells.there(o, "costTo") { "${field(o, "cost")}–${field(o, "costTo")}" } else { field(o, "cost") }
+    "цена: $cost € (рынок ${field(o, "marketFrom")}–${field(o, "marketTo")} € минус ${cells.round((cells.num_in(o, "undercut") ?? 0.0) * 100.0)}%: ${field(o, "basis")})"
+}
+
+/// Every letter is looked at, kept as a file, and becomes one question: send it, rewrite it or drop it.
+pub fn verify(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let picked = ctx.gave("pick")
+    if picked.is_null() { return cells.Done { output: .Null, person: .Some("the pick step produced nothing — nothing to verify") } }
+    let c = ctx.config.clone()
+    let sent = cells.list_in(picked, "sent")
+    let later = cells.list_in(picked, "deferred")
+    let answer = ctx.gave("draft")
+    let problems: Vec<str> = []
+    let drafts: Vec<Draft> = if sent.is_empty() { [] } else { drafts_in(answer.as_str() ?? field(answer, "text"), sent, mut problems) }
+    let rules = Rules { vocabulary: cells.strs_in(picked, "vocabulary"), least: cells.num_in(c, "minChars") ?? 350.0, most: cells.num_in(c, "maxChars") ?? 2000.0, floor: cells.num_in(c, "floorEurPerHour") ?? 50.0, years: cells.num_in(c, "maxYears") ?? 13.0 }
+    let buttons = if cells.child(c, "buttons").is_null() { std.json.object().finish() } else { cells.child(c, "buttons") }
+    let drafted: Vec<std.json.Value> = []
+    let refused: Vec<Refused> = []
+    let files: Vec<str> = []
+    let emit: Vec<std.json.Value> = []
+    for d in drafts {
+        let l = listing(sent, d.id)
+        let wrong = check_letter(d.subject, d.letter, field(l, "text"), field(l, "title"), rules)
+        let sums = sums_in(d.letter)
+        if !sums.is_empty() { wrong.push("names a sum of money in the letter (${std.text.join(sums, ", ")} €) — the price goes in the bid's field") }
+        if !wrong.is_empty() { refused.push(Refused { id: d.id.clone(), problems: wrong }); continue }
+        let offer = offer_of(d.price, cells.num_in(cells.child(c, "undercutBySource"), field(l, "source")) ?? cells.num_in(c, "undercut") ?? 0.1)
+        let file = "${ctx.paths.cell_out}/letters/${d.id}.md"
+        cells.write_text(file, "---\nlisting: ${d.id}\nsource: ${field(l, "source")}\nurl: ${field(l, "url")}\nsubject: ${d.subject.replace("\n", " ")}\ngenerated_by: lead-letter\n---\n\n${d.letter}\n")?
+        files.push(file.clone())
+        let o = cells.Obj.new()
+        o.text("id", d.id)
+        o.text("subject", d.subject)
+        o.text("url", field(l, "url"))
+        o.text("title", field(l, "title"))
+        o.text("file", file)
+        o.text("letter", d.letter)
+        o.set("offer", offer.clone())
+        drafted.push(o.done())
+
+        let options: Vec<str> = ["send"]
+        if cells.str_in(buttons, "rewrite") != .Some("") { options.push("rewrite") }
+        options.push("drop")
+        let about = cells.Obj.new()
+        about.text("listing", d.id)
+        about.text("url", field(l, "url"))
+        about.text("file", file)
+        let p = cells.Obj.new()
+        p.text("id", "letter-${d.id}")
+        p.text("title", "Отклик на «${cells.cut(either(either(field(l, "title"), field(l, "role")), d.id), 70)}»")
+        p.text("detail", "${field(l, "source")} · ${field(l, "url")}\nпочему подошло: ${field(l, "why")}\nоплата по объявлению: ${field(l, "pay")}\n${price_line(offer)}\n\nТема: ${d.subject}\n\n${d.letter}")
+        p.set("options", cells.texts(options))
+        p.set("labels", buttons.clone())
+        p.set("dueHours", cells.real(cells.num_in(c, "dueHours") ?? 48.0))
+        p.text("askedBy", "lead-letter")
+        p.set("subject", about.done())
+        // the letter and its board, bare: a desk that sends it on must not take them back out of `detail`
+        p.text("source", field(l, "source"))
+        p.text("letter", d.letter)
+        p.set("offer", offer)
+        let m = cells.Obj.new()
+        m.text("type", "task.human.decision_requested")
+        m.text("idempotency_key", "lead-letter:${d.id}")
+        m.set("payload", p.done())
+        emit.push(m.done())
+    }
+    for l in sent {
+        let came = false
+        for d in drafts { if d.id == field(l, "id") { came = true } }
+        if !came { refused.push(Refused { id: field(l, "id"), problems: ["no letter came back for it"] }) }
+    }
+    let shown = refused.map { r => r.value() }
+    if !problems.is_empty() { shown.push(Refused { id: "(answer)", problems: problems.clone() }.value()) }
+    let counts = cells.Obj.new()
+    counts.whole("asked", sent.len().to_i64())
+    counts.whole("drafted", drafted.len().to_i64())
+    counts.whole("rejected", shown.len().to_i64())
+    counts.whole("deferred", if sent.is_empty() { 0 } else { later.len().to_i64() })
+    let o = cells.Obj.new()
+    o.set("drafted", cells.list(drafted))
+    o.set("rejected", cells.list(shown))
+    o.set("counts", counts.done())
+    if sent.is_empty() { o.set("emit", cells.list([])); return cells.Done { output: o.done() } }
+    if drafted.is_empty() {
+        o.set("emit", cells.list([]))
+        let why = refused.map { r => "${r.id}: ${std.text.join(r.problems, "; ")}" }
+        for p in problems { why.push(p.clone()) }
+        let first: Vec<str> = []
+        for i in 0..std.num.min(3, why.len()) { first.push(why[i].clone()) }
+        let over = if later.is_empty() { "" } else { " — and over the cap, never tried: ${std.text.join(later.map { l => field(l, "id") }, ", ")}" }
+        return cells.Done { output: o.done(), person: .Some("no draft survived the checks: ${std.text.join(first, " | ")}$over") }
+    }
+    if refused.len() + later.len() > 0 { emit.push(ask_about(refused, sent, later)) }
+    o.set("emit", cells.list(emit))
+    cells.Done { output: o.done(), evidence: files }
+}
+
+/// One question about every kept listing that has no letter. Its name is the set of their ids, so another run asks it once.
+priv fn ask_about(refused: Vec<Refused>, sent: Vec<std.json.Value>, later: Vec<std.json.Value>) -> std.json.Value {
+    let all = sent.clone()
+    for l in later { all.push(l.clone()) }
+    let ids: Vec<str> = []
+    let lines: Vec<str> = []
+    let left: Vec<(str, str)> = []
+    for r in refused { left.push((r.id.clone(), std.text.join(r.problems, "; "))) }
+    for l in later { left.push((field(l, "id"), "over the cap of ${sent.len()} letters a run")) }
+    for x in left {
+        let l = listing(all, x.0)
+        ids.push(x.0.clone())
+        lines.push("- ${either(field(l, "title"), x.0)} (${x.0}) ${field(l, "url")}\n  ${x.1}")
+    }
+    lines.push("")
+    lines.push("Neither answer starts a new draft: write to the ones worth it by hand.")
+    cells.question("unwritten-${cells.set_mark(ids)}", "${left.len()} kept listing(s) have no letter", std.text.join(lines, "\n"), "lead-letter", ids)
+}

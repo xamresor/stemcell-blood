@@ -1,0 +1,374 @@
+/// A step that asks the model: the ai executor (cell/src/executors.ts) over a program of this machine that is asked on its
+/// stdin (medium/src/model-cli.ts). The program is named in STEM_CELL_MODEL_CMD and speaks the way `claude -p` does.
+namespace cells
+
+/// What one step gave, with everything that the journal wants to know about it.
+pub struct Gave {
+    pub done: Done,
+    pub spend: Spend = Spend {},
+    /// the words of the budget when a call took more than it was allowed
+    pub over_cap: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    /// the owner's words that the model has read
+    pub corrections: Vec<str> = [],
+    pub broken: Option<Trouble> = .None,
+    /// nothing was decided: the message waits for money or for the model
+    pub waits: Option<Waits> = .None,
+    /// for a step with two answers
+    pub beside: Beside = Beside {},
+}
+
+pub fn nothing_yet() -> Done { Done { output: std.json.Value.Null } }
+
+// ── the question ──
+
+/// What `input.a.b` leads to, if there is such a thing.
+pub fn value_at(ctx: Ctx, path: str) -> Option<std.json.Value> {
+    let parts = path.split(".")
+    let paths = Obj.new()
+    paths.text("cellRoot", ctx.paths.cell_root)
+    paths.text("instanceRoot", ctx.paths.instance)
+    paths.text("cellOut", ctx.paths.cell_out)
+    paths.text("cellRuns", ctx.paths.cell_runs)
+    let at = match parts[0] { "input" => ctx.input.clone(), "state" => ctx.state_value(), "config" => ctx.config.clone(), "paths" => paths.done(), _ => return .None }
+    for i in 1..parts.len() {
+        if at is .Object { .. } && there(at, parts[i]) { at = child(at, parts[i]) }
+        else if at is .List { .. } {
+            let n: Option<u64> = try std.num.parse_u64(parts[i])
+            let .Some(k) = n else { return .None }
+            let .Some(x) = at.at_view(k) else { return .None }
+            at = x.to_owned()
+        } else { return .None }
+    }
+    .Some(at)
+}
+
+priv fn is_word(s: str) -> bool { is_name(s.replace("-", "_")) && !s.contains(".") }
+
+pub fn is_name(s: str) -> bool { for c in s.chars() { let n: u32 = c; if !((n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') || (n >= '0' && n <= '9') || c == '_' || c == '.') { return false } }; !s.is_empty() }
+
+/// Fills `{{input.text}}`. A name that leads nowhere stays as it is written and is named in `missing`; `{{input.text?}}` may
+/// lead nowhere.
+pub fn fill(template: str, ctx: Ctx, mut missing: Vec<str>) -> str {
+    let out = ""
+    let rest = template.clone()
+    while (try rest.find("{{")) is .Ok(a) {
+        out.push(rest[0..a])
+        let after = rest[a + 2..rest.len()].clone()
+        let .Ok(b) = try after.find("}}") else { out.push("{{"); rest = after; continue }
+        let inside = after[0..b].trim().clone()
+        let optional = inside.ends_with("?")
+        let path = if optional { inside[0..inside.len() - 1].clone() } else { inside }
+        if !is_name(path) { out.push("{{"); rest = after; continue }
+        match value_at(ctx, path) {
+            .Some(v) => out.push(if v is .Str { value } { value.clone() } else { std.json.encode(v) })
+            .None => if !optional { out.push("{{${after[0..b]}}}"); if !missing.contains(path) { missing.push(path) } }
+        }
+        rest = after[b + 2..after.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+// ── the owner's words ──
+
+/// out/config/corrections/<worker>.md: one line each, read by the model before every answer.
+pub fn read_corrections(instance: str, cell: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    let file = "$instance/out/config/corrections/$cell.md"
+    if !exists(file) { return .Ok([]) }
+    let .Ok(raw) = try read_text(file) else { return .Err("the owner's corrections cannot be used as they are, $file: it is no text") }
+    let wrong = ""
+    for c in raw.chars() {
+        let n: u32 = c
+        let unseen = (n < 32 && n != 9 && n != 10 && n != 13) || (n >= 127 && n < 160) || n == 0xAD || (n >= 0x600 && n <= 0x605) || n == 0x61C || n == 0x6DD || n == 0x70F || (n >= 0x200B && n <= 0x200F) || (n >= 0x202A && n <= 0x202E) || (n >= 0x2060 && n <= 0x206F) || n == 0xFEFF || (n >= 0xFFF9 && n <= 0xFFFB) || (n >= 0xE0001 && n <= 0xE007F)
+        if unseen { let hex = std.text.upper(hex4(n)); wrong = "it holds a character that cannot be seen (U+$hex)"; break }
+    }
+    if wrong.is_empty() && hide(raw) != raw { wrong = "it holds a password or a key, and every prompt would carry it" }
+    if wrong.is_empty() && raw.len() > 8192 { wrong = "it has ${raw.len()} bytes, and 8192 is the most" }
+    if !wrong.is_empty() { return .Err("the owner's corrections cannot be used as they are, $file: $wrong") }
+    let out: Vec<str> = []
+    for l in raw.split("\n") {
+        let t = l.trim().clone()
+        if t.len() > 2 && (t.starts_with("- ") || t.starts_with("* ") || t.starts_with("-\t") || t.starts_with("*\t")) { out.push(t[2..t.len()].trim().clone()) }
+    }
+    .Ok(out)
+}
+
+priv fn hex4(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let x = n
+    while x > 0 || out.len() < 4 { let d = (x % 16).to_u64(); out = "${digits[d..d + 1]}$out"; x = x / 16 }
+    out
+}
+
+// ── is the model there at all ──
+
+/// A refusal that is about everybody and not about this question: how long to leave the model alone (model-price.ts).
+pub fn away_for(words: str, status: Option<f64>) -> Option<i64> {
+    let closed: i64 = 15 * 60_000
+    let busy: i64 = 2 * 60_000
+    if matches(r#"temporarily limiting"#, words) { return .Some(busy) }
+    if matches(r#"\b(?:hit|reached) your\b[^.]*\blimit|usage.?limit|spend limit|out of (?:extra )?usage|credit balance is too low|credit_balance_exhausted|insufficient (?:balance|credits|funds)|quota exceeded|insufficient_quota|not logged in|run \/login|(?:invalid|incorrect) api key|authentication_error|(?:access|refresh) token"#, words) { return .Some(closed) }
+    if matches(r#"temporarily limiting|overloaded|at capacity|rate.?limit|too many requests|(?:status|error|http)\W{0,3}(?:429|502|503|504|529)\b|connection (?:failed|error|refused|reset)|unable to connect|stream disconnected|\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b"#, words) { return .Some(busy) }
+    match (status ?? 0.0).to_i64() { 401 | 402 => .Some(closed), 429 | 502 | 503 | 504 | 529 => .Some(busy), _ => .None }
+}
+
+priv fn matches(pattern: str, words: str) -> bool {
+    let .Ok(m) = try regex.compile_pcre_with(pattern, case_insensitive: true) else { return false }
+    m.captures_at(words, 0).is_some()
+}
+
+/// The line that the whole installation writes about its model: wait.ts. Everybody's work waits while the door is shut.
+pub struct Door { pub name: str, pub source: str = "model" }
+
+/// One door for each program and model, and for the name of a model that the settings of a worker ask for.
+pub fn door_of(b: Model, config: std.json.Value) -> Door {
+    let base = b.name()
+    if !b.hints { return Door { name: base } }
+    Door { name: match str_in(config, "model") { .Some(h) => if h.is_empty() { base } else { "$base/$h" }, .None => base } }
+}
+
+pub fn Door.shut(d: Door) -> Option<Waits> needs { Diary, stem.Now } fails { sql.Error } {
+    let last = Diary.last(d.source, d.name)?
+    if str_in(last, "status") != .Some("needs_human") { return .None }
+    let until = ms_of(str_in(last, "until") ?? "") ?? 0
+    if until > stem.Now.ms() { .Some(Waits { why: str_in(last, "note") ?? "", until_ms: until }) } else { .None }
+}
+
+pub fn Door.write(d: Door, run_id: str, status: str, note: str, until: Option<str>, refused: Option<str>) needs { stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    let l = Obj.new()
+    l.text("runId", run_id)
+    l.text("cell", d.source)
+    l.text("step", d.name)
+    l.text("executor", "code")
+    l.whole("ms", 0)
+    l.text("outputHash", "")
+    l.text("status", status)
+    l.text("note", note)
+    l.maybe("until", until)
+    l.maybe("refused", refused)
+    tell(l)?
+}
+
+pub fn Door.refused(d: Door, words: str, away_ms: Option<i64>, key: str) -> Option<Waits> needs { Diary, stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    let .Some(away) = away_ms else { return .None }
+    let lines = Diary.newest(d.source, d.name, 500)?
+    // the same work at the shut door five times, each time after the door had been open: then the work is what shuts it
+    let own: i64 = 0
+    for i in 0..lines.len() { if str_in(lines[i], "refused") == .Some(key.clone()) && i + 1 < lines.len() && str_in(lines[i + 1], "status") == .Some("ok") { own += 1 } }
+    if own >= 5 { return .None }
+    let now = stem.Now.ms()
+    let until = now + std.num.min(away, 3_600_000)
+    let note = "${cut(words, 300)} — the work waits, no attempt is used, and it goes on by itself when this is over"
+    let run_id = "${d.name.replace(" ", "-")}:$now"
+    if !lines.is_empty() { let last = lines[lines.len() - 1].clone(); if str_in(last, "status") == .Some("needs_human") { run_id = str_in(last, "runId") ?? run_id } }
+    d.write(run_id, "needs_human", note, .Some(stem.stamp(until)), .Some(key.clone()))?
+    .Some(Waits { why: note, until_ms: until + 60_000 })
+}
+
+pub fn Door.answered(d: Door) needs { Diary, stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    if str_in(Diary.last(d.source, d.name)?, "status") == .Some("needs_human") { d.write("${d.name.replace(" ", "-")}:${stem.Now.ms()}", "ok", "it answers again", .None, .None)? }
+}
+
+// ── the call ──
+
+priv fn call_model(m: Model, hint: Option<str>, prompt: str, cwd: str, tools: Vec<str>, folders: Vec<str>, services: Vec<str>, minutes: i64, env: Vec<str>) -> Answer needs { std.sys.Process } {
+    let argv: Vec<str> = [m.command.clone(), "-p", "--output-format", "json"]
+    let asked = hint ?? m.model ?? ""
+    if !asked.is_empty() { argv.push("--model"); argv.push(asked.clone()) }
+    // a list of what is allowed, and it is empty: no tools, no connected services, none of the owner's own settings
+    for t in tools { if t != "Read" && t != "Glob" && t != "Grep" { return Answer { wrong: .Some("model call refused: $t is not a tool a model step can have (only Read, Glob, Grep)"), cost: .Some(0.0) } } }
+    for a in ["--tools", std.text.join(tools, ","), "--strict-mcp-config", "--setting-sources", ""] { argv.push(a.clone()) }
+    if !folders.is_empty() { argv.push("--add-dir"); for f in folders { argv.push(f.clone()) } }
+    for s in services { argv.push(s.clone()) }
+    let wait_ms = m.wait_ms(minutes, 180_000)
+    let out = try { run_program(argv, cwd, .Some(env.clone()), prompt, wait_ms)? } catch {
+        // it was sent, so it may have cost something
+        std.sys.IoError { kind: .TimedOut, .. } => return Answer { wrong: .Some("model call to ${m.command} timed out after $wait_ms ms") }
+        std.sys.IoError { kind, .. } => return Answer { wrong: .Some("model call to ${m.command} could not be started: ${no_start(m.command, "$kind")}"), cost: .Some(0.0), away_ms: .Some(15 * 60_000) }
+    }
+    let code: Option<i64> = match out.status { .Code { code } => .Some(code.to_i64()), _ => .None }
+    let a = normal(std.json.Value.parse(out.stdout) ?? std.json.Value.Null)
+    let cost = num_in(a, "total_cost_usd")
+    if !a.is_object() && code == .Some(0) { return Answer { wrong: .Some("${m.command} did not return JSON (${js_len(out.stdout)} bytes) — the CLI's output format changed") } }
+    let erred = bool_in(a, "is_error") ?? false
+    if !a.is_object() || erred || code != .Some(0) {
+        let words = strip(str_in(a, "result") ?? "")
+        if words.is_empty() { words = if erred { said(a, "subtype", "unknown") } else { out.stderr.trim().clone() } }
+        let why = cut(if words.is_empty() { "no stderr" } else { words }, 400)
+        let away = away_for(why, num_in(a, "api_error_status"))
+        let was_cut = match code { .Some(c) => c > 128, .None => true }
+        let free: Option<f64> = if away.is_some() || (!a.is_object() && !was_cut) { .Some(0.0) } else { .None }
+        let ended = match code { .Some(c) => "$c", .None => "null" }
+        return Answer { wrong: .Some(if erred { "${m.command} reported an error: $why" } else { "${m.command} exited $ended: $why" }), cost: if cost.is_some() { cost } else { free }, away_ms: away }
+    }
+    let words = str_in(a, "result") ?? ""
+    if words.trim().is_empty() { return Answer { wrong: .Some("${m.command} answered with no text"), cost } }
+    let u = child(a, "usage")
+    let tokens: Option<Tokens> = if u.is_null() { .None } else { .Some(Tokens { input: count_in(u, "input_tokens") + count_in(u, "cache_read_input_tokens") + count_in(u, "cache_creation_input_tokens"), cached: count_in(u, "cache_read_input_tokens"), output: count_in(u, "output_tokens") }) }
+    // the program lists every model it asked; the dearest one wrote the answer
+    let who: Option<str> = .None
+    let best = (-1.0f64, -1.0f64)
+    if child(a, "modelUsage") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let is_ = (num_in(values.get(i), "costUSD") ?? 0.0, num_in(values.get(i), "outputTokens") ?? 0.0)
+            if is_.0 > best.0 || (is_.0 == best.0 && is_.1 > best.1) { best = is_; who = .Some(keys.get(i).clone()) }
+        }
+    }
+    Answer { text: words, cost, model: who, tokens }
+}
+
+priv fn count_in(v: std.json.Value, name: str) -> i64 { (num_in(v, name) ?? 0.0).to_i64() }
+
+pub fn person(why: str) -> Gave { Gave { done: Done { output: std.json.Value.Null, person: .Some(why.clone()), empty: true } } }
+
+pub fn ask_model(m: Manifest, step: Step, ctx: Ctx, around: Around) -> Gave
+    needs { Purse, Diary, stem.Journal, stem.Now, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Web, Keys } fails { Trouble, sql.Error }
+{
+    if ctx.kind == SELF_TYPE { return Gave { done: nothing_yet(), waits: .Some(Waits { why: "\"${step.name}\" asks a model, and a look at a page may not: that would happen again for everybody who opens it. Let the page show the last result, with kind = \"artifact\" for its route" }) } }
+    let brain = find_model(ctx.paths.instance, m.name)
+    let most = m.cap_usd ?? 0.0
+    let taken = ctx.spent + ctx.counted
+    let cap = most - taken
+    if most > 0.0 && cap <= 0.0 { return person("\"${step.name}\" was not asked: the steps before it took ${usd(taken)}, and one run of this worker may take ${usd(most)} (max_usd_per_run)") }
+    let corrections = match read_corrections(ctx.paths.instance, m.name) { .Ok(c) => c, .Err(why) => return person(why) }
+    let missing: Vec<str> = []
+    let prompt = fill(step.prompt ?? "", ctx, mut missing)
+    if !missing.is_empty() { return person("\"${step.name}\" was not asked: its question names ${std.text.join(missing, ", ")}, and this run has no such value. A name that may be missing is written with a question mark: {{${missing[0]}?}}") }
+    let hint: Option<str> = if brain.hints { str_in(ctx.config, "model") } else { .None }
+    let door = door_of(brain, ctx.config)
+    if door.shut()? is .Some(w) { return Gave { done: nothing_yet(), waits: .Some(w) } }
+    let folder: Option<str> = .None
+    if step.files_to is .Some(t) {
+        let roots: Vec<str> = [ctx.paths.cell_out.clone()]
+        if m.effects.contains("territory.write") { roots.push("${ctx.paths.instance}/genome") }
+        let unnamed: Vec<str> = []
+        folder = .Some(answer_folder(fill(t, ctx, mut unnamed), roots)?)
+    }
+    if !(cap > 0.0) { fail Trouble.Failed { message: "budget: cap must be positive, got ${js_number(cap)}" } }
+
+    // the sum belongs to the message and not to this try, so whoever takes it over finds what a dead process had put aside
+    let owner = "${m.name}:${step.name}:${ctx.message_key}"
+    if !brain.on_plan() { for h in Purse.lost(owner)? { Purse.guess(h)? } }
+    let .Some(hold) = Purse.put_aside(owner, cap, std.num.max(15, step.max_minutes + 1) * 60_000)? else {
+        let why = Purse.why_not(cap)? ?? "anabiosis, not overdraft (invariant 9)"
+        return Gave { done: nothing_yet(), waits: .Some(Waits { why: "budget refused ${usd(cap)} for $owner: $why", needs_usd: .Some(cap) }) }
+    }
+    if !corrections.is_empty() { prompt = "The owner's standing corrections, one per line. Follow each one that applies to the task below.\n${std.text.join(corrections.map { c => "- $c" }, "\n")}\n\n$prompt" }
+    let ignored: Vec<str> = []
+    let folders: Vec<str> = []
+    let shut = ""
+    if !step.tools.is_empty() {
+        for f in step.read_dirs {
+            let at = fill(f, ctx, mut ignored).trim().clone()
+            if !at.starts_with("/") || !exists(at) { continue }
+            at = real_path(at)
+            if around.jail is .Some(walls) { if shut.is_empty() && !seen_from(walls, at) { shut = at.clone() } }
+            folders.push(at)
+        }
+    }
+    let services: Vec<str> = []
+    let their = "${ctx.paths.instance}/out/config/mcp/${m.name}.json"
+    let named: Vec<str> = []
+    for t in step.mcp_tools { let p = t.split("__"); if p.len() == 3 && p[0] == "mcp" && is_word(p[1]) && is_word(p[2]) { named.push(t.clone()) } }
+    if !named.is_empty() && exists(their) { services = ["--mcp-config", their, "--allowedTools", std.text.join(named, ",")] }
+    let q = Question { prompt, cwd: ctx.paths.cell_root.clone(), hint, cap, minutes: step.max_minutes, tools: step.tools.clone(), services: named, folders, env: whole_env() }
+    // out here more can be read than in the jail of the worker, so what the model may open is decided here as well
+    let a = if !shut.is_empty() {
+        Answer { wrong: .Some("the model was not asked: ${m.name} works in a jail that does not show $shut, or that folder holds secrets of this machine. The owner opens a folder for it in out/config/organism.json: \"sandbox\": {\"readable\": {\"${m.name}\": [\"<folder>\"]}}"), cost: .Some(0.0), person: true }
+    } else {
+        match brain.via {
+            .Claude => call_model(brain, q.hint, q.prompt, q.cwd, q.tools, q.folders, services, q.minutes, q.env)
+            .Codex => ask_codex(brain, q)
+            .Ollama => ask_ollama(brain, q)
+            .OpenAi => ask_service(brain, q)
+            .Nobody => Answer { wrong: .Some(brain.why.clone()), cost: .Some(0.0), away_ms: .Some(CLOSED_MS) }
+        }
+    }
+    let over: Option<str> = .None
+    let spend = Spend { cost_usd: a.cost, tokens: a.tokens, on_plan: a.on_plan }
+    match a.cost {
+        .Some(c) => over = Purse.paid(hold, cap, c)?
+        .None => { Purse.guess(hold)?; spend.counted_usd = cap }
+    }
+    if a.wrong is .Some(why) {
+        if door.refused(why, a.away_ms, ctx.message_key)? is .Some(w) { return Gave { done: nothing_yet(), waits: .Some(w) } }
+        // four more tries would end the same way and cost the same
+        if a.person { let g = person(why); g.spend = spend; return g }
+        return Gave { done: nothing_yet(), spend, over_cap: over, broken: .Some(.Failed { message: why.clone() }) }
+    }
+    door.answered()?
+    let o = Obj.new()
+    o.text("text", a.text)
+    // the model has no hands: the files travel in its answer, and they are written here
+    if folder is .Some(f) {
+        match (try write_answer_files(a.text, f)) {
+            .Ok(files) => o.set("files", texts(files))
+            .Err(t) => return Gave { done: nothing_yet(), spend, over_cap: over, broken: .Some(t) }
+        }
+    }
+    let trust: Option<Trust> = if a.outside { .Some(low("model-read-outside:${m.name}/${step.name}")) } else { .None }
+    Gave { done: Done { output: o.done(), trust }, spend, over_cap: over, model: a.model.clone(), provider: brain.provider(), corrections }
+}
+
+// ── the questions that were answered: examples for code that may take the step over one day (cases.ts) ──
+
+pub fn question_of(ctx: Ctx) -> Obj {
+    let o = Obj.new()
+    o.set("input", ctx.input.clone())
+    o.set("state", ctx.state_value())
+    o.set("trust", ctx.trust.value())
+    o
+}
+
+pub fn keep_case(question: Obj, step: Step, ctx: Ctx, g: Gave) needs { std.sys.Fs, std.sys.Random, stem.Now } fails { Trouble } {
+    if js_len(std.json.encode(question.done())) > 250_000 { return }
+    let now = stem.Now.ms()
+    let c = Obj.new()
+    c.text("at", stem.stamp(now))
+    for i in 0..question.names.len() { c.set(question.names[i], question.values[i].clone()) }
+    c.text("runId", ctx.run_id)
+    c.text("type", ctx.kind)
+    c.set("output", match g.beside.said { .Some(v) => v.clone(), .None => std.json.Value.Null })
+    c.maybe("model", g.model)
+    c.maybe("provider", g.provider)
+    if g.beside.said_usd is .Some(x) { c.set("costUsd", real(x)) }
+    let folder = "${ctx.paths.cell_out}/cases/${step.name}"
+    let time = "$now"
+    save_json("$folder/${"0".repeat(14 - time.len())}$time-${file_name(ctx.run_id, 80)}.json", c.done())?
+    trim_cases(folder, step.cases.to_u64())
+}
+
+priv fn trim_cases(folder: str, newest: u64) needs { std.sys.Fs, stem.Now } {
+    let all = json_files(folder)
+    let from = stem.Now.ms() - 30 * 86_400_000
+    for i in 0..all.len() {
+        let name = all[i][folder.len() + 1..all[i].len()].clone()
+        let at: Option<i64> = if name.len() > 14 { try std.num.parse_i64(name[0..14]) } else { .None }
+        if all.len() - i > newest || (at ?? from) < from { let _ = try std.sys.Fs.remove(all[i]) }
+    }
+}
+
+/// Asked when a worker is opened: one that has stopped running must not keep them for ever.
+pub fn forget_old_cases(cell_out: str) needs { std.sys.Fs, stem.Now } {
+    let .Ok(all) = try std.sys.Fs.list("$cell_out/cases") else { return }
+    for e in all { trim_cases("$cell_out/cases/${e.name}", 1_000_000_000) }
+}
+
+/// A run id as the name of a file: what is not a letter, a digit, `_`, `.` or `-` becomes one `_`.
+pub fn file_name(id: str, most: u64) -> str {
+    let out = ""
+    let gap = false
+    for ch in id.chars() {
+        let c: u32 = ch
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || ch == '_' || ch == '.' || ch == '-'
+        if fine { out.push_byte(c.to_u8()) } else if !gap { out.push("_") }
+        gap = !fine
+    }
+    if out.len() > most { out[out.len() - most..out.len()].clone() } else { out }
+}
+
+/// Why a program did not start, in the words of node when it is not there.
+pub fn no_start(command: str, why: str) -> str { if why == "No such file or directory" { "spawn $command ENOENT" } else { why.clone() } }

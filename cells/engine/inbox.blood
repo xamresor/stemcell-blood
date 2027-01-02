@@ -1,0 +1,140 @@
+/// What waits for a person, and what went wrong and stands (cell/src/projections.ts, diagnostics.ts).
+namespace cells
+
+pub struct Waiting { pub cell: str, pub run_id: str, pub task: str, pub step: str, pub ts: str, pub note: Option<str> }
+
+pub fn Waiting.value(w: Waiting) -> std.json.Value {
+    let o = Obj.new()
+    o.text("cell", w.cell)
+    o.text("runId", w.run_id)
+    o.text("taskKey", w.task)
+    o.text("step", w.step)
+    o.text("ts", w.ts)
+    o.maybe("note", w.note)
+    o.done()
+}
+
+priv struct Seen { priv cell: str, priv run_id: str, priv status: str, priv ts: str, priv step: str, priv key: Option<str>, priv note: Option<str>, priv task: str }
+
+/// The key of a tick, `<type>:<bucket>`, and perhaps the number of the try behind it.
+priv const TICK_KEY: str = r#"^(task\.[\w.-]+):(?:\d{4}-(?:W\d\d|\d\d-\d\d(?:T\d\d(?::(?:\d\d|[QFH]\d{1,2}))?)?)|\d{13})(?::\d+)?$"#
+
+/// The text without `:` and between `least` and `most` digits at its end.
+priv fn without_tail(s: str, least: u64, most: u64) -> str {
+    let .Ok(at) = try s.rfind(":") else { return s.clone() }
+    let n = s.len() - at - 1
+    if n < least || n > most { return s.clone() }
+    for i in at + 1..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return s.clone() } }
+    s[0..at].clone()
+}
+
+/// Every run that asked for a person and that no later good run of the same task has closed, newest first.
+pub fn human_inbox(since: str) -> Vec<Waiting> needs { Diary } fails { sql.Error } {
+    let runs: Vec<Seen> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    for e in Diary.read(Look { since: since.clone() })? {
+        let cell = str_in(e, "cell") ?? ""
+        let id = str_in(e, "runId") ?? ""
+        let ts = str_in(e, "ts") ?? ""
+        let step = str_in(e, "step") ?? ""
+        let k = "$cell $id"
+        let i = match at.lookup(k) {
+            .Some(i) => i
+            .None => { at.insert(k.clone(), runs.len()); runs.push(Seen { cell, run_id: id, status: "ok", ts: ts.clone(), step: step.clone(), key: .None, note: .None, task: "" }); runs.len() - 1 }
+        }
+        runs[i].ts = ts
+        if str_in(e, "key") is .Some(key) { runs[i].key = .Some(key) }
+        let st = str_in(e, "status") ?? "ok"
+        if st == "failed" { runs[i].status = "failed" } else if st == "needs_human" && runs[i].status != "failed" { runs[i].status = "needs_human" }
+        if st != "ok" {
+            runs[i].step = step
+            if str_in(e, "note") is .Some(n) && !n.is_empty() { runs[i].note = .Some(n) }
+        }
+    }
+    let tick: Option<regex.PcreMatcher> = try regex.compile_pcre(TICK_KEY)
+    for i in 0..runs.len() {
+        // the release takes the name of the run only as far as its first space
+        if (try runs[i].run_id.find(" ")) is .Ok(gap) { runs[i].run_id = runs[i].run_id[0..gap].clone() }
+        let id = runs[i].run_id.clone()
+        let first = without_tail(id, 1, 2)
+        let task: Option<str> = .None
+        if id.starts_with("task.") && tick is .Some(m) && m.captures_at(id, 0) is .Some(c) && c[1] is .Some(r) { task = .Some(id[r.lo..r.hi].clone()) }
+        if task.is_none() { task = runs[i].key.clone() }
+        runs[i].task = match task { .Some(t) => t, .None => if first != id && at.contains("${runs[i].cell} $first") { first } else { without_tail(id, 13, 13) } }
+    }
+    let closed: std.Map<str, str> = std.Map.new()
+    for r in runs {
+        if r.status != "ok" { continue }
+        let k = "${r.cell} ${r.task}"
+        if (closed.lookup(k) ?? "") < r.ts { closed.insert(k, r.ts.clone()) }
+    }
+    let items: Vec<Waiting> = []
+    let places: std.Map<str, u64> = std.Map.new()
+    for r in runs {
+        if r.status != "needs_human" { continue }
+        let k = "${r.cell} ${r.task}"
+        if (closed.lookup(k) ?? "") > r.ts { continue }
+        let one = Waiting { cell: r.cell.clone(), run_id: r.run_id.clone(), task: r.task.clone(), step: r.step.clone(), ts: r.ts.clone(), note: r.note.clone() }
+        match places.lookup(k) {
+            .Some(i) => if !(items[i].ts > r.ts) { items[i] = one }
+            .None => { places.insert(k, items.len()); items.push(one) }
+        }
+    }
+    // the order of the release, in which two of the same moment stand the other way round
+    items.reverse()
+    items.sort_by({ a, b => b.ts.cmp(a.ts) })
+    items
+}
+
+pub fn inbox_view(w: World) -> std.json.Value needs { Diary } fails { sql.Error } {
+    let open = human_inbox(w.inbox_since())?
+    let cells: Vec<str> = []
+    for i in open { if !cells.contains(i.cell) { cells.push(i.cell.clone()) } }
+    cells.sort()
+    let o = Obj.new()
+    o.set("open", list(open.map { i => i.value() }))
+    o.set("cells", texts(cells))
+    o.done()
+}
+
+pub fn World.inbox_since(w: World) -> str { stem.stamp(w.now - (w.policy.inbox_days * 86_400_000.0).to_i64()) }
+
+/// The codes that stand: what went wrong, how often, and no later run of the same step has gone well.
+pub fn codes_view(w: World) -> std.json.Value needs { Diary } fails { sql.Error } {
+    let keys: Vec<str> = []
+    let groups: Vec<Vec<std.json.Value>> = []
+    let good: Vec<(str, str, str)> = []
+    for e in Diary.read(Look { raw: true })? {
+        let where_ = "${str_in(e, "cell") ?? ""}|${str_in(e, "step") ?? ""}"
+        if !there(e, "kind") { if went_well(e) { good.push((where_, str_in(e, "runId") ?? "", str_in(e, "ts") ?? "")) }; continue }
+        if str_in(e, "kind") != .Some("dtc") { continue }
+        let k = "$where_|${said(e, "code", "undefined")}|${said(e, "signature", "undefined")}"
+        let at: Option<u64> = .None
+        for i in 0..keys.len() { if keys[i] == k { at = .Some(i) } }
+        match at { .Some(i) => groups[i].push(e.clone()), .None => { keys.push(k); groups.push([e.clone()]) } }
+    }
+    let out: Vec<std.json.Value> = []
+    for g in groups {
+        let evs = g.clone()
+        evs.sort_by({ a, b => (str_in(a, "ts") ?? "").cmp(str_in(b, "ts") ?? "") })
+        let last = evs[evs.len() - 1].clone()
+        let ts = str_in(last, "ts") ?? ""
+        let where_ = "${str_in(last, "cell") ?? ""}|${str_in(last, "step") ?? ""}"
+        let healed = false
+        for ok in good { if ok.0 == where_ && ok.1 != (str_in(last, "runId") ?? "") && ok.2 > ts { healed = true } }
+        if healed { continue }
+        let o = Obj.new()
+        for name in ["code", "cell", "step"] { o.set(name, child(last, name)) }
+        o.text("state", if evs.len().to_f64() >= w.policy.confirm_after { "confirmed" } else { "pending" })
+        o.whole("count", evs.len().to_i64())
+        o.set("firstTs", child(evs[0], "ts"))
+        o.text("lastTs", ts)
+        for name in ["runId", "signature", "freeze"] { if there(last, name) { o.set(name, child(last, name)) } }
+        out.push(o.done())
+    }
+    out.reverse()
+    out.sort_by({ a, b => (str_in(b, "lastTs") ?? "").cmp(str_in(a, "lastTs") ?? "") })
+    let o = Obj.new()
+    o.set("standing", list(out))
+    o.done()
+}

@@ -1,0 +1,37 @@
+/// office: the same facts as the overview, drawn as a small office. Who moves has really done something. The page is fixed, and
+/// what it shows comes from roster.json. As genome/office/steps/*.ts of the release; the page itself is in room.blood.
+namespace cells.office
+
+priv fn roster(view: std.json.Value, now: i64) -> std.json.Value {
+    let t = cells.child(view, "totals")
+    let budget = cells.Obj.new()
+    budget.set("spent", cells.real((cells.num_in(t, "spentUsd") ?? 0.0) + (cells.num_in(t, "assumedUsd") ?? 0.0)))
+    budget.set("limit", cells.real(cells.num_in(t, "limitUsd") ?? 0.0))
+    let all: Vec<std.json.Value> = []
+    for c in cells.list_in(view, "cells") {
+        let o = cells.Obj.new()
+        for n in [("cell", "name"), ("domain", "domain"), ("depth", "backlog"), ("dead", "dead"), ("lastStatus", "lastStatus")] { if cells.there(c, n.1) { o.set(n.0, cells.child(c, n.1)) } }
+        if cells.str_in(c, "lastEventTs") is .Some(ts) { o.set("lastEventAgoMs", if cells.ms_of(ts) is .Some(at) { cells.whole(std.num.max(0, now - at)) } else { .Null }) }
+        o.set("budget", budget.done())
+        all.push(o.done())
+    }
+    let o = cells.Obj.new()
+    o.set("cells", cells.list(all))
+    o.set("openNeedsHuman", cells.real(cells.num_in(t, "waitingForAPerson") ?? 0.0))
+    o.done()
+}
+
+priv fn without_slash(s: str) -> str { if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let view = ctx.gave("look")
+    let page = "${ctx.paths.cell_out}/office.html"
+    let people = "${ctx.paths.cell_out}/roster.json"
+    let back = cells.said(ctx.config, "dashboardUrl", "/cell/dashboard/")
+    let inbox = without_slash(cells.said(ctx.config, "inboxUrl", "/cell/human-inbox/"))
+    cells.write_text(page, ROOM.replace("@@BACK@@", back).replace("@@HOME@@", without_slash(back)).replace("@@INBOX@@", inbox))?
+    cells.write_text(people, cells.pretty(roster(view, stem.Now.ms())))?
+    let o = cells.Obj.new()
+    o.whole("workers", cells.list_in(view, "cells").len().to_i64())
+    cells.Done { output: o.done(), evidence: [page, people] }
+}

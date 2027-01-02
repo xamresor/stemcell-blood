@@ -1,0 +1,12 @@
+{
+  "_comment": "Thresholds live here and not in launch flags: a threshold that dies with the process is a threshold nobody can trust a verdict from (the v1 altitude fix). `null` switches a check OFF, which is different from absent — absent takes the shipped default.",
+  "enabled": true,
+  "stallAfterMinutes": 5,
+  "complexityMax": 3,
+  "codifiabilityMin": 0.8,
+  "_maturation": "How much a step's code has to show beside the model before she calls the step `codable` is the owner's word for each worker: `learned` in the config, 95 percent of the last 50 answers unless somebody says otherwise (stem-cell learned <worker> --goal 100 --sample 50). `onStabilityAlone: true` = announce a step whose answers do not change, though no code was ever compared with them: the weaker signal, and the advisory says so.",
+  "onStabilityAlone": false,
+  "_rewrite": "When the code of a step is due to be written, or written anew (step-smith does it, once it is switched on): after every 20 answers of its model, until the code gives them all, or 5 tries in a row have brought nothing. Both numbers are the owner's word for each worker (stem-cell learned <worker> --every 20 --tries 5). `rewriteUsd`: a try is due after so many dollars as well, if that comes first. `rewriteAt`: a step that was given up is tried once more when the share of the model's answers that its code gives has moved so far, 0.2 = by 20 points, and further than chance alone moves it. `rewriteAt: null` switches it all off.",
+  "rewriteAt": 0.2,
+  "rewriteUsd": 20
+}

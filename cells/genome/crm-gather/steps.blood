@@ -1,0 +1,187 @@
+/// crm-gather: the contact book becomes one state, which crm-view draws. It only reads.
+/// The same rules and words as genome/crm-gather/steps/*.ts of the release.
+namespace cells.crm_gather
+
+/// The same field under another name. A field that is not there stays away.
+priv fn copy(mut o: cells.Obj, name: str, from: std.json.Value, field: str) { if cells.there(from, field) { o.set(name, cells.child(from, field)) } }
+
+/// Two ids are the same when they are the same value: 7 is not "7".
+priv fn same(a: std.json.Value, b: std.json.Value, a_name: str, b_name: str) -> bool {
+    cells.there(a, a_name) == cells.there(b, b_name) && std.json.encode(cells.child(a, a_name)) == std.json.encode(cells.child(b, b_name))
+}
+
+priv struct Cards { all: Vec<std.json.Value>, at: std.Map<str, u64> }
+
+priv fn key_of(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { std.json.encode(x.to_owned()) } else { "undefined" } }
+
+priv fn cards(all: Vec<std.json.Value>) -> Cards {
+    let at: std.Map<str, u64> = std.Map.new()
+    for i in 0..all.len() { at.insert(key_of(all[i], "id"), i) }
+    Cards { all: all.clone(), at }
+}
+
+priv fn Cards.find(c: Cards, v: std.json.Value, field: str) -> Option<std.json.Value> { if (try c.at.get(key_of(v, field))) is .Ok(i) { .Some(c.all[i].clone()) } else { .None } }
+
+/// The name of the person, or the id itself when nobody has it
+priv fn name_person(mut o: cells.Obj, name: str, people: Cards, v: std.json.Value, field: str) {
+    if people.find(v, field) is .Some(p) { o.text(name, "${cells.word(p, "first_name")} ${cells.word(p, "last_name")}") } else { copy(mut o, name, v, field) }
+}
+
+priv fn company_name(firms: Cards, v: std.json.Value, field: str) -> std.json.Value {
+    if !cells.truthy(v, field) { return cells.text("—") }
+    if firms.find(v, field) is .Some(c) { let n = cells.child(c, "name"); if !n.is_null() { return n } }
+    cells.child(v, field)
+}
+
+/// How many whole days ago, and no number for what is no date
+priv fn days_since(v: std.json.Value, field: str, now: i64) -> f64 {
+    if cells.date_ms(cells.word(v, field)) is .Some(ms) { std.i64.div_floor(now - ms, 86_400_000).to_f64() } else { std.f64.NAN }
+}
+
+priv fn vocabulary(config: std.json.Value) -> std.json.Value {
+    let labels = cells.Obj.new()
+    if cells.child(config, "labels") is .Object { keys, values } { for i in 0..keys.len() { if values.get(i).as_str() is .Some(s) { labels.text(keys.get(i), s) } } }
+    let listed = cells.list_in(config, "labels")
+    for i in 0..listed.len() { if listed[i].as_str() is .Some(s) { labels.text("$i", s) } }
+    cells.with(cells.contact_intake.vocabulary(config), "labels", labels.done())
+}
+
+priv fn view(c: std.json.Value, people: Cards, firms: Cards, works: Cards, last: str, cold_from: f64, now: i64) -> std.json.Value {
+    let none = std.json.Value.Null
+    let p = people.find(c, "person_id") ?? none.clone()
+    let a = works.find(c, "assignment_id") ?? none
+    let placed = cells.str_in(c, "stage") == .Some(last.clone())
+    let quiet = if !placed && !cells.truthy(c, "disqualify_reason") && cells.truthy(c, "last_activity_at") { days_since(c, "last_activity_at", now) } else { std.f64.NAN }
+    let late = if cells.truthy(c, "next_action_date") { days_since(c, "next_action_date", now) } else { std.f64.NAN }
+    let o = cells.Obj.new()
+    copy(mut o, "id", c, "id")
+    copy(mut o, "personId", c, "person_id")
+    name_person(mut o, "personName", people, c, "person_id")
+    o.set("currentTitle", or_empty(p, "current_title"))
+    copy(mut o, "assignmentId", c, "assignment_id")
+    if cells.child(a, "ref").is_null() { copy(mut o, "assignmentRef", c, "assignment_id") } else { copy(mut o, "assignmentRef", a, "ref") }
+    o.set("roleTitle", or_empty(a, "role_title"))
+    o.set("clientName", company_name(firms, a, "client_company_id"))
+    copy(mut o, "stage", c, "stage")
+    copy(mut o, "tier", c, "tier")
+    copy(mut o, "role", c, "role_on_mandate")
+    copy(mut o, "nextActionDate", c, "next_action_date")
+    copy(mut o, "lastActivityAt", c, "last_activity_at")
+    copy(mut o, "disqualified", c, "disqualify_reason")
+    o.set("coldDays", if quiet >= cold_from { cells.real(quiet) } else { .Null })
+    o.set("overdueDays", if late > 0.0 { cells.real(late) } else { .Null })
+    o.set("placed", cells.truth(placed))
+    o.done()
+}
+
+priv fn or_empty(v: std.json.Value, name: str) -> std.json.Value { let x = cells.child(v, name); if x.is_null() { cells.text("") } else { x } }
+
+priv fn in_play(v: std.json.Value) -> bool { cells.bool_in(v, "placed") != .Some(true) && !cells.truthy(v, "disqualified") }
+
+priv fn sorted(items: Vec<std.json.Value>, keys: Vec<f64>, down: bool) -> Vec<std.json.Value> { cells.order_of(keys, down).map { i => items[i].clone() } }
+
+pub fn gather(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let declared = cells.said(ctx.config, "dataDir", "data")
+    let book = cells.read_book(if declared.starts_with("/") { declared } else { cells.path_in(ctx.paths.cell_root, declared) })?
+    let now = stem.Now.ms()
+    let horizon = cells.setting(ctx.config, "retentionHorizonDays", 60.0)
+    let words = vocabulary(ctx.config)
+    let stages = cells.strs_in(words, "stages")
+    let people = cards(book.people)
+    let firms = cards(book.companies)
+    let works = cards(book.assignments)
+    let cold_from = cells.setting(ctx.config, "coldDays", 14.0)
+
+    let views = book.candidacies.map { c => view(c, people, firms, works, stages[stages.len() - 1], cold_from, now) }
+    let board: Vec<std.json.Value> = []
+    for s in stages {
+        let b = cells.Obj.new()
+        b.text("stage", s)
+        b.set("items", cells.list(views.filter { v => cells.str_in(v, "stage") == .Some(s.clone()) && !cells.truthy(v, "disqualified") }))
+        board.push(b.done())
+    }
+
+    let follow: Vec<std.json.Value> = []
+    let late: Vec<f64> = []
+    let due: i64 = 0
+    for a in book.activities {
+        if !cells.truthy(a, "follow_up_date") || cells.truthy(a, "done") { continue }
+        let days = days_since(a, "follow_up_date", now)
+        let o = cells.Obj.new()
+        for f in [("activityId", "id"), ("body", "body"), ("type", "type"), ("dueDate", "follow_up_date")] { copy(mut o, f.0, a, f.1) }
+        o.set("overdueDays", cells.real(days))
+        copy(mut o, "parentType", a, "parent_type")
+        copy(mut o, "parentId", a, "parent_id")
+        match cells.str_in(a, "parent_type") ?? "" {
+            "candidacy" => {
+                copy(mut o, "contextName", a, "parent_id")
+                for v in views { if same(v, a, "id", "parent_id") { if !cells.child(v, "personName").is_null() { copy(mut o, "contextName", v, "personName") }; break } }
+            }
+            "person" => name_person(mut o, "contextName", people, a, "parent_id")
+            "assignment" => { let w = works.find(a, "parent_id") ?? std.json.Value.Null; if cells.child(w, "ref").is_null() { copy(mut o, "contextName", a, "parent_id") } else { copy(mut o, "contextName", w, "ref") } }
+            "company" => o.set("contextName", company_name(firms, a, "parent_id"))
+            _ => copy(mut o, "contextName", a, "parent_id")
+        }
+        follow.push(o.done())
+        late.push(days)
+        if days >= 0.0 { due += 1 }
+    }
+
+    let cold = views.filter { v => cells.num_in(v, "coldDays").is_some() }
+    let quiet = cold.map { v => cells.num_in(v, "coldDays") ?? 0.0 }
+
+    let keep: Vec<std.json.Value> = []
+    let left: Vec<f64> = []
+    for p in book.people {
+        let _ = cells.must(p, "gdpr", "delete_after")?
+        let g = cells.child(p, "gdpr")
+        let days = 0.0 - days_since(g, "delete_after", now)
+        if !(cells.truthy(g, "retention_review") || cells.truthy(g, "do_not_contact") || days <= horizon) { continue }
+        let o = cells.Obj.new()
+        copy(mut o, "personId", p, "id")
+        o.text("personName", "${cells.word(p, "first_name")} ${cells.word(p, "last_name")}")
+        for f in [("outcome", "outcome_status"), ("lastContact", "last_contact_date"), ("deleteAfter", "delete_after")] { copy(mut o, f.0, g, f.1) }
+        o.set("daysLeft", cells.real(days))
+        o.set("review", cells.truth(cells.truthy(g, "retention_review")))
+        o.set("doNotContact", cells.truth(cells.truthy(g, "do_not_contact")))
+        keep.push(o.done())
+        left.push(days)
+    }
+
+    let jobs: Vec<std.json.Value> = []
+    for a in book.assignments {
+        let o = cells.Obj.new()
+        copy(mut o, "id", a, "id")
+        copy(mut o, "ref", a, "ref")
+        copy(mut o, "roleTitle", a, "role_title")
+        o.set("clientName", company_name(firms, a, "client_company_id"))
+        for f in [("engagement", "engagement_type"), ("status", "status"), ("probability", "probability"), ("fee", "fee"), ("feeCurrency", "fee_currency")] { copy(mut o, f.0, a, f.1) }
+        let n: i64 = 0
+        for v in views { if same(v, a, "assignmentId", "id") && in_play(v) { n += 1 } }
+        o.whole("active", n)
+        jobs.push(o.done())
+    }
+
+    let n = cells.Obj.new()
+    let playing = views.filter { v => in_play(v) }
+    let placed = views.filter { v => cells.bool_in(v, "placed") == .Some(true) }
+    for x in [("people", book.people.len()), ("companies", book.companies.len()), ("assignments", book.assignments.len()), ("activeCandidacies", playing.len()), ("placed", placed.len())] { n.whole(x.0, x.1.to_i64()) }
+    n.whole("followupsDue", due)
+    n.whole("cold", cold.len().to_i64())
+    n.whole("retention", keep.len().to_i64())
+    let o = cells.Obj.new()
+    o.text("generatedAt", stem.stamp(now))
+    o.set("counts", n.done())
+    o.set("stages", cells.texts(stages))
+    o.set("vocabulary", words)
+    o.set("candidacies", cells.list(views))
+    o.set("board", cells.list(board))
+    o.set("followups", cells.list(sorted(follow, late, true)))
+    o.set("cold", cells.list(sorted(cold, quiet, true)))
+    o.set("retention", cells.list(sorted(keep, left, false)))
+    o.set("assignments", cells.list(jobs))
+    o.set("people", cells.list(book.people))
+    o.set("companies", cells.list(book.companies))
+    o.set("activities", cells.list(book.activities))
+    cells.Done { output: o.done() }
+}

@@ -1,0 +1,348 @@
+/// One worker and its queue (cell/src/runtime.ts): take a message, run the steps, keep the record, announce, settle.
+namespace cells
+
+/// A run asked for by a page, not by the wire: its message is settled at once and never comes again.
+pub const SELF_TYPE: str = "serve.self"
+
+/// How long a message that met a limit waits before it is offered again.
+priv const DEFER_MS: i64 = 60_000
+
+/// How many messages one pass of the queue may put back.
+priv const MAX_PUT_BACK: i64 = 100
+
+pub struct Cell {
+    pub m: Manifest,
+    pub config: std.json.Value,
+    pub paths: Paths,
+    pub enabled: bool,
+    pub carries: bool,
+    pub registry: Vec<Listener>,
+    pub bus: stem.Spool,
+    pub around: Around,
+}
+
+pub struct Receipt {
+    pub run_id: str,
+    /// ok, failed, needs_human, or refused: asked for something it will not do right now
+    pub status: str,
+    pub cost_usd: f64,
+    /// back in the queue, no attempt used
+    pub deferred: bool,
+    pub error: Option<str>,
+}
+
+/// Reads the manifest and the settings. A worker that is switched on and has no yes for what it does outside is not opened.
+pub fn open_cell(p: Place, name: str, root: str, registry: Vec<Listener>, bus: stem.Spool, has_model: bool, declared: Vec<str>) -> Cell needs { std.sys.Fs, std.sys.Env, std.sys.Process, stem.Now } fails { Wrong } {
+    let m = load_manifest("$root/cell.toml")?
+    let config = load_config(p, root, m.name)?
+    let enabled = bool_in(config, "enabled") != .Some(false)
+    if enabled {
+        if !m.lacks.is_empty() { fail Wrong { message: "${m.name}: this program cannot run it yet — ${std.text.join(m.lacks, ", ")}" } }
+        if exists("${p.out()}/learned/${m.name}") { fail Wrong { message: "${m.name}: this machine has learned code for it, and this program cannot run that yet — leave it to the release" } }
+        let granted = load_grants(p)?
+        let wants: Vec<str> = []
+        for e in m.effects { if !granted.contains(e) { wants.push("${str_in(m.ask, e) ?? effect_means(e)} ($e)") } }
+        if !wants.is_empty() { fail Wrong { message: "${m.name} waits for your yes: it wants to ${std.text.join(wants, ", and to ")}. Say yes with: stem-cell on ${m.name}" } }
+        if m.needs_.contains("model") && !has_model { fail Wrong { message: "${m.name}: this medium provides no model (declared in needs)" } }
+    }
+    // one that is switched off runs nothing, so it needs no jail either
+    let around = if enabled { around_for(p, m, declared)? } else { Around { jail: .None, env: [] } }
+    let out = "${p.out()}/cells/${m.name}"
+    try { std.sys.Fs.make_dir_all(out)? } catch { std.sys.IoError { kind, path } => fail Wrong { message: "$path: $kind" } }
+    forget_old_cases(out)
+    let carries = m.carries && load_carriers(p)?.contains(m.name)
+    let paths = Paths { cell_root: root.clone(), cell_out: out, cell_runs: "${p.instance}/runs/${m.name}", instance: p.instance.clone(), release: p.root.clone() }
+    Cell { m, config, paths, enabled, carries, registry: registry.clone(), bus, around }
+}
+
+/// Works the queue. `max` counts the work that was done; a message put back for later is no work.
+pub fn Cell.pump(c: Cell, max: i64) -> Vec<Receipt>
+    needs { sql.Db, Purse, Diary, Kept, Lease, stem.Journal, stem.Now, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, Web, Keys } fails { sql.Error, std.json.Bad, Trouble }
+{
+    let out: Vec<Receipt> = []
+    let done: i64 = 0
+    while done < max && out.len().to_i64() - done < MAX_PUT_BACK {
+        let .Some(got) = c.bus.claim_next(c.m.name, .None)? else { break }
+        Lease.take(Holding { seq: got.seq, attempts: got.attempts, since: stem.Now.ms() })
+        let r = c.deliver(read_envelope(got.body)?, got)?
+        Lease.leave()
+        if !r.deferred { done += 1 }
+        out.push(r)
+    }
+    out
+}
+
+priv fn refusal(run_id: str, why: str, deferred: bool) -> Receipt needs { std.sys.Env } {
+    Receipt { run_id: run_id.clone(), status: "refused", cost_usd: 0.0, deferred, error: .Some(hide(why)) }
+}
+
+/// The length of the period that a tick stands for.
+priv fn period_ms(period: str) -> i64 {
+    let minute: i64 = 60_000
+    match period { "minute" => minute, "five" => 5 * minute, "quarter" => 15 * minute, "half" => 30 * minute, "hour" => 60 * minute, "day" => 1440 * minute, "week" => 10_080 * minute, _ => 0 }
+}
+
+/// A tick of a clock whose time is over: the next one has come or comes soon.
+pub fn is_past_tick(e: Envelope, now: i64) -> bool {
+    let length = period_ms(str_in(e.payload, "period") ?? "")
+    if (e.source != "pulse" && e.source != "schedule") || str_in(e.payload, "bucket").is_none() || length == 0 { return false }
+    match e.sent_ms { .Some(at) => now - at >= length, .None => false }
+}
+
+/// Not now, and that is no failure: back into the queue, no attempt used.
+priv fn Cell.postpone(c: Cell, e: Envelope, run_id: str, why: str, got: stem.Claimed, until_ms: i64) -> Receipt needs { sql.Db, stem.Now, std.sys.Env, std.sys.Fs } fails { sql.Error } {
+    let now = stem.Now.ms()
+    if e.kind == SELF_TYPE || is_past_tick(e, now) {
+        let _ = c.bus.complete(got.seq, got.attempts)?
+        return refusal(run_id, why, false)
+    }
+    let _ = c.bus.put_off(got.seq, got.attempts, std.num.max(DEFER_MS, until_ms - now))?
+    c.ring()
+    refusal(run_id, why, true)
+}
+
+/// Why this worker will run nothing right now, if there is a reason.
+priv fn Cell.not_now(c: Cell) -> Option<str> needs { Diary, stem.Now } fails { sql.Error } {
+    if !c.enabled { return .Some("${c.m.name} is disabled in this deployment") }
+    let .Some(most) = c.m.runs_per_hour else { return .None }
+    if Diary.runs_since(c.m.name, stem.stamp(stem.Now.ms() - 3_600_000), most)? >= most { .Some("max_runs_per_hour reached ($most) — anabiosis, not overdraft") } else { .None }
+}
+
+priv fn Cell.note_money(c: Cell, status: str, words: str, needs_usd: Option<f64>) needs { stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    let l = Obj.new()
+    l.text("runId", "money:${c.m.name}:${stem.Now.ms()}")
+    l.text("cell", c.m.name)
+    l.text("step", "money")
+    l.text("executor", "code")
+    l.whole("ms", 0)
+    l.text("outputHash", "")
+    l.text("status", status)
+    l.text("note", words)
+    if needs_usd is .Some(n) { l.set("needsUsd", real(n)) }
+    tell(l)?
+}
+
+/// Did this very run stop already because there was no money, or no model, and is that still so? Then its first steps are
+/// not run again every minute for nothing. A message that was not tried yet is let through: it may not need the model.
+priv fn Cell.still_waits(c: Cell, run_id: str) -> Option<Waits> needs { std.sys.Fs, Purse, Diary, stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    let .Some(cap) = c.m.cap_usd else { return .None }
+    let w: Option<Waits> = .None
+    let line = Diary.last(c.m.name, "money")?
+    if str_in(line, "status") == .Some("needs_human") {
+        let sum = std.num.min(num_in(line, "needsUsd") ?? cap, cap)
+        match Purse.why_not(sum)? { .Some(why) => w = .Some(Waits { why: "budget refused ${usd(sum)}: $why" }), .None => c.note_money("ok", "there is money again", .None)? }
+    }
+    if w.is_none() { w = door_of(find_model(c.paths.instance, c.m.name), c.config).shut()? }
+    if w.is_some() && Diary.has_run(c.m.name, run_id)? { w } else { .None }
+}
+
+/// Wakes whoever sleeps beside the queue. The message is safe already, so a broken bell is no trouble.
+pub fn Cell.ring(c: Cell) needs { std.sys.Fs } { let _ = try std.sys.Fs.set_times("${c.paths.instance}/out/bus.sqlite.bell", .Now, .Now) }
+
+priv fn Cell.note(c: Cell, run_id: str, step: str, status: str, words: str) needs { stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    let l = Obj.new()
+    l.text("runId", run_id)
+    l.text("cell", c.m.name)
+    l.text("step", step)
+    l.text("executor", "code")
+    l.whole("ms", 0)
+    l.text("outputHash", "")
+    l.text("status", status)
+    l.text("note", words)
+    tell(l)?
+}
+
+pub fn Cell.deliver(c: Cell, e: Envelope, got: stem.Claimed) -> Receipt
+    needs { sql.Db, Purse, Diary, Kept, stem.Journal, stem.Now, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, Web, Keys } fails { sql.Error, Trouble }
+{
+    let name = c.m.name
+    if e.kind != SELF_TYPE && !c.m.consumes.contains(e.kind) {
+        let _ = c.bus.fail_one(got.seq, got.attempts)?
+        c.ring()
+        return refusal(e.key, "$name does not consume ${e.kind}", false)
+    }
+    if c.not_now()? is .Some(why) { return c.postpone(e, e.key, why, got, 0)? }
+
+    let run_id = if got.attempts > 0 { "${e.key}:${got.attempts}" } else { e.key.clone() }
+    let ctx = Ctx {
+        run_id: run_id.clone(), message_key: e.key.clone(), cell: name.clone(), workflow: c.m.workflow.clone(), kind: e.kind.clone(), trace: e.trace.clone(), source: e.source.clone(), cause: e.run.clone(),
+        input: e.payload.clone(), state: [], config: c.config.clone(), paths: c.paths.clone(), trust: e.trust.clone(), spent: 0.0, counted: 0.0,
+    }
+    // only a worker that asks a model or acts outside loses something by starting again
+    let way: Option<Way> = .None
+    if e.kind != SELF_TYPE && (c.m.asks_model || c.m.acts) {
+        let words = match read_corrections(c.paths.instance, c.m.name) { .Ok(l) => l, .Err(_) => [] }
+        let w = start_way(c.m, c.paths.cell_root, ctx, words)?
+        run_id = w.run_id.clone()
+        ctx.run_id = run_id.clone()
+        way = .Some(w)
+    }
+    if c.still_waits(run_id)? is .Some(w) { return c.postpone(e, run_id, w.why, got, w.until_ms)? }
+    let began = stem.Now.ms()
+    let out = run_steps(c.bus, c.m, mut ctx, way, got, c.around)?
+    if out.lost {
+        let why = "the lease expired while this run was working, and another copy owns the message now — it stopped before it paid or did anything outside"
+        c.note(run_id, "claim", "ok", why)?
+        return refusal(run_id, why, false)
+    }
+    if out.waits is .Some(w) {
+        if w.needs_usd is .Some(n) && str_in(Diary.last(name, "money")?, "status") != .Some("needs_human") { c.note_money("needs_human", "${w.why} — work waits in the queue until there is money for it", .Some(n))? }
+        return c.postpone(e, run_id, w.why, got, w.until_ms)?
+    }
+
+    let wants: Vec<Want> = []
+    if out.status == "ok" {
+        match (try c.emissions(out, ctx)) {
+            .Ok(w) => wants = w
+            .Err(x) => {
+                out.status = "failed"
+                out.error = .Some(x.message.clone())
+                c.note(run_id, "emit", "failed", cut(x.message, 200))?
+            }
+        }
+    }
+    if out.error is .Some(x) { out.error = .Some(hide(x)) }
+
+    let trust = if c.carries { ctx.trust.clone() } else { worst(ctx.trust, low("not-carried:$name")) }
+    let ms = stem.Now.ms() - began
+    c.record(e, ctx, out, trust, ms)?
+
+    // the message may have gone to another copy while this one worked; then the result is nobody's
+    let bad = out.status == "failed" && e.kind != SELF_TYPE
+    if bad && way is .Some(w) { if c.bus.renew(got.seq, got.attempts)? { w.failed(c.m, e.kind)? } }
+    let mine = if bad { c.bus.fail_one(got.seq, got.attempts)? != .Stale } else { c.bus.renew(got.seq, got.attempts)? }
+    if bad { c.ring() }
+    if !mine {
+        c.note(run_id, "claim", "ok", "lease expired while working — another copy owns ${got.seq} now, so this result is not announced")?
+        wants = []
+    }
+    for w in wants { c.send(e, run_id, w, out, trust)? }
+    if e.kind != SELF_TYPE { c.tell_run_ended(e, run_id, out, ms, wants)? }
+    // announced first and settled then: a crash between the two sends again, and the key of the message stops the second copy
+    if mine && !bad {
+        let _ = c.bus.complete(got.seq, got.attempts)?
+        if way.is_some() { Kept.forget(name, e.key)? }
+    }
+    Receipt { run_id, status: out.status.clone(), cost_usd: out.spend.cost_usd ?? 0.0, deferred: false, error: out.error.clone() }
+}
+
+/// A message that a step wants to send.
+pub struct Want { pub kind: str, pub payload: std.json.Value, pub key: Option<str>, pub after_ms: f64, pub trace: Option<str>, pub evidence: Option<Vec<str>> }
+
+priv fn want_of(v: std.json.Value) -> Want {
+    let files: Option<Vec<str>> = .None
+    if there(v, "evidence") { files = .Some(list_in(v, "evidence").map { e => said(e, "ref", "") }) }
+    let payload = child(v, "payload")
+    Want { kind: said(v, "type", "undefined"), payload: if payload.is_null() { Obj.new().done() } else { payload }, key: str_in(v, "idempotency_key"), after_ms: num_in(v, "after_ms") ?? 0.0, trace: str_in(v, "trace"), evidence: files }
+}
+
+/// What goes on the wire after a good run. A type that the manifest does not declare stops everything.
+priv fn Cell.emissions(c: Cell, out: Outcome, ctx: Ctx) -> Vec<Want> fails { Wrong } {
+    if c.m.produces.is_empty() || out.steps.is_empty() { return [] }
+    let last = out.steps[out.steps.len() - 1]
+    if last.status == "skipped" { return [] }
+    let output = ctx.gave(last.name)
+    let asked: Vec<std.json.Value> = []
+    if output.get_view("emit") is .Some(x) {
+        if x.is_array() { asked = list_in(output, "emit") } else if !x.is_null() { asked.push(x.to_owned()) }
+    } else if c.m.produces.len() == 1 {
+        let o = Obj.new()
+        o.text("type", c.m.produces[0])
+        let wrapped = Obj.new()
+        wrapped.set("output", output.clone())
+        o.set("payload", if output is .Object { .. } | .List { .. } { output.clone() } else { wrapped.done() })
+        asked.push(o.done())
+    }
+    for v in asked {
+        let w = want_of(v)
+        if !c.m.produces.contains(w.kind) { fail Wrong { message: "${c.m.name}: step emitted \"${w.kind}\", which is not in produces[] — declare it or do not send it" } }
+        let wait = child(v, "after_ms")
+        if there(v, "after_ms") && !((wait.as_f64() ?? -1.0) >= 0.0) { fail Wrong { message: "${c.m.name}: \"${w.kind}\" should wait ${std.json.encode(wait)}, and after_ms is a number of milliseconds" } }
+        let hears = listeners(c.registry, w.kind)
+        if w.after_ms == 0.0 && hears.len() == 1 && hears[0] == c.m.name { fail Wrong { message: "${c.m.name} sends \"${w.kind}\" to nobody but itself, and that arrives only with after_ms" } }
+    }
+    asked.map { v => want_of(v) }
+}
+
+pub fn listeners(all: Vec<Listener>, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in all { if l.consumes.contains(kind) { out.push(l.name.clone()) } }
+    out
+}
+
+/// To everybody who listens to the type, and into the list of what this worker has sent. Nobody is named by the sender.
+priv fn Cell.send(c: Cell, cause: Envelope, run_id: str, w: Want, out: Outcome, trust: Trust) needs { sql.Db, Diary, stem.Now, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let own = (w.key ?? "").trim().clone()
+    let key = if own.is_empty() { "${cause.key}→${w.kind}" } else { own }
+    let trace = cause.trace.clone()
+    if w.trace is .Some(t) { if Diary.had_part(c.m.name, t)? { trace = t.clone() } }
+    let files = match w.evidence { .Some(f) => f.clone(), .None => out.evidence.clone() }
+    let body = seal(Letter { kind: w.kind.clone(), payload: w.payload.clone(), source: c.m.name.clone(), key: key.clone(), trace: .Some(trace), run: .Some(run_id.clone()), trust: .Some(trust.clone()), done: true, evidence: files }, stem.Now.ms())
+    let wire = stem.Wire { idem_key: key, kind: w.kind.clone(), body }
+    let after = if w.after_ms > 0.0 { std.num.max(1000, w.after_ms.to_i64()) } else { 0 }
+    for to in listeners(c.registry, w.kind) { if to != c.m.name || after > 0 { if c.bus.enqueue(to, wire, after)? { c.ring() } } }
+    c.bus.record_output(c.m.name, wire)?
+}
+
+priv fn Cell.tell_run_ended(c: Cell, e: Envelope, run_id: str, out: Outcome, ms: i64, sent: Vec<Want>) needs { stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    let spend = Obj.new()
+    out.spend.write(mut spend)
+    let l = Obj.new()
+    l.text("kind", "run")
+    l.text("step", "run")
+    l.text("executor", "code")
+    l.text("outputHash", "")
+    l.text("status", "ok")
+    l.text("cell", c.m.name)
+    l.text("runId", run_id)
+    l.text("type", e.kind)
+    l.text("outcome", out.status)
+    l.whole("ms", ms)
+    l.set("spend", spend.done())
+    l.text("trace", e.trace)
+    l.text("source", e.source)
+    l.maybe("cause", e.run)
+    l.set("emitted", texts(sent.map { w => w.kind.clone() }))
+    if out.error is .Some(x) { l.text("note", cut(x, 200)) }
+    tell(l)?
+}
+
+priv fn slug(s: str) -> str {
+    let out = ""
+    for ch in std.text.lower(s).chars() {
+        let c: u32 = ch
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_byte(c.to_u8()) } else if !out.ends_with("-") { out.push("-") }
+    }
+    let from: u64 = if out.starts_with("-") { 1 } else { 0 }
+    let to: u64 = if out.len() > from && out.ends_with("-") { out.len() - 1 } else { out.len() }
+    cut(out[from..to].clone(), 40)
+}
+
+/// The record of the run, a page of text for a person: runs/<worker>/<day>-<worker>-<task>-<mark>.md
+priv fn Cell.record(c: Cell, e: Envelope, ctx: Ctx, out: Outcome, trust: Trust, ms: i64) needs { std.sys.Fs, stem.Now } fails { Trouble } {
+    let at = stem.stamp(stem.Now.ms())
+    let task = if there(e.payload, "task") { shown(child(e.payload, "task")) } else { e.key.clone() }
+    let name = "${at[0..10]}-${slug(c.m.name)}-${slug(task)}-${sha(ctx.run_id)[0..8]}"
+    let l: Vec<str> = ["---", "run: ${quoted(name)}", "cell: ${quoted(c.m.name)}", "task: ${quoted(task)}"]
+    if c.m.workflow is .Some(w) { l.push("workflow: ${quoted(w)}") }
+    l.push("outcome: ${out.status}")
+    l.push("mapping_source: \"deterministic\"")
+    l.push("mistakes: []")
+    l.push("corrections: [${std.text.join(out.corrections.map { c => quoted(c) }, ", ")}]")
+    l.push("cost_usd: ${js_number(out.spend.cost_usd ?? 0.0)}")
+    if out.spend.counted_usd != 0.0 { l.push("counted_usd: ${js_number(out.spend.counted_usd)}") }
+    if out.spend.on_plan { l.push("on_plan: true") }
+    l.push("duration_ms: $ms")
+    l.push("ts: ${quoted(at)}")
+    l.push("---")
+    l.push("")
+    l.push("# ${c.m.name} · ${e.kind}")
+    l.push("")
+    l.push("steps: ${std.text.join(out.steps.map { s => "${s.name}(${s.executor}/${s.status})" }, " → ")}")
+    l.push("trust: ${trust.level}${if trust.reasons.is_empty() { "" } else { " (${std.text.join(trust.reasons, ", ")})" }}")
+    if !out.evidence.is_empty() { l.push(""); l.push("evidence:"); for f in out.evidence { l.push("- $f") } }
+    if out.error is .Some(x) { l.push(""); l.push("error: $x") }
+    write_text("${c.paths.cell_runs}/$name.md", "${std.text.join(l, "\n").trim_end()}\n")?
+}
+
+priv fn quoted(s: str) -> str { std.json.encode(text(s)) }

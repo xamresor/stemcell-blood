@@ -1,0 +1,306 @@
+/// The views `organism` and `cell`: every worker that is on here with what it owes, and one of them from close by
+/// (cell/src/observe.ts, chains.ts, schedule.ts).
+namespace cells
+
+/// The lines of the shipped table and, in the same shape, the own workers of this machine.
+pub fn all_entries(p: Place) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Wrong } {
+    let table = "${p.root}/registry/cells.toml"
+    let out = if exists(table) { list_in(load_toml(table)?, "cell") } else { [] }
+    for c in found_cells(p) {
+        if !c.own { continue }
+        let .Ok(m) = try load_toml("${c.root}/cell.toml") else { continue }
+        if str_in(m, "name") != .Some(c.name.clone()) { continue }
+        let o = Obj.new()
+        o.set("name", child(m, "name"))
+        o.set("domain", child(m, "domain"))
+        if yes_in(m, "workflow") { o.set("workflow", child(m, "workflow")) }
+        for name in ["consumes", "produces"] { o.set(name, list(list_in(m, name))) }
+        if yes_in(m, "cell_version") { o.set("cell_version", child(m, "cell_version")) }
+        if there(m, "max_runs_per_hour") { o.set("max_runs_per_hour", child(m, "max_runs_per_hour")) }
+        o.set("steps", list(list_in(m, "steps").map { s => name_and_executor(s) }))
+        let ui = child(m, "ui")
+        if yes_in(m, "ui") {
+            let u = Obj.new()
+            u.set("tab", child(ui, "tab"))
+            for name in ["group", "icon"] { if yes_in(ui, name) { u.set(name, child(ui, name)) } }
+            if there(ui, "order") { u.set("order", child(ui, "order")) }
+            o.set("ui", u.done())
+        }
+        out.push(o.done())
+    }
+    out
+}
+
+priv fn name_and_executor(s: std.json.Value) -> std.json.Value {
+    let o = Obj.new()
+    o.set("name", child(s, "name"))
+    o.set("executor", child(s, "executor"))
+    o.done()
+}
+
+/// Is this worker switched on here? One that is not on the disk has nothing that could switch it off.
+pub fn runs_here(p: Place, name: str) -> bool needs { std.sys.Fs } fails { Wrong } {
+    let root = p.cell_root(name)
+    if !exists(root) { return true }
+    bool_in(load_config(p, root, name)?, "enabled") != .Some(false)
+}
+
+pub fn strs_eq(a: str, v: std.json.Value, name: str) -> bool { str_in(v, name) == .Some(a.clone()) }
+
+pub fn runs_in_last_hour(cell: str, now: i64) -> i64 needs { Diary } fails { sql.Error } {
+    let seen: std.Set<str> = std.Set.new()
+    for e in Diary.read(Look { cell: cell.clone(), since: stem.stamp(now - 3_600_000) })? {
+        let step = str_in(e, "step") ?? ""
+        if step != "view" && step != "money" && step != "measure" { let _ = seen.insert(str_in(e, "runId") ?? "") }
+    }
+    seen.len().to_i64()
+}
+
+pub fn summary_of(w: World, bus: stem.Spool, entry: std.json.Value, waiting: Vec<Waiting>) -> std.json.Value
+    needs { sql.Db, Diary, std.sys.Fs, std.sys.Env, stem.Now } fails { Trouble, sql.Error }
+{
+    let name = str_in(entry, "name") ?? ""
+    let o = Obj.new()
+    o.text("name", name)
+    o.set("domain", child(entry, "domain"))
+    if yes_in(entry, "workflow") { o.set("workflow", child(entry, "workflow")) }
+    if there(entry, "cell_version") { o.set("version", child(entry, "cell_version")) }
+    o.set("consumes", child(entry, "consumes"))
+    o.set("produces", child(entry, "produces"))
+    o.whole("backlog", bus.depth(name)?)
+    o.whole("dead", bus.dead_count(name)?)
+    if bus.untaken(name)? is .Some(u) {
+        let t = Obj.new()
+        t.text("type", u.kind)
+        t.text("key", u.idem_key)
+        t.whole("ms", w.now - u.since_ms)
+        o.set("untaken", t.done())
+    }
+    o.whole("runsLastHour", runs_in_last_hour(name, w.now)?)
+    if there(entry, "max_runs_per_hour") { o.set("maxRunsPerHour", child(entry, "max_runs_per_hour")) }
+    let last = Diary.read(Look { cell: name.clone(), most: 1 })?
+    if !last.is_empty() {
+        o.set("lastEventTs", child(last[0], "ts"))
+        if there(last[0], "status") { o.set("lastStatus", child(last[0], "status")) }
+    }
+    let many: i64 = 0
+    for i in waiting { if i.cell == name { many += 1 } }
+    o.whole("waitingForAPerson", many)
+    if there(entry, "steps") {
+        let steps = list_in(entry, "steps")
+        o.whole("complexity", steps.len().to_i64())
+        let rows: Vec<std.json.Value> = []
+        for s in steps {
+            let step = str_in(s, "name") ?? ""
+            let who = str_in(s, "executor") ?? ""
+            let r = Obj.new()
+            r.text("step", step)
+            r.text("executor", who)
+            if measured_stability(name, step, w.policy.window, w.policy.min_runs)? is .Some(x) { r.set("measured", real(x)) }
+            if who == "ai" || who == "shadow" {
+                let code = standing_of(w, name, step)?
+                beside_the_model(w, name, step, code, mut r)?
+                if code is .Some(c) { r.set("code", c.clone()) }
+            }
+            rows.push(r.done())
+        }
+        o.set("stability", list(rows))
+    }
+    if there(entry, "ui") { o.set("ui", child(entry, "ui")) }
+    o.done()
+}
+
+// ── chains: workers that do one thing together, in the order their messages go ──
+
+priv fn feeds(a: std.json.Value, b: std.json.Value) -> bool {
+    if str_in(a, "name") == str_in(b, "name") { return false }
+    let takes = strs_in(b, "consumes")
+    for t in strs_in(a, "produces") { if takes.contains(t) { return true } }
+    false
+}
+
+priv fn in_order(cells: Vec<std.json.Value>) -> Vec<str> {
+    let named = cells.clone()
+    named.sort_by({ a, b => (str_in(a, "name") ?? "").cmp(str_in(b, "name") ?? "") })
+    let left: Vec<std.json.Value> = []
+    let alone: Vec<str> = []
+    for c in named {
+        let tied = false
+        for o in named { if feeds(o, c) || feeds(c, o) { tied = true } }
+        if tied { left.push(c.clone()) } else { alone.push(str_in(c, "name") ?? "") }
+    }
+    let linked = left.clone()
+    let row: Vec<std.json.Value> = []
+    while !left.is_empty() {
+        let next: Option<u64> = .None
+        for i in 0..left.len() {
+            if next.is_some() { break }
+            let fed = false
+            for o in left { if feeds(o, left[i]) { fed = true } }
+            if !fed { next = .Some(i) }
+        }
+        // a ring: go on from where the messages have come, and before that begin with the one that gives more than it takes
+        for i in 0..left.len() {
+            if next.is_some() { break }
+            for o in row { if feeds(o, left[i]) { next = .Some(i) } }
+        }
+        if next.is_none() {
+            let best: u64 = 0
+            for i in 1..left.len() { if pull(linked, left[i]) < pull(linked, left[best]) { best = i } }
+            next = .Some(best)
+        }
+        let at = next ?? 0
+        row.push(left[at].clone())
+        let _ = try left.remove(at)
+    }
+    let out = row.map { c => str_in(c, "name") ?? "" }
+    for a in alone { out.push(a.clone()) }
+    out
+}
+
+priv fn pull(all: Vec<std.json.Value>, c: std.json.Value) -> i64 {
+    let n: i64 = 0
+    for o in all { if feeds(o, c) { n += 1 }; if feeds(c, o) { n -= 1 } }
+    n
+}
+
+pub fn chains_of(cells: Vec<std.json.Value>) -> std.json.Value {
+    let names: Vec<str> = []
+    for c in cells { if str_in(c, "workflow") is .Some(x) && !names.contains(x) { names.push(x) } }
+    names.sort()
+    let out: Vec<std.json.Value> = []
+    for n in names {
+        let of: Vec<std.json.Value> = []
+        for c in cells { if str_in(c, "workflow") == .Some(n.clone()) { of.push(c.clone()) } }
+        if of.len() < 2 { continue }
+        let o = Obj.new()
+        o.text("name", n)
+        o.set("cells", texts(in_order(of)))
+        out.push(o.done())
+    }
+    list(out)
+}
+
+// ── what the clock announces ──
+
+/// The types of the schedule, this machine's own list before the shipped one. An entry that cannot be meant is left out.
+pub fn scheduled_types(p: Place) -> Vec<str> needs { std.sys.Fs } fails { Wrong } {
+    let entries: Vec<std.json.Value> = []
+    for path in ["${p.root}/config/schedule.json", "${p.out()}/config/schedule.json"] { let v = load(path)?; if there(v, "entries") { entries = list_in(v, "entries") } }
+    let out: Vec<str> = []
+    for e in entries {
+        let emit = str_in(e, "emit") ?? ""
+        let every = str_in(e, "every") ?? ""
+        let long = every == "day" || every == "week"
+        let short = every == "minute" || every == "five" || every == "quarter" || every == "half" || every == "hour"
+        if emit.is_empty() || !(long || short) { continue }
+        if there(e, "atHour") && (!is_hour(e, "atHour", 23.0) || !long) { continue }
+        if there(e, "fromHour") != there(e, "toHour") { continue }
+        if there(e, "fromHour") && (!is_hour(e, "fromHour", 24.0) || !is_hour(e, "toHour", 24.0) || !short) { continue }
+        if there(e, "tz") { let zone: Option<time.TimeZone> = try time.load_system(str_in(e, "tz") ?? ""); if zone.is_none() { continue } }
+        if !out.contains(emit) { out.push(emit) }
+    }
+    out.sort()
+    out
+}
+
+priv fn is_hour(e: std.json.Value, name: str, most: f64) -> bool { let n = num_in(e, name) ?? -1.0; n == n.floor() && n >= 0.0 && n <= most }
+
+// ── the two views ──
+
+pub fn world_of(ctx: Ctx, now: i64) -> World needs { std.sys.Fs } {
+    let place = Place { root: ctx.paths.release.clone(), instance: ctx.paths.instance.clone() }
+    let q = "${place.out()}/quarantine.json"
+    let held = Obj.new()
+    if exists(q) { held.set("all", read_json(q) ?? std.json.Value.Null) }
+    World { policy: load_policy(place), now, quarantine: list_in(held.done(), "all"), place }
+}
+
+priv fn wrong(e: Wrong) -> Trouble { .Failed { message: e.message.clone() } }
+
+pub fn organism_view(w: World, bus: stem.Spool) -> std.json.Value
+    needs { sql.Db, Purse, Diary, std.sys.Fs, std.sys.Env, stem.Now } fails { Trouble, sql.Error }
+{
+    let waiting = human_inbox(w.inbox_since())?
+    let all = try { all_entries(w.place)? } catch { e => fail wrong(e) }
+    let cells: Vec<std.json.Value> = []
+    let backlog = 0.0f64
+    let dead = 0.0f64
+    for e in all {
+        if !(try { runs_here(w.place, str_in(e, "name") ?? "")? } catch { x => fail wrong(x) }) { continue }
+        let s = summary_of(w, bus, e, waiting)?
+        backlog += num_in(s, "backlog") ?? 0.0
+        dead += num_in(s, "dead") ?? 0.0
+        cells.push(s)
+    }
+    let money = Purse.totals()?
+    let t = Obj.new()
+    t.whole("cells", cells.len().to_i64())
+    t.whole("disabled", (all.len() - cells.len()).to_i64())
+    t.set("backlog", real(backlog))
+    t.set("dead", real(dead))
+    t.whole("waitingForAPerson", waiting.len().to_i64())
+    t.set("spentUsd", real(money.spent))
+    if money.assumed != 0.0 { t.set("assumedUsd", real(money.assumed)) }
+    t.set("limitUsd", real(money.limit))
+    if money.day is .Some(d) { t.set("dayLimitUsd", real(d)) }
+    let o = Obj.new()
+    o.set("cells", list(cells))
+    o.set("chains", chains_of(cells))
+    o.set("scheduled", texts(try { scheduled_types(w.place)? } catch { e => fail wrong(e) }))
+    o.set("totals", t.done())
+    o.done()
+}
+
+/// One worker by its name. A name that nobody has is no failure: a page is asked about typing errors too.
+pub fn cell_view(w: World, bus: stem.Spool, name: str) -> std.json.Value
+    needs { sql.Db, Diary, std.sys.Fs, std.sys.Env, stem.Now } fails { Trouble, sql.Error }
+{
+    let entry = std.json.Value.Null
+    for e in (try { all_entries(w.place)? } catch { x => fail wrong(x) }) { if entry.is_null() && str_in(e, "name") == .Some(name.clone()) { entry = e.clone() } }
+    let events = Diary.read(Look { cell: name.clone(), most: 20 })?
+    let waiting: Vec<Waiting> = []
+    for i in human_inbox(w.inbox_since())? { if i.cell == name { waiting.push(Waiting { cell: i.cell.clone(), run_id: i.run_id.clone(), task: i.task.clone(), step: i.step.clone(), ts: i.ts.clone(), note: i.note.clone() }) } }
+    // the page must open on a broken deployment too: that is where a person goes to see why
+    let on = runs_here(w.place, name) ?? false
+    let made_of = if name.is_empty() { std.json.Value.Null } else { try { anatomy_of(w.place, name, on)? } catch { e => fail wrong(e) } }
+    let runs: Vec<std.json.Value> = if name.is_empty() { [] } else { run_summaries("${w.place.instance}/runs/$name") }
+    let o = Obj.new()
+    o.text("name", name)
+    if entry.is_null() && events.is_empty() && made_of.is_null() {
+        o.set("found", truth(false))
+        for n in ["recent", "stability", "learning", "waiting", "runs"] { o.set(n, list([])) }
+        return o.done()
+    }
+    o.set("found", truth(true))
+    if !entry.is_null() { o.set("summary", summary_of(w, bus, entry, waiting)?) }
+    o.set("recent", list(events.map { e => with_price(e) }))
+    let steps: Vec<str> = []
+    for e in events { let s = str_in(e, "step") ?? ""; if !steps.contains(s) { steps.push(s) } }
+    let stability: Vec<std.json.Value> = []
+    for s in steps {
+        let r = Obj.new()
+        r.text("step", s)
+        if measured_stability(name, s, 10, 3)? is .Some(x) { r.set("measured", real(x)) }
+        stability.push(r.done())
+    }
+    o.set("stability", list(stability))
+    let learning: Vec<std.json.Value> = []
+    for s in list_in(made_of, "steps") {
+        let step = str_in(s, "name") ?? ""
+        if standing_of(w, name, step)? is .Some(c) {
+            let r = Obj.new()
+            r.text("step", step)
+            let all = Obj.of(c)
+            for i in 0..all.names.len() { r.set(all.names[i], all.values[i].clone()) }
+            learning.push(r.done())
+        }
+    }
+    o.set("learning", list(learning))
+    o.set("waiting", list(waiting.map { i => i.value() }))
+    if !made_of.is_null() { o.set("anatomy", made_of) }
+    o.set("runs", list(runs))
+    o.done()
+}
+
+priv fn with_price(e: std.json.Value) -> std.json.Value { let o = Obj.of(normal(e)); o.text("price", took(e).words()); o.done() }

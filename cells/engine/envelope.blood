@@ -1,0 +1,95 @@
+/// The one message shape (cell/src/envelope.ts): an A2A task whose metadata carries the type, the payload, the sender and the key.
+namespace cells
+
+pub struct Envelope {
+    pub id: str,
+    pub trace: str,
+    pub sent_ms: Option<i64>,
+    pub kind: str,
+    pub payload: std.json.Value,
+    pub source: str,
+    pub key: str,
+    pub trust: Trust,
+    pub run: Option<str>,
+}
+
+priv fn meta(m: std.json.Value, name: str) -> str { if m.get_view("stemcell.$name") is .Some(v) { shown(v) } else { "undefined" } }
+
+pub fn read_envelope(body: str) -> Envelope fails { std.json.Bad } {
+    let v = normal(std.json.Value.parse(body)?)
+    let m = child(v, "metadata")
+    let payload = child(m, "stemcell.payload")
+    Envelope {
+        id: said(v, "id", "undefined"),
+        trace: said(v, "contextId", "undefined"),
+        sent_ms: ms_of(str_in(child(v, "status"), "timestamp") ?? ""),
+        kind: meta(m, "type"),
+        payload: if payload.is_null() { Obj.new().done() } else { payload },
+        source: meta(m, "source"),
+        key: meta(m, "idempotency_key"),
+        trust: read_trust(child(m, "stemcell.trust")),
+        run: str_in(m, "stemcell.run"),
+    }
+}
+
+pub fn ms_of(iso: str) -> Option<i64> {
+    let t: Option<std.time.Timestamp> = try std.time.parse_rfc3339(iso)
+    if t is .Some(x) { .Some(x.ns / 1_000_000) } else { .None }
+}
+
+pub struct Letter {
+    pub kind: str,
+    pub payload: std.json.Value,
+    pub source: str,
+    pub key: str,
+    pub trace: Option<str> = .None,
+    pub run: Option<str> = .None,
+    pub trust: Option<Trust> = .None,
+    /// a message that a worker sends is finished work; one from a clock or a person is work to do
+    pub done: bool = false,
+    pub evidence: Vec<str> = [],
+}
+
+pub fn new_id() -> str needs { std.sys.Random } {
+    let .Ok(b) = try std.sys.Random.bytes(16) else { return "00000000-0000-4000-8000-000000000000" }
+    let raw = b
+    raw[6] = (raw[6] & 0x0f) | 0x40
+    raw[8] = (raw[8] & 0x3f) | 0x80
+    let h = std.enc.hex_str(raw)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// The body of a message, name by name in the order of the release.
+pub fn seal(l: Letter, now_ms: i64) -> str needs { std.sys.Random } {
+    let id = new_id()
+    let status = Obj.new()
+    status.text("state", if l.done { "TASK_STATE_COMPLETED" } else { "TASK_STATE_SUBMITTED" })
+    status.text("timestamp", stem.stamp(now_ms))
+    let m = Obj.new()
+    m.whole("stemcell.contract_version", 1)
+    m.text("stemcell.type", l.kind)
+    m.set("stemcell.payload", l.payload.clone())
+    m.text("stemcell.source", l.source)
+    m.text("stemcell.idempotency_key", l.key)
+    if l.trust is .Some(t) { m.set("stemcell.trust", t.value()) }
+    m.maybe("stemcell.run", l.run)
+    let env = Obj.new()
+    env.text("id", id)
+    env.text("contextId", match l.trace { .Some(t) => t.clone(), .None => new_id() })
+    env.set("status", status.done())
+    env.set("metadata", m.done())
+    let files: Vec<std.json.Value> = []
+    for i in 0..l.evidence.len() {
+        let kind = Obj.new()
+        kind.text("stemcell.evidence_kind", "file")
+        let part = Obj.new()
+        part.text("url", l.evidence[i])
+        part.set("metadata", kind.done())
+        let a = Obj.new()
+        a.text("artifactId", "$id/evidence/$i")
+        a.set("parts", list([part.done()]))
+        files.push(a.done())
+    }
+    if !files.is_empty() { env.set("artifacts", list(files)) }
+    std.json.encode(env.done())
+}

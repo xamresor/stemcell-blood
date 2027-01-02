@@ -1,0 +1,18 @@
+# A worker for the tests only: its step tries what the message tells it to try, and answers what came of it.
+name = "probe"
+domain = "test"
+cell_contract_version = 1
+consumes = ["task.test.probe"]
+produces = ["task.test.probed"]
+max_runs_per_hour = 50
+needs = ["delivery", "journal", "clock"]
+effects = []
+
+[[steps]]
+name = "try"
+executor = "code"
+worker = "python3 steps/try.py"
+record = "output"
+
+[health]
+env = ["PROBE_TOKEN"]

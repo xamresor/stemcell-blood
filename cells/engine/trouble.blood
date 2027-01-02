@@ -1,0 +1,45 @@
+/// The ways in which a step, or the opening of a worker, can go wrong.
+namespace cells
+
+/// Something is not right, in words for a person: a broken file, a worker that waits for a yes.
+@derive(Show)
+pub struct Wrong { pub message: str }
+
+/// How a step ends when it has no output.
+@derive(Show)
+pub enum Trouble {
+    /// it went wrong, and the message is tried again
+    Failed { message: str },
+    /// a person has to look: the work is handed over and not repeated
+    Person { message: str },
+    /// it was asked and did not answer, so nobody knows what it has done
+    Silent { who: str, message: str },
+    /// one of the codes that the manifest of the worker names
+    Fault { code: str, message: str },
+}
+
+pub fn Trouble.message(t: Trouble) -> str { match t { .Failed { message } | .Person { message } | .Silent { message, .. } | .Fault { message, .. } => message.clone() } }
+
+/// An outside action of which nobody knows whether it happened (cell/src/progress.ts).
+pub fn unknown_end(step: str, why: str) -> str { "\"$step\" acts outside, and $why — look whether it happened. Nothing was repeated, and it will not start again by itself" }
+
+/// A file that could not be read or written, as a failed step.
+pub fn io_trouble(e: std.sys.IoError) -> Trouble { .Failed { message: "$e" } }
+
+pub fn Trouble.with_more(t: Trouble, more: str) -> Trouble {
+    match t {
+        .Failed { message } => .Failed { message: "$message$more" }
+        .Person { message } => .Person { message: "$message$more" }
+        .Silent { who, message } => .Silent { who: who.clone(), message: "$message$more" }
+        .Fault { code, message } => .Fault { code: code.clone(), message: "$message$more" }
+    }
+}
+
+/// The code of a failure, found by its words (diagnostics.ts).
+pub fn code_for(t: Trouble) -> str {
+    if t is .Fault { code, .. } { return code.clone() }
+    let m = std.text.lower(t.message())
+    for w in ["timeout", "timed out", "etimedout", "deadline"] { if m.contains(w) { return "S0-timeout" } }
+    for w in ["budget", "ceiling", "overspend", "over-spend", "exceed"] { if m.contains(w) { return "S0-budget-exceeded" } }
+    "S0-step-failed"
+}

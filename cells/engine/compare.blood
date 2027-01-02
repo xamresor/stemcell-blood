@@ -1,0 +1,156 @@
+/// Two answers to one question, and whether they decide the same (cell/src/compare.ts). Only the fields that are the decision
+/// are looked at: the words around them may differ.
+namespace cells
+
+pub struct Judged {
+    /// nothing: there was nothing to compare
+    pub matched: Option<bool> = .None,
+    /// the code has lost an answer that must not get lost
+    pub lost: bool = false,
+    pub note: Option<str> = .None,
+}
+
+priv const MOST_DIFFERENCES: u64 = 10
+
+/// Without the markdown fence that a model puts around its answer.
+priv fn unfence(t: str) -> str {
+    let s = strip(t)
+    if s.starts_with("```") {
+        let at: u64 = 3
+        while at < s.len() && ((s.byte(at) >= 'a' && s.byte(at) <= 'z') || (s.byte(at) >= 'A' && s.byte(at) <= 'Z')) { at += 1 }
+        s = s[at..s.len()].clone()
+    }
+    if s.ends_with("```") { s = s[0..s.len() - 3].clone() }
+    strip(s)
+}
+
+priv fn parsed(t: str) -> Option<std.json.Value> { let v: Option<std.json.Value> = try std.json.Value.parse(t); if v is .Some(x) { .Some(normal(x)) } else { .None } }
+
+priv fn first_of(t: str, a: u8, b: u8) -> Option<u64> { for i in 0..t.len() { if t.byte(i) == a || t.byte(i) == b { return .Some(i) } }; .None }
+priv fn last_of(t: str, a: u8) -> Option<u64> { let found: Option<u64> = .None; for i in 0..t.len() { if t.byte(i) == a { found = .Some(i) } }; found }
+
+/// The value in an answer, also when the model said something before and after it.
+priv fn json_in(t: str) -> Option<std.json.Value> {
+    if parsed(t) is .Some(v) { return .Some(v.clone()) }
+    let .Some(from) = first_of(t, '[', '{') else { return .None }
+    let .Some(to) = last_of(t, if t.byte(from) == '[' { ']' } else { '}' }) else { return .None }
+    if to < from { .None } else { parsed(t[from..to + 1]) }
+}
+
+priv fn objects(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) && x.is_object() { out.push(x.to_owned()) } }
+    out
+}
+
+priv fn from_text(text: str, lines: bool) -> Vec<std.json.Value> {
+    let t = unfence(text)
+    let out: Vec<std.json.Value> = []
+    if t.is_empty() { return out }
+    if !lines {
+        if json_in(t) is .Some(v) { if v.is_array() { return objects(v) }; if v.is_object() { out.push(v.clone()) } }
+        return out
+    }
+    for l in t.split("\n") { if strip(l).starts_with("{") && parsed(strip(l)) is .Some(v) && v.is_object() { out.push(v.clone()) } }
+    out
+}
+
+/// What a step gave, in any of its shapes, as records.
+priv fn records_of(output: std.json.Value, lines: bool) -> Vec<std.json.Value> {
+    if output.as_str() is .Some(s) { return from_text(s, lines) }
+    if output.is_array() { return objects(output) }
+    let out: Vec<std.json.Value> = []
+    if !output.is_object() { return out }
+    if child(output, "records").is_array() { return objects(child(output, "records")) }
+    if output.len() == 1 && str_in(output, "text") is .Some(s) { return from_text(s, lines) }
+    out.push(output.clone())
+    out
+}
+
+/// What is there under `price.from`; nothing is not the same as null.
+priv fn value_under(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let at = v.clone()
+    for name in path.split(".") { if !at.is_object() || !there(at, name) { return .None }; at = child(at, name) }
+    .Some(at)
+}
+
+priv fn cents_of(x: f64) -> str { std.text.fmt_f64_fixed((x * 100.0 + 0.5).floor() / 100.0, 2).replace("-0.00", "0.00") }
+
+priv fn is_decimal(s: str) -> bool {
+    let at: u64 = if s.starts_with("-") { 1 } else { 0 }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    for i in at..s.len() {
+        let b = s.byte(i)
+        if b == '.' { if dots > 0 || digits == 0 { return false }; dots += 1; digits = 0 } else if b >= '0' && b <= '9' { digits += 1 } else { return false }
+    }
+    digits > 0
+}
+
+/// One writing for what means the same: `5`, `"5.0"` and `5.001`, `Keep ` and `keep`.
+priv fn same_form(v: Option<std.json.Value>) -> str {
+    let .Some(x) = v else { return "undefined" }
+    if x.as_f64() is .Some(n) { return cents_of(n) }
+    let .Some(s) = x.as_str() else { return std.json.encode(x) }
+    let one = std.text.join(words_between_gaps(s.lower()), " ")
+    if is_decimal(one) { cents_of(std.num.parse_f64(one) ?? 0.0) } else { one }
+}
+
+/// As JavaScript puts a value into a text.
+priv fn as_js(v: Option<std.json.Value>) -> str {
+    let .Some(x) = v else { return "undefined" }
+    if x.as_str() is .Some(s) { return s }
+    if x.is_object() { "[object Object]" } else { std.json.encode(x) }
+}
+
+priv fn field_of(v: std.json.Value, name: str) -> Option<std.json.Value> { if there(v, name) { .Some(child(v, name)) } else { .None } }
+
+/// Has the code given the answer of the model? `compare` is the table of the step; without one the marks decide.
+pub fn judge(compare: std.json.Value, ai: std.json.Value, code: std.json.Value) -> Judged {
+    if !compare.is_object() { return Judged { matched: .Some(mark(.Some(ai.clone())) == mark(.Some(code.clone()))) } }
+    let lines = str_in(compare, "format") == .Some("jsonl")
+    let theirs = records_of(ai, lines)
+    let ours = records_of(code, lines)
+    let equal = strs_in(compare, "equal")
+    let dear = list_in(compare, "dear").map { d => same_form(.Some(d.clone())) }
+    let differing: Vec<str> = []
+    let compared: u64 = 0
+    let lost = false
+    let pairs: Vec<(str, std.json.Value, Option<std.json.Value>)> = []
+    let extra: Vec<str> = []
+    if str_in(compare, "key") is .Some(k) {
+        let seen: Vec<str> = []
+        for a in theirs {
+            let id = same_form(field_of(a, k))
+            let found: Option<std.json.Value> = .None
+            for c in ours { if same_form(field_of(c, k)) == id { found = .Some(c.clone()) } }
+            seen.push(id)
+            pairs.push((as_js(field_of(a, k)), a.clone(), found))
+        }
+        for c in ours { if !seen.contains(same_form(field_of(c, k))) { extra.push("${as_js(field_of(c, k))} (missing in ai)") } }
+    } else {
+        if theirs.len() != ours.len() { differing.push("count: ai ${theirs.len()}, code ${ours.len()}") }
+        for i in 0..theirs.len() { let c: Option<std.json.Value> = if i < ours.len() { .Some(ours[i].clone()) } else { .None }; pairs.push(("#${i + 1}", theirs[i].clone(), c)) }
+    }
+    let keyed = there(compare, "key")
+    for p in pairs {
+        if p.2 is .Some(c) {
+            for f in equal {
+                compared += 1
+                let x = same_form(value_under(p.1, f))
+                if x == same_form(value_under(c, f)) { continue }
+                differing.push("${p.0}.$f")
+                if dear.contains(x) { lost = true }
+            }
+        } else {
+            if keyed { differing.push("${p.0} (missing in code)") }
+            for f in equal { if dear.contains(same_form(value_under(p.1, f))) { lost = true } }
+        }
+    }
+    for x in extra { differing.push(x.clone()) }
+    if compared == 0 && differing.is_empty() { return Judged {} }
+    if differing.is_empty() { return Judged { matched: .Some(true), lost } }
+    let first: Vec<str> = []
+    for i in 0..std.num.min(MOST_DIFFERENCES, differing.len()) { first.push(differing[i].clone()) }
+    Judged { matched: .Some(false), lost, note: .Some(cut("differs: ${std.text.join(first, ", ")}", 200)) }
+}

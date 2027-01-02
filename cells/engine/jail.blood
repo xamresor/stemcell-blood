@@ -1,0 +1,263 @@
+/// The jail (cell/src/sandbox.ts): the operating system keeps a program inside its lane. Word for word the walls of the
+/// release, so what it says about them there is true here.
+///
+/// Here every step that is code runs in a jail of its own: a step in another language, and a step of this program too, which is
+/// then started once more as `out-cells step` (worker.blood). The queue, the journal, the budget, the model and the outside
+/// services stay with the process outside.
+namespace cells
+
+pub struct JailPolicy { pub on: bool, pub offline: Vec<str>, pub writable: Vec<(str, str)>, pub readable: Vec<(str, str)> }
+
+/// From the two files of the whole installation, never from the settings of a worker: who is fenced in does not hold the pen.
+pub fn load_jail(p: Place) -> JailPolicy needs { std.sys.Fs } fails { Wrong } {
+    let out = JailPolicy { on: false, offline: [], writable: [], readable: [] }
+    for path in ["${p.root}/config/organism.json", "${p.out()}/config/organism.json"] {
+        if !exists(path) { continue }
+        let raw = child(try { read_json(path)? } catch { e => fail Wrong { message: e.message() } }, "sandbox")
+        match str_in(raw, "mode") ?? "" { "bwrap" => out.on = true, "off" => out.on = false, _ => () }
+        for c in strs_in(raw, "offline") { if !out.offline.contains(c) { out.offline.push(c.clone()) } }
+        if child(raw, "writable") is .Object { keys, .. } { for i in 0..keys.len() { for f in strs_in(child(raw, "writable"), keys.get(i)) { if f.starts_with("/") { out.writable.push((keys.get(i).clone(), f.clone())) } } } }
+        if child(raw, "readable") is .Object { keys, .. } { for i in 0..keys.len() { for f in strs_in(child(raw, "readable"), keys.get(i)) { if f.starts_with("/") { out.readable.push((keys.get(i).clone(), f.clone())) } } } }
+    }
+    out
+}
+
+pub fn named_for(all: Vec<(str, str)>, cell: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (c, f) in all { if c == cell { out.push(f.clone()) } }
+    out
+}
+
+/// What a jail is made from.
+pub struct JailSpec {
+    pub cell: str, pub root: str, pub instance: str, pub home: str,
+    /// where this program lies: under an empty home it has to be put back
+    pub tool: str,
+    /// and the one of node
+    pub node: str,
+    pub keeps_code: bool, pub offline: bool,
+    pub writable: Vec<str>, pub readable: Vec<str>, pub unreadable: Vec<str>,
+}
+
+/// What every jail has. Order matters: whatever stands under /tmp or /run is put back after it.
+priv fn system_walls(uid: str) -> Vec<str> {
+    ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--tmpfs", "/tmp", "--tmpfs", "/run", "--perms", "0700", "--dir", "/run/user/$uid"]
+}
+
+/// Who we are for the system. Linux keeps it in /proc.
+pub fn own_uid() -> str needs { std.sys.Fs } {
+    let all: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    let uid = ""
+    for l in (all ?? "").split("\n") {
+        if !l.starts_with("Uid:") { continue }
+        for i in 4..l.len() { let b = l.byte(i); if b >= '0' && b <= '9' { uid.push_byte(b) } else if !uid.is_empty() { break } }
+    }
+    if uid.is_empty() { "0" } else { uid }
+}
+
+/// Does the jail stand on this machine? It is asked to start something: an installed bubblewrap may still be forbidden.
+pub fn can_jail() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("bwrap")
+    for a in system_walls(own_uid()) { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "true")
+    cmd.timeout_ns = 20_000_000_000
+    match (try std.sys.Process.run_status(cmd)) { .Ok(o) => o.status is .Code(0), .Err(_) => false }
+}
+
+pub const NO_JAIL: str = "\"sandbox.mode\" is \"bwrap\" on this machine, and the jail does not stand: bubblewrap is not installed, or the system does not let it start (a container may need \"nesting\"). No worker runs outside of it"
+
+/// The path without links in it, or as it was given when there is no such thing.
+pub fn real_path(p: str) -> str needs { std.sys.Fs } {
+    let rest = std.path.normalize(p).split("/")
+    let at = ""
+    let links: i64 = 0
+    while !rest.is_empty() {
+        let name = rest[0].clone()
+        rest = rest[1..rest.len()].to_vec()
+        if name.is_empty() || name == "." { continue }
+        if name == ".." { at = if at.is_empty() { at } else { parent_of(at) }; continue }
+        let here = "$at/$name"
+        let to_: Option<str> = try std.sys.Fs.read_link(here)
+        if to_ is .Some(to) {
+            links += 1
+            if links > 40 { return p.clone() }
+            if to.starts_with("/") { at = "" }
+            let more = to.split("/")
+            more.append_move(move rest)
+            rest = more
+        } else if exists(here) { at = here } else { return p.clone() }
+    }
+    if at.is_empty() { "/" } else { at }
+}
+
+/// The folder of /run with the addresses of the servers that know the names of the network.
+priv fn name_servers() -> Vec<str> needs { std.sys.Fs } {
+    let d = parent_of(real_path("/etc/resolv.conf"))
+    if d.starts_with("/run/") { ["--ro-bind", d.clone(), d] } else { [] }
+}
+
+priv fn push_all(mut a: Vec<str>, more: [str]) { for x in more { a.push(x.clone()) } }
+
+/// One place, seen where it is: "--ro-bind" to read, "--bind" to write as well.
+priv fn show_place(mut a: Vec<str>, how: str, p: str) { a.push(how.clone()); a.push(p.clone()); a.push(p.clone()) }
+
+/// Where `node` lies, when it is in somebody's home: a step or a service may be written for it (`nodeDir` of the release).
+pub fn node_folder(home: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !d.starts_with("/") || !exists("$d/node") { continue }
+        let at = parent_of(parent_of(real_path("$d/node")))
+        return if within(at, home) && at != home { at } else { "" }
+    }
+    ""
+}
+
+pub fn walls(s: JailSpec) -> Vec<str> needs { std.sys.Fs } {
+    let out = "${s.instance}/out"
+    let a = system_walls(own_uid())
+    if s.offline { a.push("--unshare-net") } else { push_all(mut a, name_servers()) }
+    // home is empty: what a step can read can leave with it
+    let empty_home = s.home != "/" && !s.home.is_empty() && s.root != s.home && s.instance != s.home
+    if empty_home { a.push("--tmpfs"); a.push(s.home.clone()) }
+    let back: Vec<str> = []
+    for p in [s.root.clone(), s.node.clone(), s.tool.clone(), s.instance.clone()] {
+        if p.is_empty() || back.contains(p) { continue }
+        if p.starts_with("/tmp/") || p.starts_with("/run/") || (empty_home && p.starts_with("${s.home}/")) { back.push(p.clone()); show_place(mut a, "--ro-bind", p) }
+    }
+    show_place(mut a, "--bind", out)
+    show_place(mut a, "--ro-bind", "$out/cells")
+    show_place(mut a, "--ro-bind", "$out/config")
+    show_place(mut a, if s.keeps_code { "--bind" } else { "--ro-bind" }, "$out/learned")
+    // the homes of the programs that speak to outside services: their logins are kept there
+    a.push("--tmpfs")
+    a.push("$out/connections")
+    show_place(mut a, "--bind", "$out/cells/${s.cell}")
+    show_place(mut a, "--bind", "${s.instance}/runs/${s.cell}")
+    for p in s.readable { show_place(mut a, "--ro-bind", p) }
+    for p in s.writable { show_place(mut a, "--bind", p) }
+    for p in s.unreadable { a.push("--ro-bind"); a.push("/dev/null"); a.push(p.clone()) }
+    // last, because the folders above had to be made in it: what is written into an empty home would be lost without a word
+    if empty_home { a.push("--remount-ro"); a.push(s.home.clone()) }
+    a
+}
+
+/// Fails closed: a machine that asked for a jail and has none gets no worker, not an unjailed one.
+pub fn jail_for(p: Place, policy: JailPolicy, m: Manifest) -> JailSpec needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Wrong } {
+    if !can_jail() { fail Wrong { message: "$NO_JAIL: ${m.name}" } }
+    let name = m.name
+    for d in ["out/config", "out/connections", "out/learned", "out/cells/$name", "runs/$name"] { try { std.sys.Fs.make_dir_all("${p.instance}/$d")? } catch { std.sys.IoError { kind, path } => fail Wrong { message: "$path: $kind" } } }
+    let genome = "${p.instance}/genome"
+    let writable: Vec<str> = []
+    let readable: Vec<str> = []
+    if m.makes_workers() { let _ = try std.sys.Fs.make_dir_all(genome); writable.push(real_path(genome)) }
+    if exists(genome) { readable.push(real_path(genome)) }
+    push_all(mut writable, named_for(policy.writable, name))
+    push_all(mut readable, named_for(policy.readable, name))
+    let tool: str = match (try std.sys.Process.self_path()) { .Ok(s) => s, .Err(_) => "" }
+    JailSpec {
+        cell: name.clone(), root: p.root.clone(), instance: p.instance.clone(), home: std.sys.Env.var("HOME") ?? "", tool, node: node_folder(std.sys.Env.var("HOME") ?? ""),
+        keeps_code: m.keeps_code(), offline: policy.offline.contains(name), writable, readable,
+        // the secrets of every worker of this machine stand in it; what this one declared is in its environment
+        unreadable: if exists("${p.instance}/.env") { ["${p.instance}/.env"] } else { [] },
+    }
+}
+
+/// It makes workers of this machine: the files of its model go into <instance>/genome.
+priv fn Manifest.makes_workers(m: Manifest) -> bool {
+    if !m.effects.contains("territory.write") { return false }
+    for s in m.steps { if (s.files_to ?? "").starts_with("{{paths.instanceRoot}}/genome") { return true } }
+    false
+}
+
+priv fn Manifest.keeps_code(m: Manifest) -> bool { for s in m.steps { if (s.action ?? "").starts_with("code.") { return true } }; false }
+
+/// What to add to an error of a step that has run against the wall: how the owner opens the folder it names.
+pub fn wall_hint(cell: str, message: str, in_reach: Vec<str>) -> str {
+    let .Ok(m) = try regex.compile_pcre(r#"(?:\b(?:ENOENT|EROFS|EACCES)\b|\[Errno (?:2|13|30)\]|\b(?:NotFound|ReadOnly|Denied)\b)[^']*'(/[^']+)'|^(/[^':]+): (?:NotFound|ReadOnly|Denied|ReadOnlyFilesystem)"#) else { return "" }
+    let .Some(c) = m.captures_at(message, 0) else { return "" }
+    let at = ""
+    for i in [1u64, 2u64] { if c[i] is .Some(s) { at = message[s.lo..s.hi].clone() } }
+    if at.is_empty() { return "" }
+    for d in in_reach { if at == d || at.starts_with("$d/") { return "" } }
+    ". This worker runs in a jail, and only what the owner has named is open there. In out/config/organism.json: \"sandbox\": {\"writable\": {\"$cell\": [\"$at\"]}}, or \"readable\" when it only reads"
+}
+
+priv fn within(p: str, dir: str) -> bool { p == dir || p.starts_with(if dir == "/" { "/" } else { "$dir/" }) }
+
+/// May a model open this folder for a worker in this jail? No more than the worker sees itself, and nothing with a secret in it.
+pub fn seen_from(s: JailSpec, folder: str) -> bool {
+    let shut: Vec<str> = s.unreadable.clone()
+    shut.push("${s.instance}/out/connections")
+    for d in shut { if within(folder, d) || within(d, folder) { return false } }
+    let back: Vec<str> = [s.root.clone(), s.instance.clone()]
+    if !s.node.is_empty() { back.push(s.node.clone()) }
+    push_all(mut back, s.readable)
+    push_all(mut back, s.writable)
+    for d in back { if within(folder, d) { return true } }
+    for d in [s.home.clone(), "/tmp", "/run"] { if within(folder, d) || within(d, folder) { return false } }
+    true
+}
+
+// ── the jail of a program that holds the key of an outside service ──
+
+/// It gets the system, the network and a home of its own, and nothing of the owner's but the folders he has named for it.
+pub fn server_walls(own: str, instance: str, home: str, node: str, reads: Vec<str>, writes: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let a = system_walls(own_uid())
+    push_all(mut a, name_servers())
+    a.push("--tmpfs")
+    a.push(home.clone())
+    if !node.is_empty() { show_place(mut a, "--ro-bind", node) }
+    show_place(mut a, "--ro-bind-try", "$home/.local/bin")
+    if !instance.starts_with("$home/") && instance != home { a.push("--tmpfs"); a.push(instance.clone()) }
+    show_place(mut a, "--bind", own)
+    for p in reads { show_place(mut a, "--ro-bind", p) }
+    for p in writes { show_place(mut a, "--bind", p) }
+    push_all(mut a, ["--setenv", "HOME", own.clone(), "--chdir", own.clone()])
+    a
+}
+
+/// The first of these files that stands on the disk and not in that jail.
+pub fn unseen_by(own: str, instance: str, home: str, node: str, reads: Vec<str>, writes: Vec<str>, files: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let open: Vec<str> = [own.clone(), "$home/.local/bin"]
+    if !node.is_empty() { open.push(node.clone()) }
+    push_all(mut open, reads)
+    push_all(mut open, writes)
+    for f in files {
+        let shut = false
+        for d in ["/tmp", "/run", home.clone(), instance.clone()] { if within(f, d) { shut = true } }
+        for d in open { if within(f, d) { shut = false } }
+        if shut && exists(f) { return .Some(f.clone()) }
+    }
+    .None
+}
+
+// ── the jail of Codex ──
+
+/// A root with nothing in it but what one call of Codex needs (medium/src/model-codex.ts): it has no switch for "no tools".
+pub fn codex_walls(exe: str, home: str, scratch: str, cwd: str, reads: Vec<str>) -> Vec<str> {
+    let codex = "$home/.codex"
+    let a: Vec<str> = []
+    push_all(mut a, ["--unshare-all", "--share-net", "--die-with-parent"])
+    show_place(mut a, "--ro-bind", "/usr")
+    push_all(mut a, ["--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"])
+    show_place(mut a, "--ro-bind", "/etc/ssl")
+    show_place(mut a, "--ro-bind-try", "/etc/ca-certificates")
+    show_place(mut a, "--ro-bind", "/etc/resolv.conf")
+    show_place(mut a, "--ro-bind-try", "/etc/hosts")
+    show_place(mut a, "--ro-bind-try", "/etc/nsswitch.conf")
+    push_all(mut a, ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
+    show_place(mut a, "--bind", codex)
+    show_place(mut a, "--bind", scratch)
+    show_place(mut a, "--ro-bind", cwd)
+    for d in reads { show_place(mut a, "--ro-bind", d) }
+    if !exe.starts_with("$codex/") && !exe.starts_with("/usr/") { show_place(mut a, "--ro-bind", parent_of(exe)) }
+    push_all(mut a, ["--chdir", cwd.clone(), "--setenv", "HOME", home.clone()])
+    a
+}
+
+/// Is the program there at all? Whether it may start anything, `can_jail` asks.
+pub fn has_bwrap() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("bwrap")
+    std.sys.arg(mut cmd, "--version")
+    cmd.timeout_ns = 20_000_000_000
+    match (try std.sys.Process.run_status(cmd)) { .Ok(o) => o.status is .Code(0), .Err(_) => false }
+}

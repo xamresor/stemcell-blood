@@ -1,0 +1,315 @@
+/// pipeline-tracker: who went quiet, what was promised and not done, what is overdue. No model.
+/// The same lists and the same words as genome/pipeline-tracker/steps/*.ts of the release.
+namespace cells.pipeline_tracker
+
+@derive(std.Json)
+priv struct Gdpr { last_contact_date: Option<str> = .None, do_not_contact: Option<bool> = .None }
+
+// a name that a card lacks is the word `undefined` in JavaScript, and it is the same here
+@derive(std.Json)
+priv struct Person {
+    id: str = "undefined",
+    first_name: str = "undefined",
+    last_name: str = "undefined",
+    current_title: Option<str> = .None,
+    current_company_id: Option<str> = .None,
+    status: str = "",
+    gdpr: Option<Gdpr> = .None,
+}
+
+@derive(std.Json)
+priv struct Company { id: str = "undefined", name: str = "undefined" }
+
+@derive(std.Json)
+priv struct Assignment { id: str = "undefined", role_title: str = "undefined" }
+
+@derive(std.Json)
+priv struct Candidacy {
+    id: str = "undefined",
+    person_id: str = "undefined",
+    assignment_id: str = "undefined",
+    stage: str = "undefined",
+    next_action_date: Option<str> = .None,
+    last_activity_at: Option<str> = .None,
+    disqualify_reason: Option<str> = .None,
+    updated: str = "",
+}
+
+@derive(std.Json)
+priv struct Activity {
+    id: str = "undefined",
+    body: str = "undefined",
+    parent_type: str = "",
+    parent_id: str = "undefined",
+    follow_up_date: Option<str> = .None,
+    done: Option<bool> = .None,
+}
+
+priv struct Item { kind: str, id: str, who: str, what: str, date: str, days: i64 }
+
+priv fn Item.value(i: Item) -> std.json.Value {
+    let o = cells.Obj.new()
+    o.text("kind", i.kind)
+    o.text("id", i.id)
+    o.text("who", i.who)
+    o.text("what", i.what)
+    o.text("date", i.date)
+    o.whole("days", i.days)
+    o.done()
+}
+
+priv fn item_of(v: std.json.Value) -> Item {
+    Item { kind: cells.str_in(v, "kind") ?? "", id: cells.str_in(v, "id") ?? "", who: cells.str_in(v, "who") ?? "", what: cells.str_in(v, "what") ?? "", date: cells.str_in(v, "date") ?? "", days: (cells.num_in(v, "days") ?? 0.0).to_i64() }
+}
+
+// ── reading the book ──
+
+priv fn card<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { cells.Trouble } {
+    let raw = cells.read_text(path)?
+    try { std.json.decode<T>(raw)? } catch { e => fail cells.Trouble.Failed { message: "$path: $e" } }
+}
+
+priv fn cards<T: std.Json>(folder: str) -> Vec<T> needs { std.sys.Fs } fails { cells.Trouble } {
+    let out: Vec<T> = []
+    for f in cells.json_files(folder) { out.push(card<T>(f)?) }
+    out
+}
+
+priv fn cards_in<T: std.Json>(path: str) -> Vec<T> needs { std.sys.Fs } fails { cells.Trouble } { if cells.exists(path) { card<Vec<T>>(path)? } else { [] } }
+
+/// The number of the day of `2026-09-10` or of a whole time; no number for something that is no date.
+pub fn day_number(iso: str) -> Option<i64> {
+    let ms = cells.ms_of(if iso.len() == 10 { "${iso}T00:00:00Z" } else { iso })
+    if ms is .Some(n) { .Some(std.i64.div_floor(n, 86_400_000)) } else { .None }
+}
+
+/// The calendar day on the clock of this installation (`timezone`), not on the one of UTC.
+pub fn local_day(config: std.json.Value) -> str needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let zone = cells.said(config, "timezone", "UTC")
+    let now = std.time.Timestamp { ns: stem.Now.ms() * 1_000_000 }
+    if zone == "UTC" { return stem.stamp(stem.Now.ms())[0..10].clone() }
+    let tz = try { time.load_system(zone)? } catch { _ => fail cells.Trouble.Failed { message: "Invalid time zone specified: $zone" } }
+    std.time.format_date(tz.date_time_at(now).date)
+}
+
+priv const STAGES_END: str = "Placed"
+
+pub fn collect(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let declared = cells.said(ctx.config, "dataDir", "").trim().clone()
+    if declared.is_empty() { return cells.Done { output: std.json.Value.Null, person: .Some("this instance has not said where the картотека lives: set `dataDir` in out/config/cells/pipeline-tracker.json") } }
+    let dir = if declared.starts_with("/") { declared.clone() } else { "${ctx.paths.cell_root}/$declared" }
+    let stages = cells.strs_in(ctx.config, "stages")
+    let last_stage = if stages.is_empty() { STAGES_END } else { stages[stages.len() - 1].clone() }
+    // the occasion may name its day (a replay, a test, a run that catches up); otherwise the clock does
+    let asked = cells.said(ctx.input, "today", "")
+    let number: Option<u64> = try std.num.parse_u64(asked.replace("-", ""))
+    let is_day = asked.len() == 10 && asked.byte(4) == '-' && asked.byte(7) == '-' && asked.replace("-", "").len() == 8 && number.is_some()
+    let today_iso = if is_day { asked } else { local_day(ctx.config)? }
+    let cold = (cells.counted(ctx.config, "coldDays", 21.0) ?? 1e9).to_i64()
+    let quiet_days = (cells.counted(ctx.config, "quietDays", 90.0) ?? 1e9).to_i64()
+    let ahead = (cells.counted(ctx.config, "upcomingDays", 7.0) ?? -1.0).to_i64()
+
+    let people = cards<Person>("$dir/person")?
+    let companies = cards<Company>("$dir/company")?
+    let assignments = cards<Assignment>("$dir/assignment")?
+    let candidacies = cards_in<Candidacy>("$dir/candidacies.json")?
+    let activities = cards_in<Activity>("$dir/activities.json")?
+    let today = day_number(today_iso) ?? 0
+
+    let names: std.Map<str, str> = std.Map.new()
+    for p in people { names.insert(p.id.clone(), "${p.first_name} ${p.last_name}".trim().clone()) }
+    let titles: std.Map<str, str> = std.Map.new()
+    for a in assignments { titles.insert(a.id.clone(), a.role_title.clone()) }
+    let firms: std.Map<str, str> = std.Map.new()
+    for c in companies { firms.insert(c.id.clone(), c.name.clone()) }
+    let whose: std.Map<str, str> = std.Map.new()
+    for c in candidacies { whose.insert(c.id.clone(), names.get(c.person_id) ?? c.person_id.clone()) }
+
+    let overdue: Vec<Item> = []
+    let upcoming: Vec<Item> = []
+    let stalled: Vec<Item> = []
+    let quiet: Vec<Item> = []
+    for a in activities {
+        let date = (a.follow_up_date ?? "").clone()
+        if date.is_empty() || (a.done ?? false) { continue }
+        let .Some(due) = day_number(date) else { continue }
+        let id = a.parent_id
+        let who = match a.parent_type {
+            "person" => names.get(id) ?? id.clone()
+            "candidacy" => whose.get(id) ?? id.clone()
+            "assignment" => titles.get(id) ?? id.clone()
+            "company" => firms.get(id) ?? id.clone()
+            _ => id.clone()
+        }
+        let d = due - today
+        if d < 0 { overdue.push(Item { kind: "followup", id: a.id.clone(), who, what: a.body.clone(), date, days: -d }) }
+        else if d <= ahead { upcoming.push(Item { kind: "upcoming", id: a.id.clone(), who, what: a.body.clone(), date, days: d }) }
+    }
+    let open: i64 = 0
+    for c in candidacies {
+        if c.stage == last_stage || !(c.disqualify_reason ?? "").is_empty() { continue }
+        open += 1
+        let who = names.get(c.person_id) ?? c.person_id.clone()
+        let what = "${titles.get(c.assignment_id) ?? c.assignment_id.clone()} · ${c.stage}"
+        let next = c.next_action_date ?? ""
+        if day_number(next) is .Some(due) {
+            let d = due - today
+            // the same promise on the same day is listed once
+            let twice = false
+            for o in overdue { if o.kind == "followup" && o.who == who && o.date == next { twice = true } }
+            for o in upcoming { if o.who == who && o.date == next { twice = true } }
+            if !twice {
+                if d < 0 { overdue.push(Item { kind: "next_action", id: c.id.clone(), who: who.clone(), what: what.clone(), date: next.clone(), days: -d }) }
+                else if d <= ahead { upcoming.push(Item { kind: "upcoming", id: c.id.clone(), who: who.clone(), what: what.clone(), date: next.clone(), days: d }) }
+            }
+        }
+        let last = c.last_activity_at ?? c.updated.clone()
+        let .Some(seen) = day_number(last) else { continue }
+        if today - seen >= cold { stalled.push(Item { kind: "stalled", id: c.id.clone(), who, what, date: cells.cut(last, 10), days: today - seen }) }
+    }
+    for p in people {
+        let .Some(g) = p.gdpr else { continue }
+        if p.status != "active" || (g.do_not_contact ?? false) { continue }
+        let last = (g.last_contact_date ?? "").clone()
+        let .Some(seen) = day_number(last) else { continue }
+        if today - seen < quiet_days { continue }
+        let title = (p.current_title ?? "").clone()
+        let firm = firms.get(p.current_company_id ?? "") ?? ""
+        let what = if title.is_empty() && firm.is_empty() { "—" } else if title.is_empty() { firm } else if firm.is_empty() { title } else { "$title · $firm" }
+        quiet.push(Item { kind: "quiet", id: p.id.clone(), who: "${p.first_name} ${p.last_name}".trim().clone(), what, date: last, days: today - seen })
+    }
+    overdue.sort_by({ a, b => b.days.cmp(a.days) })
+    stalled.sort_by({ a, b => b.days.cmp(a.days) })
+    quiet.sort_by({ a, b => b.days.cmp(a.days) })
+    upcoming.sort_by({ a, b => a.days.cmp(b.days) })
+
+    let n = cells.Obj.new()
+    n.whole("overdue", overdue.len().to_i64())
+    n.whole("stalled", stalled.len().to_i64())
+    n.whole("quiet", quiet.len().to_i64())
+    n.whole("upcoming", upcoming.len().to_i64())
+    n.whole("people", people.len().to_i64())
+    n.whole("open", open)
+    let o = cells.Obj.new()
+    o.set("overdue", cells.list(overdue.map { i => i.value() }))
+    o.set("stalled", cells.list(stalled.map { i => i.value() }))
+    o.set("quiet", cells.list(quiet.map { i => i.value() }))
+    o.set("upcoming", cells.list(upcoming.map { i => i.value() }))
+    o.set("counts", n.done())
+    o.text("today", today_iso)
+    o.whole("hasAny", (overdue.len() + stalled.len() + quiet.len() + upcoming.len()).to_i64())
+    cells.Done { output: o.done() }
+}
+
+// ── saying it ──
+
+/// One line of a note, cut at 160 letters. The card has the rest.
+pub fn clip(s: str) -> str {
+    let one = std.text.join(cells.words_between_gaps(s), " ")
+    if cells.js_len(one) <= 160 { one } else { "${cells.cut(one, 159).trim_end()}…" }
+}
+
+priv fn say(i: Item) -> str {
+    match i.kind {
+        "followup" => "• ${i.who} — \"${clip(i.what)}\" was due ${i.date} (${i.days}d ago)"
+        "next_action" => "• ${i.who} — ${clip(i.what)}, next action was ${i.date} (${i.days}d ago)"
+        "stalled" => "• ${i.who} — ${clip(i.what)}, nothing since ${i.date} (${i.days}d)"
+        "quiet" => "• ${i.who} — ${clip(i.what)}, last contact ${i.date} (${i.days}d)"
+        _ => "• ${if i.days == 0 { "today" } else { "in ${i.days}d" }} · ${i.who} — ${clip(i.what)}${if i.date.is_empty() { "" } else { " (${i.date})" }}"
+    }
+}
+
+priv fn block(mut out: Vec<str>, title: str, items: Vec<std.json.Value>, most: u64) {
+    if items.is_empty() { return }
+    out.push("$title (${items.len()})")
+    for k in 0..items.len() { if k < most { out.push(say(item_of(items[k]))) } }
+    if items.len() > most { out.push("  … and ${items.len() - most} more") }
+    out.push("")
+}
+
+priv fn render_book(f: std.json.Value, most: u64) -> str {
+    let today = cells.said(f, "today", "")
+    let n = cells.child(f, "counts")
+    let body: Vec<str> = []
+    block(mut body, "⏰ Overdue", cells.list_in(f, "overdue"), most)
+    block(mut body, "🧊 Stalled opportunities", cells.list_in(f, "stalled"), most)
+    block(mut body, "🤫 Gone quiet", cells.list_in(f, "quiet"), most)
+    block(mut body, "📅 Coming up", cells.list_in(f, "upcoming"), most)
+    let open = cells.said(n, "open", "")
+    let people = cells.said(n, "people", "")
+    if body.is_empty() { return "Contact book · $today\nAll clear: nothing overdue, nothing stalled, nobody gone quiet. $open open, $people people." }
+    "Contact book · $today · $open open · $people people\n\n${std.text.join(body, "\n")}".trim_end().clone()
+}
+
+/// Says it to the right person, and makes each overdue promise of a daily run somebody's decision.
+pub fn notify(ctx: cells.Ctx) -> cells.Done fails { cells.Trouble } {
+    let c = ctx.gave("collect")
+    if c.is_null() { return cells.Done { output: std.json.Value.Null, person: .Some("collect produced nothing — there is nothing to report") } }
+    let today = cells.said(c, "today", "")
+    let words = render_book(c, std.num.max(cells.counted(ctx.config, "maxItems", 15.0) ?? 0.0, 0.0).to_u64())
+    let asked = ctx.kind == "task.crm.query_requested"
+    let source = if asked { cells.said(ctx.input, "source", ctx.run_id) } else { "tick:$today" }
+    let chat = (if asked { cells.counted(ctx.input, "chat_id", 0.0) } else { cells.counted(ctx.config, "ownerChatId", 0.0) }) ?? 0.0
+    let mail = (if asked { cells.said(ctx.input, "reply_to", "") } else { cells.said(ctx.config, "ownerEmail", "") }).trim().clone()
+    let place = if asked { "" } else { cells.said(ctx.config, "place", "").trim().clone() }
+
+    let emit: Vec<std.json.Value> = []
+    if !place.is_empty() {
+        let p = cells.Obj.new()
+        p.text("to", place)
+        p.text("subject", "Contact book · $today")
+        p.text("text", words)
+        emit.push(cells.letter("task.comms.send_requested", p.done(), "crm-tracker:$source"))
+    }
+    if place.is_empty() && chat != 0.0 {
+        let p = cells.Obj.new()
+        p.set("chat_id", cells.real(chat))
+        p.text("text", words)
+        emit.push(cells.letter("task.comms.telegram_reply_requested", p.done(), "crm-tracker:tg:$source"))
+    }
+    if place.is_empty() && !mail.is_empty() {
+        let p = cells.Obj.new()
+        p.text("to", mail)
+        p.text("subject", if asked { "Re: ${cells.cut(cells.said(ctx.input, "subject", "your question"), 80)}" } else { "Contact book · $today" })
+        p.text("text", words)
+        emit.push(cells.letter("task.comms.mail_send_requested", p.done(), "crm-tracker:mail:$source"))
+    }
+    // "all clear" every morning teaches the owner to stop reading
+    if !asked && cells.num_in(c, "hasAny") == .Some(0.0) { emit.clear() }
+    let told = emit.len().to_i64()
+
+    let decisions: i64 = 0
+    if !asked {
+        for v in cells.list_in(c, "overdue") {
+            let o = item_of(v)
+            if o.kind != "followup" { continue }
+            decisions += 1
+            let id = "crm-followup:${o.id}:${o.date}"
+            let about = cells.Obj.new()
+            about.text("kind", "followup")
+            about.text("activity", o.id)
+            about.text("who", o.who)
+            about.text("date", o.date)
+            let p = cells.Obj.new()
+            p.text("id", id)
+            p.text("title", "Follow-up with ${o.who} is ${o.days}d overdue")
+            p.text("detail", "\"${o.what}\" — due ${o.date}.\n\nYour answer is kept here and does not change the card; the book changes when you write to it.\ndone — it happened; tell the book (\"spoke to ${o.who}, …\").\nsnooze — not now; tell the book the new date, and it is asked again when that date passes.\ndrop — the promise no longer stands.")
+            p.set("options", cells.texts(["done", "snooze", "drop"]))
+            p.set("dueHours", cells.real(cells.counted(ctx.config, "dueHours", 72.0) ?? 0.0))
+            p.text("askedBy", "pipeline-tracker")
+            p.set("subject", about.done())
+            let e = cells.Obj.new()
+            e.text("type", "task.human.decision_requested")
+            e.text("idempotency_key", id)
+            e.set("payload", p.done())
+            emit.push(e.done())
+        }
+    }
+    let o = cells.Obj.new()
+    o.text("text", words)
+    o.set("counts", cells.child(c, "counts"))
+    o.whole("told", told)
+    o.whole("decisions", decisions)
+    o.set("emit", cells.list(emit))
+    cells.Done { output: o.done() }
+}

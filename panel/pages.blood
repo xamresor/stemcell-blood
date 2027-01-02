@@ -410,7 +410,7 @@ priv fn journal_page(room: std.sync.Shared<std.sync.Mutex<Room>>, v: Visit, a: [
     let before = if n > 1 { let h = "/panel/journal?page=${n - 1}$words"; html"<a href=\"$h\">Newer</a>" } else { html"" }
     let after = if got.len().to_i64() > ROWS { let h = "/panel/journal?page=${n + 1}$words"; html"<a href=\"$h\">Older</a>" } else { html"" }
     let checked = if office.field(a, "check").is_empty() { html"" } else {
-        let c = office.check(folder)
+        let c = office.check(folder, std.sync.Shared.with_mutex(room) { mut r => r.book.last.clone() })
         if c.bad.is_empty() { office.note("Checked ${c.lines} lines of ${c.days} days: each follows the one before it, none was changed or taken out by hand.", false) }
             else { office.note("Checked ${c.lines} lines of ${c.days} days, and something is wrong: ${std.text.join(c.bad, "; ")}.", true) }
     }

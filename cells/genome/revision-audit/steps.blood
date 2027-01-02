@@ -1,0 +1,367 @@
+/// revision-audit: what this machine runs, as text, against what its owner has asked for. A model compares, code keeps what holds.
+/// The same rules and words as genome/revision-audit/steps/*.ts of the release.
+namespace cells.revision_audit
+
+// ── what is here ──
+
+/// A name that ends in a field of the manifest, and the raw file beside it for what the engine does not read
+priv struct Here { m: cells.Manifest, raw: std.json.Value, root: str }
+
+/// Every worker under a folder whose manifest can be read; a broken one is not the business of this audit.
+priv fn catalog_of(folder: str) -> Vec<Here> needs { std.sys.Fs } {
+    let out: Vec<Here> = []
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return out }
+    let names = all.map { e => e.name.clone() }
+    names.sort()
+    for n in names {
+        let file = "$folder/$n/cell.toml"
+        if !cells.exists(file) { continue }
+        if (try cells.load_manifest(file)) is .Ok(m) && (try cells.load_toml(file)) is .Ok(raw) { out.push(Here { m: m.clone(), raw: raw.clone(), root: "$folder/$n" }) }
+    }
+    out
+}
+
+/// Where the files of a worker are: a shipped name cannot be taken by an own one.
+priv fn root_of(org: str, instance: str, name: str) -> str needs { std.sys.Fs } { cells.Place { root: org.clone(), instance: instance.clone() }.cell_root(name) }
+
+/// The last of the four files of settings that says something decides; a file that cannot be read means: not running.
+priv fn enabled(org: str, instance: str, name: str) -> bool needs { std.sys.Fs } {
+    let on = true
+    for f in ["$org/config/organism.json", "${root_of(org, instance, name)}/config.json", "$instance/out/config/organism.json", "$instance/out/config/cells/$name.json"] {
+        if !cells.exists(f) { continue }
+        let .Ok(v) = try cells.read_json(f) else { return false }
+        if cells.there(v, "enabled") { on = cells.bool_in(v, "enabled") != .Some(false) }
+    }
+    on
+}
+
+/// `list.slice(0, n)`: how many that are
+priv fn first_of(many: u64, n: f64) -> u64 {
+    if n != n { return 0 }
+    let k = std.f64.trunc(n)
+    if k >= many.to_f64() { many } else if k >= 0.0 { k.to_u64() } else if many.to_f64() + k > 0.0 { (many.to_f64() + k).to_u64() } else { 0 }
+}
+
+priv fn runs_of(folder: str, most: f64) -> std.json.Value needs { std.sys.Fs } fails { cells.Trouble } {
+    let (ok, failed, person) = (0i64, 0i64, 0i64)
+    let last: Option<str> = .None
+    let outcome = cells.rx(r"^outcome: (\w+)$", "m")?
+    let stamp = cells.rx("^ts: \"([^\"]+)\"$", "m")?
+    let names: Vec<str> = []
+    if (try std.sys.Fs.list(folder)) is .Ok(all) { for e in all { if e.name.ends_with(".md") { names.push(e.name.clone()) } } }
+    names.sort()
+    for i in 0..first_of(names.len(), most) {
+        let text = cells.read_loose("$folder/${names[names.len() - 1 - i]}")?
+        if outcome.at(text) is .Some(h) { match h.groups[1] { "ok" => ok += 1, "needs_human" => person += 1, "failed" => failed += 1, _ => {} } }
+        if last.is_none() && stamp.at(text) is .Some(h) { last = .Some(h.groups[1].clone()) }
+    }
+    let o = cells.Obj.new()
+    o.whole("ok", ok)
+    o.whole("failed", failed)
+    o.whole("needs_human", person)
+    o.maybe("last", last)
+    o.done()
+}
+
+priv fn description(root: str) -> str needs { std.sys.Fs } {
+    let .Ok(v) = try cells.read_json("$root/package.json") else { return "" }
+    cells.trimmed(cells.said(v, "description", ""))
+}
+
+priv fn or_dash(list: Vec<str>, dash: str) -> str { if list.is_empty() { dash.clone() } else { std.text.join(list, ", ") } }
+
+priv fn facts(h: Here, instance: str, org: str, most: f64) -> (std.json.Value, str) needs { std.sys.Fs } fails { cells.Trouble } {
+    let domain = cells.str_in(h.raw, "domain") ?? ""
+    let about = description(root_of(org, instance, h.m.name))
+    let health = cells.child(h.raw, "health")
+    let wants: Vec<str> = []
+    for w in [("env", "env"), ("config", "config"), ("commands", "command")] { for x in cells.strs_in(health, w.0) { wants.push("${w.1} $x") } }
+    let steps: Vec<std.json.Value> = []
+    let told: Vec<str> = []
+    for s in h.m.steps {
+        let o = cells.Obj.new()
+        o.text("name", s.name)
+        o.text("executor", s.executor)
+        let when = s.when ?? ""
+        if !when.is_empty() { o.text("when", when) }
+        steps.push(o.done())
+        told.push("${s.name}(${s.executor}${if when.is_empty() { "" } else { ", when $when" }})")
+    }
+    let runs = runs_of("$instance/runs/${h.m.name}", most)?
+    let chain = h.m.workflow ?? ""
+    let o = cells.Obj.new()
+    o.text("name", h.m.name)
+    o.text("domain", domain)
+    if !chain.is_empty() { o.text("workflow", chain) }
+    o.set("enabled", cells.truth(true))
+    o.text("description", about)
+    o.set("consumes", cells.texts(h.m.consumes))
+    o.set("produces", cells.texts(h.m.produces))
+    o.set("effects", cells.texts(h.m.effects))
+    o.set("steps", cells.list(steps))
+    o.set("health", cells.texts(wants))
+    o.set("runs", runs.clone())
+    let last = cells.str_in(runs, "last") ?? ""
+    let lines: Vec<str> = ["## ${h.m.name} ($domain${if chain.is_empty() { "" } else { " · chain $chain" }})"]
+    if !about.is_empty() { lines.push("what it is for: $about") }
+    lines.push("takes: ${or_dash(h.m.consumes, "—")} → gives: ${or_dash(h.m.produces, "—")}")
+    lines.push("steps: ${std.text.join(told, " → ")}")
+    lines.push("effects: ${or_dash(h.m.effects, "none")}${if wants.is_empty() { "" } else { " · needs: ${std.text.join(wants, ", ")}" }}")
+    lines.push("runs: ok ${cells.word(runs, "ok")} · failed ${cells.word(runs, "failed")} · needs_human ${cells.word(runs, "needs_human")}${if last.is_empty() { " · never ran here" } else { " · last ${cells.cut(last, 10)}" }}")
+    (o.done(), std.text.join(lines, "\n"))
+}
+
+priv fn schedule(files: Vec<str>) -> str needs { std.sys.Fs } {
+    for f in files {
+        let .Ok(v) = try cells.read_json(f) else { continue }
+        let all = cells.child(v, "entries")
+        if v.is_null() || !(all.is_null() || all is .List { .. }) { continue }
+        let lines = cells.list_in(v, "entries").map { e =>
+            "- ${cells.word(e, "emit")}: every ${cells.word(e, "every")}${if cells.there(e, "atHour") { " at ${cells.word(e, "atHour")}:00" } else { "" }}${if cells.truthy(e, "why") { " — ${cells.word(e, "why")}" } else { "" }}"
+        }
+        return if lines.is_empty() { "(empty)" } else { std.text.join(lines, "\n") }
+    }
+    "(no schedule found)"
+}
+
+pub fn gather(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let rows = cells.list_in(ctx.input, "rows")
+    let org = std.path.normalize("${ctx.paths.cell_root}/../..")
+    let instance = ctx.paths.instance
+    let most = cells.setting(ctx.config, "runsPerCell", 50.0)
+    let all = catalog_of("$org/genome")
+    // the workers of this machine count too; a name that ships is in the list already
+    for h in catalog_of("$instance/genome") { let new = true; for x in all { if x.m.name == h.m.name { new = false } }; if new { all.push(h.clone()) } }
+    let catalog: Vec<std.json.Value> = []
+    let on: Vec<std.json.Value> = []
+    let told: Vec<str> = []
+    for h in all {
+        let runs_here = enabled(org, instance, h.m.name)
+        let c = cells.Obj.new()
+        c.text("name", h.m.name)
+        c.set("consumes", cells.texts(h.m.consumes))
+        c.set("produces", cells.texts(h.m.produces))
+        c.set("enabled", cells.truth(runs_here))
+        catalog.push(c.done())
+        if runs_here { let f = facts(h, instance, org, most)?; on.push(f.0.clone()); told.push(f.1.clone()) }
+    }
+    let lines = rows.map { r => "- ${cells.word(r, "id")}${if cells.truthy(r, "implicit") { " (implicit — a question)" } else { "" }}: ${cells.word(r, "requirement")}\n  owner's words: «${cells.word(r, "quote")}»" }
+    let o = cells.Obj.new()
+    o.whole("sent", rows.len().to_i64())
+    o.set("version", cells.real(cells.setting(ctx.input, "version", 0.0)))
+    o.set("rows", cells.list(rows))
+    o.text("rowsText", if lines.is_empty() { "(no rows)" } else { std.text.join(lines, "\n") })
+    o.set("cells", cells.list(on))
+    o.text("cellsText", std.text.join(told, "\n\n"))
+    o.text("scheduleText", schedule(["$instance/out/config/schedule.json", "$org/config/schedule.json"]))
+    o.set("catalog", cells.list(catalog))
+    cells.Done { output: o.done() }
+}
+
+// ── what the model says about it ──
+
+priv struct Audit { verdicts: Vec<std.json.Value>, proposals: Vec<std.json.Value>, problems: Vec<str> }
+
+/// A list of words, or one text with commas
+priv fn strs(v: std.json.Value, name: str) -> Vec<str> {
+    let parts = if cells.str_in(v, name) is .Some(s) { s.split(",").map { x => x.clone() } } else { cells.list_in(v, name).map { x => cells.shown(x) } }
+    parts.map { x => cells.trimmed(x) }.filter { x => !x.is_empty() }
+}
+
+priv fn field(v: std.json.Value, name: str) -> str { cells.trimmed(cells.said(v, name, "")) }
+
+/// Everything that is asked of a type here is given by one worker already, and everything that it gives
+priv fn holds(all: Vec<str>, some: Vec<str>) -> bool { for x in some { if !all.contains(x) { return false } }; true }
+
+priv fn proposal(o: std.json.Value, ids: std.Set<str>, names: std.Set<str>, catalog: Vec<std.json.Value>, kebab: cells.Rx, kind_of: cells.Rx) -> Result<std.json.Value, str> {
+    let kind = cells.word(o, "proposal")
+    let serves = strs(o, "for").filter { id => ids.contains(id) }
+    let p = cells.Obj.new()
+    p.text("kind", kind)
+    if kind == "forge" {
+        let name = field(o, "name")
+        let takes = strs(o, "consumes").filter { t => kind_of.is(t) }
+        let gives = strs(o, "produces").filter { t => kind_of.is(t) }
+        if !kebab.is(name) { return .Err("forge: \"$name\" is not a kebab-case cell name") }
+        if names.contains(name) { return .Err("forge: \"$name\" is already a cell") }
+        if takes.is_empty() || gives.is_empty() { return .Err("forge $name: a cell needs at least one occasion in and one out (task.<domain>.<what>)") }
+        if serves.is_empty() { return .Err("forge $name: serves no requirement") }
+        // a person is not asked about what is there already
+        let same = catalog.filter { c => holds(cells.strs_in(c, "consumes"), takes) && holds(cells.strs_in(c, "produces"), gives) }.map { c => cells.word(c, "name") }
+        if !same.is_empty() { return .Err("forge $name: ${std.text.join(same, ", ")} already takes and gives exactly that — amend it instead") }
+        let domain = cells.trimmed(cells.said(o, "domain", "revision"))
+        let chain = field(o, "workflow")
+        p.text("name", name)
+        p.text("domain", if domain.is_empty() { "revision" } else { domain })
+        if !chain.is_empty() { p.text("workflow", chain) }
+        p.set("consumes", cells.texts(takes))
+        p.set("produces", cells.texts(gives))
+        p.text("purpose", field(o, "purpose"))
+        p.set("for", cells.texts(serves))
+        return .Ok(p.done())
+    }
+    if kind != "amend" && kind != "retire" { return .Err("unknown proposal kind: $kind") }
+    let cell = field(o, "cell")
+    let what = field(o, "what")
+    if !names.contains(cell) { return .Err("$kind: \"$cell\" is not a cell of this organism") }
+    if kind == "amend" && serves.is_empty() { return .Err("amend $cell: serves no requirement") }
+    if cells.js_len(what) < 5 { return .Err("$kind $cell: no explanation") }
+    p.text("cell", cell)
+    p.set("for", cells.texts(serves))
+    p.text("what", what)
+    .Ok(p.done())
+}
+
+priv fn verdict(id: str, status: str, by: Vec<str>, why: str) -> std.json.Value {
+    let v = cells.Obj.new()
+    v.text("id", id)
+    v.text("status", status)
+    v.set("by", cells.texts(by))
+    v.text("why", why)
+    v.done()
+}
+
+/// The lines of the model against what it was sent: what holds up, and every refusal by name
+priv fn read_audit(answer: str, g: std.json.Value) -> Audit fails { cells.Trouble } {
+    let a = Audit { verdicts: [], proposals: [], problems: [] }
+    let rows = cells.list_in(g, "rows")
+    let catalog = cells.list_in(g, "catalog")
+    let ids: std.Set<str> = std.Set.new()
+    for r in rows { if cells.str_in(r, "id") is .Some(id) { ids.insert(id) } }
+    let names: std.Set<str> = std.Set.new()
+    for c in catalog { names.insert(cells.word(c, "name")) }
+    let seen: std.Set<str> = std.Set.new()
+    let kebab = cells.rx(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")?
+    let kind_of = cells.rx(r"^task\.[a-z0-9_]+\.[a-z0-9_]+$")?
+    for raw in answer.split("\n") {
+        let line = cells.trimmed(raw)
+        if line.is_empty() || line.starts_with("```") { continue }
+        if !line.starts_with("{") { a.problems.push("a line that is not an object: ${cells.cut(line, 60)}"); continue }
+        let .Ok(v) = try std.json.Value.parse(line) else { a.problems.push("unparseable line: ${cells.cut(line, 60)}"); continue }
+        let o = cells.normal(v)
+        if cells.str_in(o, "proposal").is_some() {
+            match proposal(o, ids, names, catalog, kebab, kind_of) { .Ok(p) => a.proposals.push(p.clone()), .Err(why) => a.problems.push(why.clone()) }
+            continue
+        }
+        let id = field(o, "id")
+        let status = cells.lower(field(o, "status"))
+        if !ids.contains(id) { a.problems.push("a verdict for a requirement that was never sent: ${if id.is_empty() { "(empty)" } else { id }}"); continue }
+        if seen.contains(id) { a.problems.push("two verdicts for $id — the second is ignored"); continue }
+        if status != "covered" && status != "partial" && status != "missing" { a.problems.push("$id: status \"$status\" is not covered | partial | missing"); continue }
+        let by: Vec<str> = []
+        for c in strs(o, "by") { if names.contains(c) { by.push(c.clone()) } else { a.problems.push("$id: names a cell that is not there: $c") } }
+        seen.insert(id.clone())
+        if status != "missing" && by.is_empty() { a.problems.push("$id: $status by nobody — that is missing"); status = "missing" }
+        a.verdicts.push(verdict(id, status, by, field(o, "why")))
+    }
+    for r in rows { let id = cells.word(r, "id"); if cells.str_in(r, "id").is_none() || !seen.contains(id) { a.problems.push("no verdict for $id") } }
+    a
+}
+
+priv fn in_cell(s: str) -> str { s.replace("|", "\\|") }
+
+priv fn listed(p: std.json.Value, name: str) -> str { std.text.join(cells.strs_in(p, name), ", ") }
+
+priv fn render(version: str, a: Audit, rows: Vec<std.json.Value>) -> str {
+    let wanted = cells.by_id(rows) { r => cells.said(r, "requirement", "") }
+    let out: Vec<str> = ["# Аудит — ревизия $version", "", "| id | требование | статус | чем | почему |", "|---|---|---|---|---|"]
+    for v in a.verdicts { let id = cells.word(v, "id"); out.push("| $id | ${in_cell(wanted.get(id) ?? "")} | ${cells.word(v, "status")} | ${or_dash(cells.strs_in(v, "by"), "—")} | ${in_cell(cells.word(v, "why"))} |") }
+    for l in ["", "## Предложения", ""] { out.push(l.clone()) }
+    if a.proposals.is_empty() { out.push("нет — всё, что написано, покрыто") }
+    for p in a.proposals {
+        out.push(if cells.word(p, "kind") == "forge" { "- **forge `${cells.word(p, "name")}`** (${listed(p, "for")}): ${cells.word(p, "purpose")} — takes ${listed(p, "consumes")} → gives ${listed(p, "produces")}" } else { "- **${cells.word(p, "kind")} `${cells.word(p, "cell")}`** (${or_dash(cells.strs_in(p, "for"), "—")}): ${cells.word(p, "what")}" })
+    }
+    if !a.problems.is_empty() { for l in ["", "## Отклонено проверкой", ""] { out.push(l.clone()) }; for p in a.problems { out.push("- $p") } }
+    "${std.text.join(out, "\n")}\n"
+}
+
+/// The question to the owner about one proposal
+priv fn question(p: std.json.Value, id: str, version: std.json.Value, due: f64) -> std.json.Value {
+    let kind = cells.word(p, "kind")
+    let serves = cells.strs_in(p, "for")
+    let tail = if serves.is_empty() { "" } else { " (${std.text.join(serves, ", ")})" }
+    let s = cells.Obj.new()
+    s.text("kind", kind)
+    let q = cells.Obj.new()
+    q.text("id", id)
+    if kind == "forge" {
+        let name = cells.word(p, "name")
+        q.text("title", "Выковать «$name»$tail")
+        q.text("detail", "${cells.word(p, "purpose")}\n\ntakes: ${listed(p, "consumes")}\ngives: ${listed(p, "produces")}\n\napprove — кузнец собирает клетку в стейдже; она попадёт в организм только пройдя тесты и health.\nskip — не сейчас.")
+        for f in ["name", "domain", "workflow"] { if cells.there(p, f) { s.set(f, cells.child(p, f)) } }
+        for f in ["consumes", "produces"] { s.text(f, std.text.join(cells.strs_in(p, f), ",")) }
+        for f in ["purpose", "for"] { s.set(f, cells.child(p, f)) }
+        s.set("revision", version.clone())
+        // only a yes makes a request to build out of it
+        let then = cells.Obj.new()
+        then.text("option", "approve")
+        then.text("type", "task.cell.build_requested")
+        s.set("emitOn", then.done())
+    } else {
+        q.text("title", "${if kind == "amend" { "Поправить" } else { "Убрать" }} «${cells.word(p, "cell")}»$tail")
+        q.text("detail", "${cells.word(p, "what")}\n\napprove — записать как принятое; кузнец, который правит существующие клетки, ещё не выкован, так что это решение ждёт его.\nskip — не сейчас.")
+        for f in ["cell", "what", "for"] { s.set(f, cells.child(p, f)) }
+        s.set("revision", version.clone())
+    }
+    q.set("options", cells.texts(["approve", "skip"]))
+    q.set("dueHours", cells.real(due))
+    q.text("askedBy", "revision-audit")
+    q.set("subject", s.done())
+    let l = cells.Obj.new()
+    l.text("type", "task.human.decision_requested")
+    l.text("idempotency_key", "$id:$kind:${cells.word(p, if kind == "forge" { "name" } else { "cell" })}")
+    l.set("payload", q.done())
+    l.done()
+}
+
+pub fn verify(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let g = ctx.gave("gather")
+    if g.is_null() { return cells.hand_over("gather produced nothing — nothing to verify against") }
+    let rows = cells.list_in(g, "rows")
+    let a = read_audit(cells.answer_of(ctx.gave("judge")), g)?
+    let version = cells.child(g, "version")
+    let name = if version.is_null() { "NaN" } else { cells.word(g, "version") }
+    let file = "${ctx.paths.cell_out}/audits/$name.md"
+    cells.write_text(file, render(name, a, rows))?
+    let kept = cells.Obj.new()
+    kept.set("version", version.clone())
+    kept.set("verdicts", cells.list(a.verdicts))
+    kept.set("proposals", cells.list(a.proposals))
+    kept.set("problems", cells.texts(a.problems))
+    cells.write_text("${ctx.paths.cell_out}/audits/$name.json", cells.pretty(kept.done()))?
+
+    let due = cells.setting(ctx.config, "dueHours", 168.0)
+    let asked = first_of(a.proposals.len(), cells.setting(ctx.config, "maxProposals", 12.0))
+    let emit: Vec<std.json.Value> = []
+    let sent: Vec<std.json.Value> = []
+    for i in 0..asked {
+        let id = "revision:$name:${i + 1}"
+        emit.push(question(a.proposals[i], id, version, due))
+        sent.push(cells.with(a.proposals[i], "decision", cells.text(id)))
+    }
+    let n = cells.Obj.new()
+    n.whole("rows", rows.len().to_i64())
+    for s in ["covered", "partial", "missing"] { let k: i64 = 0; for v in a.verdicts { if cells.word(v, "status") == s { k += 1 } }; n.whole(s, k) }
+    n.whole("proposals", a.proposals.len().to_i64())
+    n.whole("asked", asked.to_i64())
+    n.whole("problems", a.problems.len().to_i64())
+    let p = cells.Obj.new()
+    p.set("version", version)
+    p.set("verdicts", cells.list(a.verdicts))
+    p.set("proposals", cells.list(sent))
+    p.set("problems", cells.texts(a.problems))
+    p.set("counts", n.done())
+    p.text("file", file)
+    emit.push(cells.letter("task.revision.audited", p.done(), "revision-audited:$name"))
+    kept.set("counts", n.done())
+    kept.text("file", file)
+    let person: Option<str> = .None
+    if a.verdicts.len() < (rows.len() + 1) / 2 {
+        let why: Vec<str> = []
+        for x in a.problems { if why.len() < 3 { why.push(x.clone()) } }
+        person = .Some("the model returned ${a.verdicts.len()} usable verdicts out of ${rows.len()}: ${std.text.join(why, "; ")}")
+        emit = []
+    }
+    kept.set("emit", cells.list(emit))
+    cells.Done { output: kept.done(), evidence: [file], person }
+}

@@ -1,0 +1,134 @@
+/// Looks at one place outside all the time (cell/src/watch.ts). What a look finds is in the queue before the cursor moves, so
+/// whoever dies in between finds it again, and its key makes it one message.
+namespace cells
+
+pub struct WatchCtx { pub state: std.json.Value, pub config: std.json.Value, pub paths: Paths }
+
+pub struct Noticed { pub kind: str, pub payload: std.json.Value, pub key: str }
+
+pub struct Glance {
+    pub emit: Vec<Noticed>,
+    pub state: std.json.Value,
+    /// something here only a person can put right
+    pub person: Option<str> = .None,
+    pub note: Option<str> = .None,
+}
+
+/// A place that is away for a moment is no news. After this long a person hears of it, once.
+priv const TELL_AFTER_MS: i64 = 300_000
+
+pub struct Failing { times: u64 = 0, since: i64 = 0, told: bool = false }
+
+priv fn Cell.tell_watch(c: Cell, status: str, note: str, began: i64) needs { stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    let now = stem.Now.ms()
+    let l = Obj.new()
+    l.text("runId", "watch:${c.m.name}:$now")
+    l.text("cell", c.m.name)
+    l.text("step", "watch")
+    l.text("executor", "code")
+    l.whole("ms", now - began)
+    l.text("outputHash", "")
+    l.text("status", status)
+    l.text("note", note)
+    tell(l)?
+}
+
+/// A message that this worker announces outside of a run.
+pub fn Cell.announce(c: Cell, kind: str, payload: std.json.Value, key: str) needs { sql.Db, stem.Now, std.sys.Random, std.sys.Fs } fails { sql.Error, Trouble } {
+    if !c.m.produces.contains(kind) { fail Trouble.Failed { message: "${c.m.name} does not produce \"$kind\" — a window may only send what its cell declares (LAYERS R3)" } }
+    if key.trim().is_empty() { fail Trouble.Failed { message: "an envelope needs an idempotency key — without one a double-click is two messages" } }
+    let body = seal(Letter { kind: kind.clone(), payload: payload.clone(), source: c.m.name.clone(), key: key.clone(), done: true }, stem.Now.ms())
+    let wire = stem.Wire { idem_key: key.clone(), kind: kind.clone(), body }
+    for to in listeners(c.registry, kind) { if to != c.m.name { if c.bus.enqueue(to, wire, 0)? { c.ring() } } }
+    c.bus.record_output(c.m.name, wire)?
+}
+
+/// One look. How many it has brought.
+pub fn Cell.look(c: Cell) -> u64 needs { sql.Db, stem.Journal, stem.Now, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process } fails { sql.Error, Trouble } {
+    let began = stem.Now.ms()
+    let cursor = "${c.paths.cell_out}/cursor.json"
+    let state = if exists(cursor) { read_json(cursor)? } else { Obj.new().done() }
+    let asked = WatchCtx { state: state.clone(), config: c.config.clone(), paths: c.paths.clone() }
+    let seen = look_inside(c, asked)?
+    for e in seen.emit { c.announce(e.kind, e.payload, e.key)? }
+    if std.json.encode(seen.state) != std.json.encode(state) { save_json(cursor, seen.state)? }
+    if seen.person is .Some(why) { c.tell_watch("needs_human", why, began)? }
+    else if !seen.emit.is_empty() { c.tell_watch("ok", "${seen.emit.len()} new${match seen.note { .Some(n) => ", $n", .None => "" }}", began)? }
+    seen.emit.len()
+}
+
+/// Every watcher has a thread of its own: a look may take a minute.
+pub fn watch_places(cells: Vec<Cell>, over: std.tasks.CancelToken) needs { sql.Db, stem.Journal, stem.Now, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    if cells.is_empty() { return }
+    let last = cells[cells.len() - 1].clone()
+    scope {
+        let one = fork { watch_place(last, over) }
+        watch_places(cells[0..cells.len() - 1].to_vec(), over)
+        std.tasks.Task.join_ok(move one)
+    }
+}
+
+/// Looks until the work is over. A place that does not answer is asked again, more and more slowly.
+pub fn watch_place(c: Cell, over: std.tasks.CancelToken) needs { sql.Db, stem.Journal, stem.Now, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let f = Failing {}
+    while !over.is_cancelled() {
+        let began = stem.Now.ms()
+        let paused: Option<Option<str>> = try c.bus.paused()
+        if paused is .Some(.Some(_)) { let _ = over.wait_timeout(c.m.every_ms.to_u64() * 1_000_000); continue }
+        let seen: Result<u64, str> = try { .Ok(c.look()?) } catch { Trouble.Failed { message } | Trouble.Person { message } | Trouble.Silent { message, .. } | Trouble.Fault { message, .. } => .Err(message), _ => .Err("the store cannot be used") }
+        match seen {
+            .Ok(n) => {
+                if f.told { let _ = try c.tell_watch("ok", "it answers again", began) }
+                f = Failing {}
+                let rest = began + c.m.every_ms - stem.Now.ms()
+                if n == 0 && rest > 0 { let _ = over.wait_timeout(rest.to_u64() * 1_000_000) }
+            }
+            .Err(why) => {
+                if f.times == 0 { f.since = began }
+                f.times += 1
+                if !f.told && stem.Now.ms() - f.since >= TELL_AFTER_MS { f.told = true; let _ = try c.tell_watch("needs_human", "it has not answered for 5 minutes: $why", began) }
+                let wait: u64 = 2_000
+                for _ in 1..f.times { if wait < 60_000 { wait *= 2 } }
+                let _ = over.wait_timeout(std.num.min(wait, 60_000) * 1_000_000)
+            }
+        }
+    }
+}
+
+/// The look is a program of its own, this one once more, behind the walls when there are any: TLS belongs to one thread, and
+/// the thread of the queue has it already. A look takes two minutes at most.
+priv fn look_inside(c: Cell, w: WatchCtx) -> Glance needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let .Ok(me) = try std.sys.Process.self_path() else { fail Trouble.Failed { message: "this program does not know where it lies" } }
+    let q = Obj.new()
+    q.set("state", w.state.clone())
+    q.set("config", w.config.clone())
+    q.set("paths", w.paths.value())
+    let out = try { run_program(behind_walls(c.around, [me, "look-inside", c.m.name.clone()]), c.paths.cell_root, .Some(c.around.env.clone()), "${std.json.encode(q.done())}\n", 120_000)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail Trouble.Failed { message: "The operation was aborted due to timeout" }
+        std.sys.IoError { kind, .. } => fail Trouble.Failed { message: "its watcher could not be started in its jail: $kind" }
+    }
+    let r = normal(std.json.Value.parse(out.stdout.trim()) ?? std.json.Value.Null)
+    if str_in(r, "error") is .Some(why) { fail Trouble.Failed { message: why } }
+    if !there(r, "emit") { fail Trouble.Failed { message: "its watcher wrote no answer: ${cut(out.stderr.trim(), 300)}" } }
+    let emit: Vec<Noticed> = []
+    for e in list_in(r, "emit") { emit.push(Noticed { kind: str_in(e, "type") ?? "", payload: child(e, "payload"), key: str_in(e, "key") ?? "" }) }
+    Glance { emit, state: child(r, "state"), person: str_in(r, "person"), note: str_in(r, "note") }
+}
+
+/// The other side of it.
+pub fn serve_look(cell: str, line: str) -> str needs { Web, std.sys.Fs, std.sys.Env } {
+    let q = normal(std.json.Value.parse(line) ?? std.json.Value.Null)
+    let r = Obj.new()
+    match (try run_look(cell, WatchCtx { state: child(q, "state"), config: child(q, "config"), paths: read_paths(child(q, "paths")) })) {
+        .Ok(l) => {
+            let emit: Vec<std.json.Value> = []
+            for e in l.emit { let o = Obj.new(); o.text("type", e.kind); o.set("payload", e.payload.clone()); o.text("key", e.key); emit.push(o.done()) }
+            r.set("emit", list(emit))
+            r.set("state", l.state.clone())
+            r.maybe("person", l.person)
+            r.maybe("note", l.note)
+        }
+        .Err(t) => r.text("error", t.message())
+    }
+    std.json.encode(r.done())
+}

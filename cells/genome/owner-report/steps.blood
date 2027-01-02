@@ -1,0 +1,245 @@
+/// owner-report: one short letter to the owner, once a week or every day: what needs a hand, what was done, what it took.
+/// The same words as genome/owner-report/steps/*.ts of the release.
+namespace cells.owner_report
+
+priv const DAY: i64 = 86_400_000
+/// After a longer silence the rest is history, and a letter cannot tell it.
+priv const MOST_DAYS: i64 = 31
+priv const MOST_NAMES: u64 = 6
+
+priv fn n(v: std.json.Value, name: str) -> f64 { cells.num_in(v, name) ?? 0.0 }
+priv fn shown(v: std.json.Value, name: str) -> str { cells.said(v, name, "") }
+
+// ── what is kept: the questions that wait, and the report that was written last ──
+
+priv fn file_of(ctx: cells.Ctx) -> str { "${ctx.paths.cell_out}/memory.json" }
+
+priv fn read_memory(ctx: cells.Ctx) -> cells.Obj needs { std.sys.Fs } fails { cells.Trouble } {
+    let m = if cells.exists(file_of(ctx)) { cells.Obj.of(cells.read_json(file_of(ctx))?) } else { cells.Obj.new() }
+    m.set("questions", cells.list(cells.list_in(m.done(), "questions")))
+    m
+}
+
+priv fn write_memory(ctx: cells.Ctx, m: cells.Obj) needs { std.sys.Fs } fails { cells.Trouble } {
+    let aside = "${file_of(ctx)}.tmp"
+    cells.write_text(aside, cells.pretty(m.done()))?
+    try { std.sys.Fs.rename(aside, file_of(ctx))? } catch { e => fail cells.io_trouble(e) }
+}
+
+// ── is it time ──
+
+/// The day, or the Monday of its week, in the zone of the owner
+priv fn span(zone: time.TimeZone, ms: i64, daily: bool) -> str {
+    let day = cells.day_in(zone, ms)
+    if daily { return day }
+    let at = (cells.ms_of("${day}T12:00:00Z") ?? 0) / DAY
+    // 1970-01-01 was a Thursday
+    stem.stamp((at - (at + 3) % 7) * DAY)[0..10].clone()
+}
+
+/// From when to tell. Nothing: this week, or this day, has had its report.
+priv fn due_since(last: std.json.Value, key: str, now: i64, daily: bool, zone_name: str) -> Option<str> needs { std.sys.Fs } fails { cells.Trouble } {
+    // the same message again: its letter may not have left
+    if !last.is_null() && cells.str_in(last, "key") == .Some(key.clone()) { return cells.str_in(last, "since") }
+    let from = now - (if daily { 1 } else { 7 }) * DAY
+    if !last.is_null() {
+        let until = cells.ms_of(shown(last, "until")) ?? 0
+        let zone = cells.zone_of(zone_name)?
+        if span(zone, until, daily) == span(zone, now, daily) { return .None }
+        from = until
+    }
+    .Some(stem.stamp(std.num.max(from, now - MOST_DAYS * DAY)))
+}
+
+/// What has become of the questions after this message.
+priv fn heard(all: Vec<std.json.Value>, kind: str, input: std.json.Value, at: str) -> Vec<std.json.Value> {
+    let asked = cells.child(input, "decisionRequest")
+    let about = if asked.is_null() { input.clone() } else { asked }
+    let id = cells.str_in(about, "id") ?? ""
+    if id.is_empty() { return all.clone() }
+    let out: Vec<std.json.Value> = []
+    let known = false
+    for q in all {
+        let mine = cells.str_in(q, "id") == .Some(id.clone())
+        if mine { known = true }
+        if mine && kind == "task.human.decided" { continue }
+        if mine && kind == "task.human.decision_overdue" && !cells.yes_in(q, "missed") { let o = cells.Obj.of(q); o.text("missed", at); out.push(o.done()) } else { out.push(q.clone()) }
+    }
+    if !known && kind != "task.human.decided" && kind != "task.human.decision_overdue" {
+        let o = cells.Obj.new()
+        o.text("id", id)
+        o.text("title", cells.str_in(about, "title") ?? "")
+        o.text("at", at)
+        out.push(o.done())
+    }
+    out
+}
+
+pub fn remember(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let m = read_memory(ctx)?
+    let now = stem.Now.ms()
+    let o = cells.Obj.new()
+    if ctx.kind != "task.ops.report_due" {
+        let questions = heard(cells.list_in(m.done(), "questions"), ctx.kind, ctx.input, stem.stamp(now))
+        m.set("questions", cells.list(questions))
+        write_memory(ctx, m)?
+        o.whole("due", 0)
+        o.whole("waiting", questions.len().to_i64())
+        return cells.Done { output: o.done(), evidence: [file_of(ctx)] }
+    }
+    match due_since(cells.child(m.done(), "last"), ctx.message_key, now, cells.said(ctx.config, "every", "week") == "day", cells.said(ctx.config, "timezone", "UTC"))? {
+        .Some(since) => { o.whole("due", 1); o.text("since", since) }
+        .None => o.whole("due", 0)
+    }
+    cells.Done { output: o.done() }
+}
+
+// ── the letter ──
+
+priv fn usd(x: f64) -> str { if x > 0.0 && x < 0.01 { "< ${cells.dollars("0.01")}" } else { cells.usd2(x) } }
+priv fn paid(spend: std.json.Value) -> f64 { n(spend, "costUsd") + n(spend, "countedUsd") }
+
+priv fn why(v: std.json.Value) -> str {
+    let note = shown(v, "note")
+    if note.is_empty() { "" } else if cells.js_len(note) > 160 { ": ${cells.cut(note, 160)}…" } else { ": $note" }
+}
+
+priv fn part(title: str, lines: Vec<str>, mut out: Vec<str>) {
+    if lines.is_empty() { return }
+    let all = title.clone()
+    for l in lines { all.push("\n· $l") }
+    out.push(all)
+}
+
+/// `a 3, b 1`: the workers that have a number under this name
+priv fn with_number(rows: Vec<std.json.Value>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { if cells.yes_in(r, name) { out.push("${shown(r, "cell")} ${shown(r, name)}") } }
+    out
+}
+
+/// The letter, and its subject for a mailbox.
+pub fn letter(view: std.json.Value, questions: Vec<std.json.Value>, ru: bool, zone: time.TimeZone) -> (str, str) {
+    let since = shown(view, "since")
+    let needs_: Vec<str> = []
+    let open: Vec<std.json.Value> = []
+    let missed: u64 = 0
+    for q in questions { if !cells.yes_in(q, "missed") { open.push(q.clone()) } else if shown(q, "missed") >= since { missed += 1 } }
+    if !open.is_empty() {
+        let first = cells.day_words(zone, shown(open[0], "at"), ru)
+        let title = shown(open[0], "title")
+        needs_.push(if ru { "ждут ответа: ${open.len()}, дольше всех с $first${if title.is_empty() { "" } else { ": «$title»" }}" } else { "questions that wait: ${open.len()}, the oldest since $first${if title.is_empty() { "" } else { ": \"$title\"" }}" })
+    }
+    if missed > 0 { needs_.push(if ru { "остались без ответа, срок вышел: $missed" } else { "questions that nobody answered in time: $missed" }) }
+    let trouble = cells.list_in(view, "trouble")
+    for t in trouble {
+        if cells.yes_in(t, "until") { continue }
+        let from = cells.day_words(zone, shown(t, "since"), ru)
+        needs_.push(if ru { "${shown(t, "cell")} стоит с $from, попыток: ${shown(t, "times")}${why(t)}" } else { "${shown(t, "cell")} stands since $from (${shown(t, "times")} times)${why(t)}" })
+    }
+    for h in cells.list_in(view, "handed") { needs_.push("${shown(h, "cell")} ${if ru { "отдал тебе" } else { "left to you" }}: ${shown(h, "times")}${why(h)}") }
+    let queue = cells.list_in(view, "queue")
+    let dead = with_number(queue, "dead")
+    if !dead.is_empty() { needs_.push("${if ru { "брошены после всех попыток" } else { "messages given up after every try" }}: ${cells.first_ones(dead, MOST_NAMES)}") }
+    let waiting = with_number(queue, "waiting")
+    if !waiting.is_empty() { needs_.push("${if ru { "ждут денег или модели" } else { "wait for money or for the model" }}: ${cells.first_ones(waiting, MOST_NAMES)}") }
+
+    let done: Vec<str> = []
+    let deeds = cells.list_in(view, "deeds")
+    if !deeds.is_empty() {
+        let allowed = 0.0f64
+        for d in deeds { allowed += n(d, "allowed") }
+        let list = cells.first_ones(deeds.map { d => "${shown(d, "what")} ${shown(d, "times")}" }, MOST_NAMES)
+        let yes = if allowed == 0.0 { "" } else if ru { "; ты разрешил сам: ${cells.js_number(allowed)}" } else { "; you had said yes to ${cells.js_number(allowed)}" }
+        done.push("${if ru { "сделано снаружи" } else { "done outside this machine" }}: $list$yes")
+    }
+    let workers = cells.list_in(view, "workers")
+    let runs = 0.0f64
+    let no_lines = false
+    for x in workers { runs += n(x, "runs"); if !cells.there(x, "gave") { no_lines = true } }
+    let by_gave = workers.clone()
+    by_gave.sort_by({ a, b => cells.bigger_first(n(a, "gave"), n(b, "gave")) })
+    let gave = with_number(by_gave, "gave")
+    let many = cells.js_number(runs)
+    if !gave.is_empty() { done.push("${if ru { "результаты" } else { "results" }}: ${cells.first_ones(gave, MOST_NAMES)}") }
+    else if runs != 0.0 { done.push(if no_lines { if ru { "запусков: $many" } else { "runs: $many" } } else if ru { "работники смотрели $many раз, дел не нашлось" } else { "the workers looked $many times and found nothing to do" }) }
+    for t in trouble {
+        if !cells.yes_in(t, "until") { continue }
+        let from = cells.day_words(zone, shown(t, "since"), ru)
+        let until = cells.day_words(zone, shown(t, "until"), ru)
+        done.push(if ru { "${shown(t, "cell")} снова работает, стоял с $from по $until" } else { "${shown(t, "cell")} works again. It stood from $from to $until" })
+    }
+    let code = cells.list_in(view, "code")
+    for c in code {
+        if shown(c, "state") != "on" || cells.yes_in(c, "back") || shown(c, "stateSince") < since { continue }
+        let k = cells.child(c, "checked")
+        let at = "${shown(c, "cell")}/${shown(c, "step")}"
+        done.push(if ru { "$at: вместо модели теперь отвечает код, версия ${shown(c, "version")}, верно ${shown(k, "matched")} из ${shown(k, "judged")}" } else { "$at: code answers now instead of the model, version ${shown(c, "version")}, right in ${shown(k, "matched")} of ${shown(k, "judged")}" })
+    }
+    for c in code {
+        if !cells.yes_in(c, "givenUp") || shown(c, "state") == "off" || shown(c, "tried") < since { continue }
+        let at = "${shown(c, "cell")}/${shown(c, "step")}"
+        let tries = shown(c, "misses")
+        done.push(match cells.num_in(c, "now") {
+            .None => if ru { "$at: кодом этот шаг не становится, попыток подряд без пользы: $tries" } else { "$at: this step does not become code, tries in a row without gain: $tries" }
+            .Some(x) => if ru { "$at: дальше код не идёт, попыток подряд без пользы: $tries. Он даёт ${cells.round(x * 100.0)}% ответов модели, остальное за ней" } else { "$at: its code gets no further, tries in a row without gain: $tries. It gives ${cells.round(x * 100.0)}% of the model's answers, and the rest stays with the model" }
+        })
+    }
+
+    let money: Vec<str> = []
+    let spend = cells.child(view, "spend")
+    let asked = shown(view, "asked")
+    if paid(spend) != 0.0 {
+        let payers: Vec<str> = []
+        for x in workers { let p = paid(cells.child(x, "spend")); if p > 0.0 { payers.push("${shown(x, "cell")} ${usd(p)}") } }
+        let by = if payers.len() > 1 { " (${cells.first_ones(payers, MOST_NAMES)})" } else { "" }
+        money.push(if ru { "потрачено: ${usd(paid(spend))}, вопросов к моделям: $asked$by" } else { "spent: ${usd(paid(spend))}, questions to models: $asked$by" })
+    } else if cells.yes_in(view, "asked") { money.push(if ru { "вопросов к моделям: $asked, по подписке" } else { "questions to models: $asked, on the subscription" }) }
+    if cells.yes_in(spend, "countedUsd") { money.push("${if ru { "у части вызовов цена неизвестна, за них учтено" } else { "the price of some calls is not known, counted for them" }}: ${usd(n(spend, "countedUsd"))}") }
+    let budget = cells.child(view, "budget")
+    let limit = n(budget, "limitUsd")
+    if n(budget, "spentUsd") > 0.0 { let left = usd(std.f64.max(0.0, limit - n(budget, "spentUsd"))); money.push(if ru { "осталось: $left из ${usd(limit)}" } else { "left: $left of ${usd(limit)}" }) }
+    let answers = 0.0f64
+    let saved = 0.0f64
+    for s in cells.list_in(view, "saved") { answers += n(s, "answers"); saved += n(s, "usd") }
+    if answers != 0.0 {
+        let about = if saved == 0.0 { "" } else if ru { " около ${usd(saved)}" } else { " about ${usd(saved)}" }
+        money.push(if ru { "сбережено$about: код ответил вместо модели ${cells.js_number(answers)} раз" } else { "saved$about: code answered ${cells.js_number(answers)} times instead of the model" })
+    }
+
+    let from = cells.day_words(zone, since, ru)
+    let to = cells.day_words(zone, shown(view, "until"), ru)
+    let subject = if ru { "Отчёт: $from — $to" } else { "Report, $from to $to" }
+    let parts: Vec<str> = [subject.clone()]
+    if needs_.is_empty() { parts.push(if ru { "Твоя рука не нужна: ничего не стоит, и никто не ждёт." } else { "Nothing needs you: nothing stands still, and nobody waits." }) } else { part(if ru { "Нужна твоя рука" } else { "Needs you" }, needs_, mut parts) }
+    if runs == 0.0 && done.is_empty() { parts.push(if ru { "Никто не работал: ни одного запуска." } else { "Nobody worked: not a single run." }) } else { part(if ru { "Сделано" } else { "Done" }, done, mut parts) }
+    part(if ru { "Деньги" } else { "Money" }, money, mut parts)
+    let copied = shown(view, "copied")
+    parts.push(if copied.is_empty() { if ru { "Копии этой машины нет: умрёт диск, и всё это пропадёт. Сделать: stem-cell copy <папка>" } else { "There is no copy of this machine: if its disk dies, all of this is gone. To make one: stem-cell copy <folder>" } } else { let day = cells.day_words(zone, copied, ru); if ru { "Последняя копия этой машины: $day." } else { "The last copy of this machine is of $day." } })
+    (subject, std.text.join(parts, "\n\n"))
+}
+
+pub fn write(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let view = ctx.gave("look")
+    let m = read_memory(ctx)?
+    let questions = cells.list_in(m.done(), "questions")
+    let named = cells.said(ctx.config, "timezone", "")
+    let zone = cells.zone_of(if named.is_empty() { "UTC" } else { named })?
+    let (subject, words) = letter(view, questions, cells.str_in(ctx.config, "language") == .Some("ru"), zone)
+    let since = shown(view, "since")
+    let left: Vec<std.json.Value> = []
+    for q in questions { if !cells.yes_in(q, "missed") || shown(q, "missed") >= since { left.push(q.clone()) } }
+    let last = cells.Obj.new()
+    last.text("key", ctx.message_key)
+    last.text("since", since)
+    last.text("until", shown(view, "until"))
+    let kept = cells.Obj.new()
+    kept.set("questions", cells.list(left))
+    kept.set("last", last.done())
+    write_memory(ctx, kept)?
+    let o = cells.Obj.new()
+    o.text("to", cells.said(ctx.config, "to", "owner"))
+    o.text("subject", subject)
+    o.text("text", words)
+    cells.Done { output: o.done(), evidence: [file_of(ctx)] }
+}

@@ -1,0 +1,147 @@
+/// The questions that wait for a person, and the question as it goes to the place where the owner is asked. The same rules and
+/// words as genome/human-inbox/steps/decisions.mjs and ask.mjs of the release. A missed deadline is never a yes.
+namespace cells.human_inbox
+
+priv fn field(v: std.json.Value, name: str) -> str { cells.said(v, name, "") }
+priv fn state_of(d: std.json.Value) -> str { field(d, "state") }
+
+/// `a ?? b ?? c` over two objects, as text
+priv fn either_of(a: std.json.Value, name: str, b: std.json.Value, other: str, fallback: str) -> str { cells.said(a, name, cells.said(b, other, fallback)) }
+
+/// A question out of a message, or what is wrong with it.
+pub fn decision_from(p: std.json.Value, now: i64, config: std.json.Value) -> Result<cells.Obj, Vec<str>> {
+    let options: Vec<str> = []
+    for o in cells.list_in(p, "options") { if !cells.shown(o).is_empty() { options.push(cells.shown(o)) } }
+    let problems: Vec<str> = []
+    let id = cells.strip(field(p, "id"))
+    let title = cells.strip(field(p, "title"))
+    if id.is_empty() { problems.push("a decision needs an id — it is what makes answering it twice harmless") }
+    if title.is_empty() { problems.push("a decision needs a title a person can read in a list") }
+    if options.len() < 2 { problems.push("a decision needs at least two options — one option is an announcement") }
+    if cells.there(p, "words_for") && !(cells.str_in(p, "words_for") is .Some(w) && options.contains(w)) { problems.push("words_for names ${std.json.encode(cells.child(p, "words_for"))}, which is not one of the options") }
+    if !problems.is_empty() { return .Err(problems) }
+    let hours = if cells.child(p, "dueHours").is_null() { cells.counted(config, "defaultDueHours", 48.0) } else { cells.counted(p, "dueHours", 48.0) } ?? 48.0
+    let d = cells.Obj.new()
+    d.text("id", id)
+    d.text("title", title)
+    if cells.yes_in(p, "detail") { d.text("detail", field(p, "detail")) }
+    d.set("options", cells.texts(options))
+    let named = cells.child(p, "labels")
+    if named.is_object() || named.is_array() {
+        let labels = cells.Obj.new()
+        for o in options { if cells.yes_in(named, o) { labels.text(o, field(named, o)) } }
+        d.set("labels", labels.done())
+    }
+    if cells.there(p, "words_for") { d.set("wordsFor", cells.child(p, "words_for")); d.text("wordsFrom", field(p, "words_from")) }
+    d.text("owner", cells.strip(either_of(p, "owner", config, "defaultOwner", "unassigned")))
+    d.text("dueAt", stem.stamp((now.to_f64() + hours * 3_600_000.0).to_i64()))
+    d.text("createdAt", stem.stamp(now))
+    if cells.there(p, "subject") { d.set("subject", cells.child(p, "subject")) }
+    if cells.yes_in(p, "askedBy") { d.text("askedBy", field(p, "askedBy")) }
+    d.text("state", "open")
+    .Ok(d)
+}
+
+pub fn find(store: Vec<std.json.Value>, id: str) -> Option<std.json.Value> { for d in store { if cells.str_in(d, "id") == .Some(id.clone()) { return .Some(d.clone()) } }; .None }
+
+pub fn replaced(store: Vec<std.json.Value>, id: str, by: std.json.Value) -> Vec<std.json.Value> { store.map { d => if cells.str_in(d, "id") == .Some(id.clone()) { by.clone() } else { d.clone() } } }
+
+priv fn quoted(s: str) -> str { std.json.encode(cells.text(s)) }
+priv fn someone(who: str) -> str { if who.is_empty() { "unknown" } else { who.clone() } }
+
+/// What a person chose, or why it is not taken. An option that nobody offered is none, and what is settled stays.
+pub fn decide(store: Vec<std.json.Value>, id: str, chose: str, who: str, now: i64, key: str, words: str) -> Result<std.json.Value, str> {
+    let .Some(d) = find(store, id) else { return .Err("no decision ${quoted(id)} is waiting") }
+    // the same message again: the answer was kept, and the process died before anybody was told
+    if state_of(d) == "decided" && cells.str_in(d, "decidedIn") == .Some(key.clone()) { return .Ok(d.clone()) }
+    if state_of(d) == "decided" { return .Err("$id was already decided: ${cells.said(d, "chose", "undefined")} by ${cells.said(d, "decidedBy", "undefined")}") }
+    let options = cells.strs_in(d, "options")
+    if !options.contains(chose) { return .Err("${quoted(chose)} is not one of the options (${std.text.join(options, ", ")})") }
+    let with_words = cells.str_in(d, "wordsFor") == .Some(chose.clone())
+    let text = cells.strip(words)
+    if with_words && text.is_empty() { return .Err("${quoted(chose)} needs the words that go with it") }
+    let o = cells.Obj.of(d)
+    o.text("state", "decided")
+    o.text("chose", chose)
+    if with_words { o.text("text", text) }
+    o.text("decidedBy", someone(who))
+    o.text("decidedAt", stem.stamp(now))
+    o.text("decidedIn", key)
+    .Ok(o.done())
+}
+
+/// The world went differently from what was decided. The decision stays, and says what was done instead.
+pub fn correct(store: Vec<std.json.Value>, id: str, instead: str, who: str, now: i64, why: str) -> Result<std.json.Value, str> {
+    let .Some(d) = find(store, id) else { return .Err("no decision ${quoted(id)} exists") }
+    if state_of(d) != "decided" { return .Err("$id is ${state_of(d)}: only a decided one can be corrected") }
+    let options = cells.strs_in(d, "options")
+    if !options.contains(instead) { return .Err("${quoted(instead)} is not one of the options (${std.text.join(options, ", ")})") }
+    if cells.str_in(d, "chose") == .Some(instead.clone()) { return .Err("$id was already $instead — nothing to correct") }
+    let o = cells.Obj.of(d)
+    o.text("didInstead", instead)
+    o.text("correctedBy", someone(who))
+    o.text("correctedAt", stem.stamp(now))
+    if !why.is_empty() { o.text("correctionNote", why) }
+    .Ok(o.done())
+}
+
+pub fn due_ms(d: std.json.Value) -> i64 { cells.ms_of(field(d, "dueAt")) ?? 0 }
+
+/// What still waits: the open ones by their deadline, then those that nobody answered in time.
+pub fn hanging(store: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for d in store { if state_of(d) != "decided" { out.push(d.clone()) } }
+    out.sort_by({ a, b => match (state_of(a) == "overdue").cmp(state_of(b) == "overdue") { .Equal => due_ms(a).cmp(due_ms(b)), other => other } })
+    out
+}
+
+// ── the question where the owner is ──
+
+priv fn label_of(d: std.json.Value, option: str) -> str { cells.said(cells.child(d, "labels"), option, option) }
+
+/// A button carries a code and not the choice: a messenger allows 64 bytes, and an id may say what it is about.
+pub fn code_of(d: std.json.Value, option: str) -> str {
+    let at: i64 = -1
+    let options = cells.strs_in(d, "options")
+    for i in 0..options.len() { if at < 0 && options[i] == option { at = i.to_i64() } }
+    "${cells.sha(field(d, "id"))[0..12]}:$at"
+}
+
+/// The decision and the option that a code stands for.
+pub fn meant(store: Vec<std.json.Value>, code: str) -> Option<(std.json.Value, str)> {
+    for d in store { for o in cells.strs_in(d, "options") { if code_of(d, o) == code { return .Some((d.clone(), o.clone())) } } }
+    .None
+}
+
+pub fn question(d: std.json.Value, why: str, config: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { cells.Trouble } {
+    let ru = cells.str_in(config, "language") == .Some("ru")
+    let title = field(d, "title")
+    let head = match why {
+        "remind" => if ru { "Всё ещё жду ответа: $title" } else { "Still waiting for you: $title" }
+        "due" => if ru { "Срок ответа вышел: $title" } else { "The time to answer is over: $title" }
+        _ => title
+    }
+    let lines: Vec<str> = [head]
+    if cells.yes_in(d, "detail") { lines.push(""); lines.push(field(d, "detail")) }
+    lines.push("")
+    if why == "due" { lines.push(if ru { "Ничего не сделано. Ответить ещё можно." } else { "Nothing was done. You can still answer." }) } else {
+        let when = cells.minute_in(cells.zone_of(cells.said(config, "timezone", "UTC"))?, due_ms(d))
+        lines.push(if ru { "Жду до $when. Молчание ничего не разрешает." } else { "I wait until $when. Silence allows nothing." })
+    }
+    let o = cells.Obj.new()
+    o.set("to", cells.child(config, "askAt"))
+    o.text("text", std.text.join(lines, "\n"))
+    o.set("buttons", cells.list(cells.strs_in(d, "options").map { x => { let b = cells.Obj.new(); b.text("text", label_of(d, x)); b.text("code", code_of(d, x)); b.done() } }))
+    if cells.yes_in(d, "wordsFor") { o.text("words_for", code_of(d, field(d, "wordsFor"))) }
+    o.done()
+}
+
+/// Said when somebody presses a button under an older copy of a question that is settled.
+pub fn already(d: std.json.Value, config: std.json.Value) -> std.json.Value {
+    let what = label_of(d, field(d, "chose"))
+    let by = cells.said(d, "decidedBy", "undefined")
+    let o = cells.Obj.new()
+    o.set("to", cells.child(config, "askAt"))
+    o.text("text", if cells.str_in(config, "language") == .Some("ru") { "Это уже решено: $what ($by). ${field(d, "title")}" } else { "This was decided before: $what ($by). ${field(d, "title")}" })
+    o.done()
+}

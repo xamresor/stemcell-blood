@@ -1,0 +1,44 @@
+/// Made by build.sh from genome/*/cell.toml.
+namespace cells
+
+pub fn built_for(cell: str) -> Option<str> {
+    match cell {
+        "apprentice" => .Some("0.1.0")
+        "cell-page" => .Some("0.4.1")
+        "code-graph-query" => .Some("0.1.0")
+        "code-graph" => .Some("0.2.0")
+        "contact-intake" => .Some("0.2.0")
+        "contacts-import" => .Some("0.2.0")
+        "courier" => .Some("0.1.0")
+        "crm-gather" => .Some("0.1.0")
+        "crm-view" => .Some("0.2.1")
+        "dashboard" => .Some("0.3.1")
+        "day-brief" => .Some("0.1.0")
+        "doc-search" => .Some("0.2.0")
+        "getapro-bid-send" => .Some("0.4.0")
+        "getapro-collect" => .Some("0.2.1")
+        "human-inbox" => .Some("0.4.0")
+        "jira-spec-drafter" => .Some("0.3.1")
+        "lead-letter" => .Some("0.3.0")
+        "lead-log" => .Some("0.1.1")
+        "lead-triage" => .Some("0.4.0")
+        "nurse" => .Some("0.6.0")
+        "office" => .Some("0.2.1")
+        "owner-report" => .Some("0.1.1")
+        "partner-gateway" => .Some("0.1.0")
+        "pipeline-tracker" => .Some("0.3.0")
+        "revision-audit" => .Some("0.1.1")
+        "revision-manifest" => .Some("0.1.0")
+        "revision-page" => .Some("0.1.1")
+        "runs-page" => .Some("0.1.1")
+        "spool-janitor" => .Some("0.2.0")
+        "sslv-it-collect" => .Some("0.1.1")
+        "task-intake" => .Some("0.6.0")
+        "telegram-gateway" => .Some("0.6.0")
+        "tg-desk" => .Some("0.3.0")
+        "ticket-triage" => .Some("0.2.0")
+        "triage-lite" => .Some("0.1.2")
+        "weekly-digest" => .Some("0.3.0")
+        _ => .None
+    }
+}

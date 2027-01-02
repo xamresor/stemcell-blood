@@ -1,0 +1,46 @@
+# telegram-gateway — the comms organ, and the only cell in the organism that touches Telegram.
+# Incoming bot messages become envelopes; reply envelopes become sendMessage calls. Zero LLM: born
+# terminally differentiated, and reading a chat through a model would be paying tokens for what a
+# library does for free.
+#
+# One cell, two directions. In: a watcher that Telegram keeps on the line (steps/watch.ts), so nothing is asked by the
+# clock and only what somebody wrote gets into the queue. Out: the step `bridge`. Two cells would share a token and a
+# rate limit, which is two cells that must agree about a third thing.
+#
+# WHOSE MESSAGES IT READS. Only chats in `allowedChats`; a bot is public, and a message from here is taken
+# for the owner's word downstream. Empty list = nobody, and a person is told once per batch.
+#
+# It stays in memory because of the watcher: `stem-cell pump --stay` starts it and keeps it there.
+
+name = "telegram-gateway"
+domain = "comms"
+cell_contract_version = 1
+cell_version = "0.6.0"
+consumes = ["task.comms.telegram_reply_requested"]
+# `answered` = a button was pressed, or a question that wanted words got them. It carries the asker's own code, and the
+# asker knows it by that.
+produces = ["task.comms.telegram_message", "task.comms.answered"]
+
+concurrency = 1
+queue_limit = 100
+needs = ["delivery", "journal", "clock"]
+
+# invariant 10 — the one external effect this cell exercises. The deployment's allowlist grants it and
+# the boot gate refuses to run without the grant; nothing here can grant itself anything.
+effects = ["external.send"]
+
+[health]
+# NAMES only. A value here would be a committed secret. The landing gate polls this before switching a
+# release, so a target that forgot the token fails the switch rather than failing later at a person.
+env = ["TELEGRAM_BOT_TOKEN"]
+
+[health.ask]
+TELEGRAM_BOT_TOKEN = "the token of your bot: write /newbot to @BotFather in Telegram, and he sends it"
+
+[watch]
+module = "steps/watch.ts"
+
+[[steps]]
+name = "bridge"
+executor = "code"
+module = "steps/bridge.ts"

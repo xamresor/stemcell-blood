@@ -1,0 +1,219 @@
+/// telegram-gateway: the way out to Telegram, and the eyes on what people write there. The same calls, words and marks as
+/// genome/telegram-gateway/steps/*.ts of the release.
+namespace cells.telegram_gateway
+
+const MAX_MESSAGE: u64 = 4096
+const MAX_CODE: u64 = 64
+/// The code of a button that says what was chosen, and does nothing.
+const SETTLED: str = "·"
+/// The mark at the end of a question that wants words: Telegram sends the question along with the answer to it.
+const MARK: str = "✎ "
+
+priv fn token() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("TELEGRAM_BOT_TOKEN") { .Some(t) => if t.is_empty() { .None } else { .Some(t) }, .None => .None }
+}
+
+priv fn call(token: str, method: str, params: std.json.Value, timeout_ms: i64) -> std.json.Value needs { cells.Web, std.sys.Env } fails { cells.Trouble } {
+    let base = std.sys.Env.var("TELEGRAM_API_BASE") ?? "https://api.telegram.org"
+    let a = cells.fetch(cells.WebAsk { method: "POST", url: "$base/bot$token/$method", headers: [("content-type", "application/json")], body: .Some(std.json.encode(params)), timeout_ms, follow: true })?
+    let body = a.json()
+    if body.is_null() { fail cells.Trouble.Failed { message: "telegram $method: the answer is not JSON (HTTP ${a.status})" } }
+    if a.status < 200 || a.status > 299 || cells.bool_in(body, "ok") != .Some(true) { fail cells.Trouble.Failed { message: "telegram $method: ${cells.said(body, "description", "${a.status}")}" } }
+    cells.child(body, "result")
+}
+
+/// Cuts a text into parts that Telegram takes: at line breaks where possible, by force inside one endless line.
+pub fn split_message(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let rest = text.clone()
+    while cells.js_len(rest) > MAX_MESSAGE {
+        // a break may stand right after the last letter that still fits
+        let room = cells.cut(rest, MAX_MESSAGE)
+        let next = if room.len() < rest.len() && rest.byte(room.len()) == '\n' && cells.js_len(room) == MAX_MESSAGE { "$room\n" } else { room.clone() }
+        let end: Option<u64> = try next.rfind("\n")
+        if end is .Some(i) && i > 0 { parts.push(rest[0..i].clone()); rest = rest[i + 1..rest.len()].clone(); continue }
+        rest = rest[room.len()..rest.len()].clone()
+        parts.push(room)
+    }
+    parts.push(rest)
+    parts.filter { p => !p.trim().is_empty() }
+}
+
+priv fn button(text: str, code: str) -> std.json.Value {
+    let b = cells.Obj.new()
+    b.text("text", text)
+    b.text("callback_data", code)
+    b.done()
+}
+
+/// Short words stand beside each other, longer ones each on a line of their own: a phone is narrow.
+priv fn rows(buttons: Vec<std.json.Value>) -> std.json.Value {
+    let all: Vec<std.json.Value> = []
+    let short = buttons.len() <= 3
+    for b in buttons {
+        let text = cells.said(b, "text", "")
+        if cells.js_len(text) > 14 { short = false }
+        all.push(button(text, cells.said(b, "code", "")))
+    }
+    let o = cells.Obj.new()
+    o.set("inline_keyboard", if short { cells.list([cells.list(all)]) } else { cells.list(all.map { b => cells.list([b.clone()]) }) })
+    o.done()
+}
+
+priv fn send(token: str, chat: std.json.Value, text: str, under: std.json.Value) needs { cells.Web, std.sys.Env } fails { cells.Trouble } {
+    let o = cells.Obj.new()
+    o.set("chat_id", chat.clone())
+    o.text("text", text)
+    let link = cells.Obj.new()
+    link.set("is_disabled", cells.truth(true))
+    o.set("link_preview_options", link.done())
+    if !under.is_null() { o.set("reply_markup", under.clone()) }
+    let _ = call(token, "sendMessage", o.done(), 15_000)?
+}
+
+priv fn bad_code(c: str) -> bool { c.is_empty() || c.len() > MAX_CODE || cells.has_space(c) }
+
+/// The one external effect of this worker.
+pub fn bridge(ctx: cells.Ctx) -> cells.Done needs { cells.Web, std.sys.Env } fails { cells.Trouble } {
+    let .Some(key) = token() else { return cells.ask_person("TELEGRAM_BOT_TOKEN is not set on this machine — a person must put it in .env") }
+    let chat = cells.js_to_number(cells.child(ctx.input, "chat_id"), cells.there(ctx.input, "chat_id"))
+    let text = cells.said(ctx.input, "text", "").trim().clone()
+    if chat.is_none() || text.is_empty() { return cells.ask_person("a reply needs a chat and something to say") }
+    let chat_id = cells.real(chat ?? 0.0)
+    let buttons = cells.list_in(ctx.input, "buttons")
+    let words: Option<str> = if cells.there(ctx.input, "words_for") { .Some(cells.shown(cells.child(ctx.input, "words_for"))) } else { .None }
+    let codes: Vec<str> = []
+    for b in buttons { codes.push(cells.said(b, "code", "")) }
+    if words is .Some(w) { codes.push(w.clone()) }
+    for c in codes { if bad_code(c) { return cells.ask_person("a code is one word of up to $MAX_CODE bytes, and ${std.json.encode(cells.text(c))} is not") } }
+    // if a later part fails the whole reply is retried: a part read twice is better than a part never sent
+    let parts = split_message(if words is .Some(w) { "$text\n\n$MARK$w" } else { text.clone() })
+    let asks = cells.Obj.new()
+    asks.set("force_reply", cells.truth(true))
+    let under = if !buttons.is_empty() { rows(buttons) } else if words.is_some() { asks.done() } else { std.json.Value.Null }
+    for i in 0..parts.len() { send(key, chat_id, parts[i], if i + 1 == parts.len() { under.clone() } else { std.json.Value.Null })? }
+    let sent = cells.Obj.new()
+    sent.set("chat_id", chat_id.clone())
+    sent.whole("chars", cells.js_len(text).to_i64())
+    sent.whole("parts", parts.len().to_i64())
+    let out = cells.Obj.new()
+    // said on purpose: nothing leaves for the others. Silence would publish this note as a message of a person
+    out.set("emit", cells.list([]))
+    out.set("sent", sent.done())
+    cells.Done { output: out.done(), did: .Some(if cells.bool_in(ctx.input, "own") == .Some(true) { [] } else { [cells.deed("telegram message", cells.shown(chat_id), cells.text(text))] }) }
+}
+
+priv fn name_of(u: std.json.Value) -> str { cells.str_in(u, "username") ?? cells.str_in(u, "first_name") ?? "unknown" }
+
+priv fn code_in(question: Option<str>) -> Option<str> {
+    let .Some(q) = question else { return .None }
+    let at: Option<u64> = try q.find(MARK)
+    let .Some(i) = at else { return .None }
+    let code = q[i + MARK.len()..q.len()].clone()
+    // the mark ends the question; words with a space after an earlier pencil are no mark
+    if code.is_empty() { return .None }
+    if cells.has_space(code) { return code_in(.Some(code)) }
+    .Some(code)
+}
+
+/// The code of the button. It counts whether or not the screen can be brought up to date: that may be days old.
+priv fn pressed(token: str, press: std.json.Value) -> (Option<str>, bool) needs { cells.Web, std.sys.Env } {
+    let code = cells.str_in(press, "data") ?? SETTLED
+    let message = cells.child(press, "message")
+    let label = "ok"
+    let found = false
+    for row in cells.list_in(cells.child(message, "reply_markup"), "inline_keyboard") {
+        for b in cells.items_of(row) { if !found && cells.str_in(b, "callback_data") == .Some(code.clone()) { label = cells.str_in(b, "text") ?? "ok"; found = true } }
+    }
+    if code == SETTLED && label.starts_with("✓ ") { label = label["✓ ".len()..label.len()].clone() }
+    let settled: Result<(), cells.Trouble> = try {
+        let a = cells.Obj.new()
+        a.set("callback_query_id", cells.child(press, "id"))
+        let _ = call(token, "answerCallbackQuery", a.done(), 15_000)?
+        if !message.is_null() {
+            let m = cells.Obj.new()
+            m.set("chat_id", cells.child(cells.child(message, "chat"), "id"))
+            m.set("message_id", cells.child(message, "message_id"))
+            let k = cells.Obj.new()
+            k.set("inline_keyboard", cells.list([cells.list([button("✓ $label", SETTLED)])]))
+            m.set("reply_markup", k.done())
+            let _ = call(token, "editMessageReplyMarkup", m.done(), 15_000)?
+        }
+    }
+    (if code == SETTLED { .None } else { .Some(code) }, settled is .Err(_))
+}
+
+/// One long call: Telegram holds the line and answers the moment there is something. Only the chats of `allowedChats` pass.
+pub fn look(ctx: cells.WatchCtx) -> cells.Glance needs { cells.Web, std.sys.Env } fails { cells.Trouble } {
+    let .Some(key) = token() else { fail cells.Trouble.Failed { message: "TELEGRAM_BOT_TOKEN is not set on this machine — a person must put it in .env" } }
+    let wait = cells.num_in(ctx.config, "pollSeconds") ?? 50.0
+    let most = cells.num_in(ctx.config, "maxPerBatch") ?? 20.0
+    let ask = cells.Obj.new()
+    ask.set("offset", cells.real(cells.num_in(ctx.state, "offset") ?? 0.0))
+    ask.set("timeout", cells.real(wait))
+    ask.set("allowed_updates", cells.texts(["message", "callback_query"]))
+    let got = call(key, "getUpdates", ask.done(), (wait.to_i64() + 10) * 1000)?
+    let batch: Vec<std.json.Value> = []
+    for u in cells.items_of(got) { if batch.len() < most.to_u64() { batch.push(u.clone()) } }
+    if batch.is_empty() { return cells.Glance { emit: [], state: ctx.state.clone() } }
+
+    let allowed: Vec<str> = []
+    for c in cells.list_in(ctx.config, "allowedChats") { if cells.js_to_number(c, true) is .Some(n) { allowed.push(cells.js_number(n)) } }
+    let strangers: Vec<str> = []
+    let emit: Vec<cells.Noticed> = []
+    let skipped: Vec<str> = []
+    let unsettled: i64 = 0
+    let last: f64 = 0.0
+    for u in batch {
+        let id = cells.child(u, "update_id")
+        last = std.num.max(last, id.as_f64() ?? 0.0)
+        let press = cells.child(u, "callback_query")
+        let m = cells.child(u, "message")
+        let chat = cells.child(cells.child(if press.is_null() { m.clone() } else { cells.child(press, "message") }, "chat"), "id")
+        let from = cells.shown(chat)
+        if (!press.is_null() || !chat.is_null()) && (chat.is_null() || !allowed.contains(from)) {
+            if !chat.is_null() && !strangers.contains(from) { strangers.push(from) }
+            continue
+        }
+        let key_of = "tg:${cells.shown(id)}"
+        let o = cells.Obj.new()
+        if !press.is_null() {
+            let (code, old) = pressed(key, press)
+            if old { unsettled += 1 }
+            if code is .Some(c) {
+                o.text("code", c)
+                o.text("who", name_of(cells.child(press, "from")))
+                o.set("chat_id", chat.clone())
+                emit.push(cells.Noticed { kind: "task.comms.answered", payload: o.done(), key: key_of })
+            }
+            continue
+        }
+        let text = (cells.str_in(m, "text") ?? "").trim().clone()
+        if text.is_empty() { skipped.push("update ${cells.shown(id)}: no actionable text"); continue }
+        let who = name_of(cells.child(m, "from"))
+        if code_in(cells.str_in(cells.child(m, "reply_to_message"), "text")) is .Some(c) {
+            o.text("code", c)
+            o.text("who", who)
+            o.set("chat_id", chat.clone())
+            o.text("text", text)
+            emit.push(cells.Noticed { kind: "task.comms.answered", payload: o.done(), key: key_of })
+        } else {
+            o.set("update_id", id.clone())
+            o.set("chat_id", chat.clone())
+            o.set("message_id", cells.child(m, "message_id"))
+            o.text("text", text)
+            o.text("from", who)
+            o.set("ts", cells.child(m, "date"))
+            emit.push(cells.Noticed { kind: "task.comms.telegram_message", payload: o.done(), key: key_of })
+        }
+    }
+    let notes: Vec<str> = []
+    if !strangers.is_empty() { notes.push("${strangers.len()} stranger(s) not read") }
+    if unsettled > 0 { notes.push("$unsettled button(s) too old to be changed") }
+    let person = if allowed.is_empty() && !strangers.is_empty() { "this bot obeys nobody yet: chat ${std.text.join(strangers, ", ")} wrote to it and was not read. If that is you, add the id to `allowedChats` in out/config/cells/telegram-gateway.json and write again" }
+        else if emit.is_empty() { std.text.join(skipped, "; ") } else { "" }
+    let state = cells.Obj.new()
+    // past everything that was given, also what was skipped: a sticker asked about twice is one asked about forever
+    state.set("offset", cells.real(last + 1.0))
+    cells.Glance { emit, state: state.done(), note: if notes.is_empty() { .None } else { .Some(std.text.join(notes, ", ")) }, person: if person.is_empty() { .None } else { .Some(person) } }
+}

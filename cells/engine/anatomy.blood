@@ -1,0 +1,134 @@
+/// What a worker is made of, from its folder and its settings, and its run records (cell/src/view-anatomy.ts).
+namespace cells
+
+/// Every value under a name that looks like a secret becomes dots: the shape stays, the value goes.
+priv fn redacted(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => { let out: Vec<std.json.Value> = []; for i in 0..items.len() { out.push(redacted(items.get(i))) }; list(out) }
+        .Object { keys, values } => {
+            let o = Obj.new()
+            for i in 0..keys.len() { o.set(keys.get(i), if looks_secret(keys.get(i)) { text("•••") } else { redacted(values.get(i)) }) }
+            o.done()
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn files_under(dir: str, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(dir) else { return [] }
+    let out: Vec<str> = []
+    for e in all {
+        if e.name == "node_modules" { continue }
+        if e.kind is .Dir { for f in files_under("$dir/${e.name}", "$prefix${e.name}/") { out.push(f.clone()) } } else { out.push("$prefix${e.name}") }
+    }
+    out.sort()
+    out
+}
+
+priv fn copy_if(from: std.json.Value, name: str, mut to: Obj, as_: str) { if yes_in(from, name) { to.set(as_, child(from, name)) } }
+
+/// Nothing when there is no such folder.
+pub fn anatomy_of(p: Place, name: str, on: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Wrong } {
+    let root = p.cell_root(name)
+    if !exists("$root/cell.toml") { return .Null }
+    let m = load_toml("$root/cell.toml")?
+    let layers = ["${p.root}/config/organism.json", "$root/config.json", "${p.out()}/config/organism.json", "${p.out()}/config/cells/$name.json"]
+    let config = Obj.new().done()
+    let there_ = Obj.new()
+    let names = ["organism", "cell", "localOrganism", "localCell"]
+    for i in 0..layers.len() {
+        there_.set(names[i], truth(exists(layers[i])))
+        // a secret in a file is told at the start of the worker; here it is only hidden
+        let one = load(layers[i])?
+        if !one.is_null() { config = merge(config, one) }
+    }
+    let o = Obj.new()
+    o.set("domain", child(m, "domain"))
+    copy_if(m, "workflow", mut o, "workflow")
+    copy_if(m, "cell_version", mut o, "version")
+    for n in ["consumes", "produces", "effects", "needs"] { o.set(n, list(list_in(m, n))) }
+    if num_in(child(m, "budget"), "max_usd_per_run") is .Some(x) { let b = Obj.new(); b.set("maxUsdPerRun", real(x)); o.set("budget", b.done()) }
+    if yes_in(m, "health") { let h = Obj.new(); for n in ["env", "config", "paths", "commands"] { copy_if(child(m, "health"), n, mut h, n) }; o.set("health", h.done()) }
+    if yes_in(m, "ui") { let u = Obj.new(); u.set("tab", child(child(m, "ui"), "tab")); copy_if(child(m, "ui"), "icon", mut u, "icon"); o.set("ui", u.done()) }
+    if yes_in(m, "serve") {
+        let routes: Vec<std.json.Value> = []
+        for r in list_in(child(m, "serve"), "routes") { let x = Obj.new(); x.set("path", child(r, "path")); x.set("kind", child(r, "kind")); routes.push(x.done()) }
+        o.set("serve", list(routes))
+    }
+    let steps: Vec<std.json.Value> = []
+    for s in list_in(m, "steps") {
+        let x = Obj.new()
+        x.set("name", child(s, "name"))
+        x.set("executor", child(s, "executor"))
+        for n in ["module", "worker", "when", "view", "action", "prompt", "record"] { copy_if(s, n, mut x, n) }
+        if yes_in(s, "shape_only") { x.set("shapeOnly", truth(true)) }
+        steps.push(x.done())
+    }
+    o.set("steps", list(steps))
+    o.set("files", texts(files_under("$root/steps", "")))
+    o.set("config", redacted(config))
+    o.set("layers", there_.done())
+    o.set("corrections", texts(match read_corrections(p.instance, name) { .Ok(l) => l, .Err(_) => [] }))
+    let trials: Vec<std.json.Value> = []
+    for f in json_files("${p.out()}/cells/$name/measured") {
+        if f.contains("/.") && f[(f.rfind("/") ?? 0) + 1..f.len()].starts_with(".") { continue }
+        let t = Obj.of(load(f)?)
+        t.whole("cases", list_in(t.done(), "cases").len().to_i64())
+        trials.push(t.done())
+    }
+    o.set("measured", list(trials))
+    o.set("enabled", truth(on))
+    o.done()
+}
+
+priv fn line_after(raw: str, head: str) -> Option<str> {
+    for l in raw.split("\n") { if l.starts_with(head) { return .Some(l[head.len()..l.len()].trim().clone()) } }
+    .None
+}
+
+/// A word of the record: a JSON text, or what stands there
+priv fn unquoted(s: Option<str>) -> str {
+    let .Some(raw) = s else { return "" }
+    (std.json.Value.parse(raw) ?? std.json.Value.Null).as_str() ?? raw.clone()
+}
+
+/// The engine's run records of one worker, the 30 newest first.
+pub fn run_summaries(folder: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return [] }
+    let names: Vec<str> = []
+    for e in all { if e.name.ends_with(".md") { names.push(e.name.clone()) } }
+    names.sort()
+    names.reverse()
+    let out: Vec<std.json.Value> = []
+    for i in 0..std.num.min(30, names.len()) {
+        let .Ok(raw) = try read_text("$folder/${names[i]}") else { continue }
+        let head = ""
+        if raw.starts_with("---\n") { let rest = raw[4..raw.len()].clone(); if (try rest.find("\n---")) is .Ok(end) { head = rest[0..end].clone() } }
+        let cost = Took {}
+        if line_after(head, "cost_usd: ") is .Some(c) && !c.is_empty() { cost.cost = .Some(std.num.parse_f64(c) ?? 0.0) }
+        if line_after(head, "counted_usd: ") is .Some(c) && !c.is_empty() { cost.counted = std.num.parse_f64(c) ?? 0.0 }
+        cost.plan = line_after(head, "on_plan: ") == .Some("true")
+        let run = unquoted(line_after(head, "run: "))
+        let o = Obj.new()
+        o.text("run", if run.is_empty() { names[i][0..names[i].len() - 3].clone() } else { run })
+        o.text("task", unquoted(line_after(head, "task: ")))
+        o.text("outcome", line_after(head, "outcome: ") ?? "unknown")
+        o.text("ts", unquoted(line_after(head, "ts: ")))
+        cost.write(mut o)
+        o.text("price", cost.words())
+        if line_after(head, "duration_ms: ") is .Some(d) && !d.is_empty() { o.set("durationMs", real(std.num.parse_f64(d) ?? 0.0)) }
+        if line_after(raw, "steps: ") is .Some(s) && !s.is_empty() { o.text("steps", s) }
+        let files: i64 = 0
+        for l in raw.split("\n") { if l.len() > 2 && l.starts_with("- ") && l[2..l.len()].split_whitespace().len() == 1 && l[2..l.len()].trim() == l[2..l.len()] { files += 1 } }
+        o.whole("evidence", files)
+        let wrong_ = std.json.Value.parse(line_after(head, "mistakes: ") ?? "") ?? std.json.Value.Null
+        let all_wrong: Vec<std.json.Value> = []
+        let holder = Obj.new()
+        holder.set("x", normal(wrong_))
+        for x in list_in(holder.done(), "x") { all_wrong.push(text(shown(x))) }
+        o.set("mistakes", list(all_wrong))
+        o.text("file", "$folder/${names[i]}")
+        out.push(o.done())
+    }
+    out
+}

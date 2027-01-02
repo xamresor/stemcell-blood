@@ -1,0 +1,29 @@
+# A worker for the tests only: its model may read files and leaves files in its answer.
+name = "writer"
+domain = "test"
+cell_contract_version = 1
+consumes = ["task.test.write"]
+produces = ["task.test.heard"]
+queue_limit = 10
+max_runs_per_hour = 50
+needs = ["delivery", "journal", "budget", "clock", "model"]
+effects = ["corpus.egress"]
+
+[budget]
+max_usd_per_run = 0.5
+
+[[steps]]
+name = "write"
+executor = "ai"
+prompt = "Write about {{input.about}}, {{ input.more? }} in {{config.words}} words. {{state}} {{ not a name }} {{input.list.1}}"
+tools = ["Read", "Grep"]
+read_dirs = ["{{config.look}}", "{{config.nowhere}}", "relative"]
+mcp_tools = ["mcp__desk__find_one", "mcp__desk__find-two"]
+files_to = "{{paths.cellOut}}/{{input.folder}}"
+max_minutes = 2
+cases = 2
+
+[[steps]]
+name = "second"
+executor = "code"
+worker = "python3 steps/answer.py second"

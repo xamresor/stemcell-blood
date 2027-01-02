@@ -1,0 +1,214 @@
+/// JSON as JavaScript writes it. The journal keeps a mark (a hash) of every output, and the release makes it from
+/// `JSON.stringify`, so one letter of difference here would be another mark there.
+namespace cells
+
+pub fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn whole(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+pub fn real(x: f64) -> std.json.Value { if js_number(x) == "null" { .Null } else { .Number { value: std.json.Number { text: js_number(x) } } } }
+pub fn truth(b: bool) -> std.json.Value { .Bool { value: b } }
+
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in items { out.push(i.clone()) }
+    .List { items: out }
+}
+
+pub fn texts(items: Vec<str>) -> std.json.Value { list(items.map { s => text(s) }) }
+
+/// A number as JavaScript prints it: `1`, `0.1`, `1e+21`, `1e-7`.
+pub fn js_number(x: f64) -> str {
+    if x != x || x - x != 0.0 { return "null" }
+    if x == 0.0 { return "0" }
+    if std.f64.abs(x) < 9_000_000_000_000_000.0 && x == x.to_i64().to_f64() { return "${x.to_i64()}" }
+    let raw = "$x"
+    let .Ok(e) = try raw.find("e") else { return raw }
+    let power = std.num.parse_i64(raw[e + 1..raw.len()]) ?? 0
+    let sign = if x < 0.0 { "-" } else { "" }
+    let from: u64 = if x < 0.0 { 1 } else { 0 }
+    let digits = raw[from..e].clone().replace(".", "")
+    let many = digits.len().to_i64()
+    if power >= 21 { return "${raw[0..e]}e+$power" }
+    if power < -6 { return "${raw[0..e]}e$power" }
+    if power < 0 { return "${sign}0.${"0".repeat((-power - 1).to_u64())}$digits" }
+    if many <= power + 1 { return "$sign$digits${"0".repeat((power + 1 - many).to_u64())}" }
+    let dot = (power + 1).to_u64()
+    "$sign${digits[0..dot]}.${digits[dot..digits.len()]}"
+}
+
+/// JavaScript puts the names that are whole numbers first, by size, whatever order they came in.
+priv fn index_of(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.byte(0) == '0') { return .None }
+    let n: Option<u64> = try std.num.parse_u64(key)
+    if n is .Some(v) && v < 4_294_967_295 && "$v" == key { .Some(v) } else { .None }
+}
+
+/// The value as `JSON.parse` would hold it: numbers in JavaScript's own writing, a name once, whole-number names first.
+pub fn normal(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number { value } => real(std.num.parse_f64(value.text) ?? 0.0)
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(normal(items.get(i))) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let o = Obj.new()
+            for i in 0..keys.len() { o.set(keys.get(i), normal(values.get(i))) }
+            o.done()
+        }
+        _ => v.clone()
+    }
+}
+
+/// An object that is being written, in the order of JavaScript.
+pub struct Obj { names: Vec<str>, values: Vec<std.json.Value> }
+
+pub fn Obj.new() -> Obj { Obj { names: [], values: [] } }
+
+pub fn Obj.of(v: std.json.Value) -> Obj {
+    let o = Obj.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { o.set(keys.get(i), values.get(i).clone()) } }
+    o
+}
+
+pub fn Obj.set(mut o: Obj, name: str, move value: std.json.Value) {
+    for i in 0..o.names.len() { if o.names[i] == name { o.values[i] = move value; return } }
+    if index_of(name) is .Some(mine) {
+        let at: u64 = 0
+        while at < o.names.len() {
+            if index_of(o.names[at]) is .Some(other) && other < mine { at += 1 } else { break }
+        }
+        let _ = try o.names.insert(at, name.clone())
+        let _ = try o.values.insert(at, move value)
+        return
+    }
+    o.names.push(name.clone())
+    o.values.push(move value)
+}
+
+pub fn Obj.text(mut o: Obj, name: str, value: str) { o.set(name, text(value)) }
+pub fn Obj.whole(mut o: Obj, name: str, value: i64) { o.set(name, whole(value)) }
+/// Only when there is one: a name without a value is not written.
+pub fn Obj.maybe(mut o: Obj, name: str, value: Option<str>) { if value is .Some(s) { o.set(name, text(s)) } }
+
+pub fn Obj.done(o: Obj) -> std.json.Value {
+    let b = std.json.object()
+    for i in 0..o.names.len() { b.push(o.names[i], o.values[i]) }
+    b.finish()
+}
+
+/// `JSON.stringify(value, null, 2)`
+pub fn pretty(v: std.json.Value) -> str { std.json.format_pretty_with(std.json.encode(v), indent: 2) ?? "" }
+
+// ── looking into a value ──
+
+pub fn there(v: std.json.Value, name: str) -> bool { v.get_view(name).is_some() }
+
+pub fn child(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(x) { x.to_owned() } else { .Null } }
+
+pub fn str_in(v: std.json.Value, name: str) -> Option<str> { if v.get_view(name) is .Some(x) { x.as_str() } else { .None } }
+
+pub fn num_in(v: std.json.Value, name: str) -> Option<f64> { if v.get_view(name) is .Some(x) { x.as_f64() } else { .None } }
+
+pub fn bool_in(v: std.json.Value, name: str) -> Option<bool> { if v.get_view(name) is .Some(x) { x.as_bool() } else { .None } }
+
+pub fn list_in(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(name) is .Some(x) { for i in 0..(if x.is_array() { x.len() } else { 0u64 }) { if x.at_view(i) is .Some(y) { out.push(y.to_owned()) } } }
+    out
+}
+
+pub fn strs_in(v: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in list_in(v, name) { if x.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+/// `String(x)`
+pub fn shown(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Number { value } => js_number(std.num.parse_f64(value.text) ?? 0.0)
+        .Bool { value } => if value { "true" } else { "false" }
+        .Null => "null"
+        .List { items } => { let parts: Vec<str> = []; for i in 0..items.len() { parts.push(if items.get(i).is_null() { "" } else { shown(items.get(i)) }) }; std.text.join(parts, ",") }
+        .Object { .. } => "[object Object]"
+    }
+}
+
+/// `String(value ?? fallback)`
+pub fn said(v: std.json.Value, name: str, fallback: str) -> str {
+    match v.get_view(name) { .Some(x) if !x.is_null() => shown(x), _ => fallback.clone() }
+}
+
+/// `Number(value ?? fallback)`: not a number becomes .None
+pub fn counted(v: std.json.Value, name: str, fallback: f64) -> Option<f64> {
+    match v.get_view(name) {
+        .Some(x) if !x.is_null() => match x {
+            .Number { .. } => x.as_f64()
+            .Bool { value } => .Some(if value { 1.0 } else { 0.0 })
+            .Str { value } => if strip(value).is_empty() { .Some(0.0) } else { let n: Option<f64> = try std.num.parse_f64(strip(value)); n }
+            _ => .None
+        }
+        _ => .Some(fallback)
+    }
+}
+
+/// How long a text is for JavaScript, which counts pairs of bytes: a letter outside the first plane is two.
+pub fn js_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { let code: u32 = c; n += if code >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+/// `s.slice(0, most)`. A letter that the cut would halve is left out.
+pub fn cut(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let n: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let code: u32 = c
+        n += if code >= 0x10000 { 2 } else { 1 }
+        if n > most { break }
+        at += if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+    }
+    s[0..at].clone()
+}
+
+pub fn sha(s: str) -> str { std.enc.hex_str(std.crypto.sha256(s)) }
+
+/// The mark of an output. No output at all is the word that JavaScript has for it.
+pub fn mark(v: Option<std.json.Value>) -> str { if v is .Some(x) { stem.output_hash(std.json.encode(x)) } else { stem.output_hash("undefined") } }
+
+pub fn Obj.drop_name(mut o: Obj, name: str) {
+    let names: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for i in 0..o.names.len() { if o.names[i] != name { names.push(o.names[i].clone()); values.push(o.values[i].clone()) } }
+    o.names = names
+    o.values = values
+}
+
+/// `Number(x)` of a value that may not be there at all; .None for what is no finite number.
+pub fn js_to_number(v: std.json.Value, is_there: bool) -> Option<f64> {
+    if !is_there { return .None }
+    match v {
+        .Null => .Some(0.0)
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 })
+        .Str { value } => if value.trim().is_empty() { .Some(0.0) } else { let n: Option<f64> = try std.num.parse_f64(value.trim()); n }
+        .Number { .. } => v.as_f64()
+        _ => .None
+    }
+}
+
+/// The items of a list; none when it is no list.
+pub fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let o = Obj.new()
+    o.set("x", v.clone())
+    list_in(o.done(), "x")
+}
+
+/// `/\s/.test(s)`
+pub fn has_space(s: str) -> bool {
+    for c in s.chars() { let n: u32 = c; if n == 32 || (n >= 9 && n <= 13) || n == 0xa0 || n == 0x1680 || (n >= 0x2000 && n <= 0x200a) || n == 0x2028 || n == 0x2029 || n == 0x202f || n == 0x205f || n == 0x3000 || n == 0xfeff { return true } }
+    false
+}

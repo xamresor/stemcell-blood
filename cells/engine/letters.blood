@@ -1,0 +1,49 @@
+/// Names made comparable, as `normalize("NFKD")` and the two cuts after it do in the release: "Bērziņš, J." is "berzins j".
+namespace cells
+
+/// Letters that are another letter in a special form (the "compatibility" half of NFKD, up to U+24FF, and the ligatures). The
+/// standard library knows the other half, letters with a mark. `~` stands for a sign that is no letter and no number.
+priv const SPECIAL: str = r"ͺ~ ªa ²2 ³3 µμ ¹1 ºo ¼1~4 ½1~2 ¾3~4 ĲIJ ĳij ĿL~ ŀl~ ŉʼn ſs ǄDZ ǅDz ǆdz ǇLJ ǈLj ǉlj ǊNJ ǋNj ǌnj ǱDZ ǲDz ǳdz ʰh ʱɦ ʲj ʳr ʴɹ ʵɻ ʶʁ ʷw ʸy ˠɣ ˡl ˢs ˣx ˤʕ ϐβ ϑθ
+ϒΥ ϕφ ϖπ ϰκ ϱρ ϲς ϴΘ ϵε ϹΣ ևեւ ٵاٴ ٶوٴ ٷۇٴ ٸيٴ ำ~า ຳ~າ ໜຫນ ໝຫມ ჼნ ᴬA ᴭÆ ᴮB ᴰD ᴱE ᴲƎ ᴳG ᴴH ᴵI ᴶJ ᴷK ᴸL ᴹM ᴺN ᴼO ᴽȢ ᴾP ᴿR ᵀT ᵁU ᵂW ᵃa ᵄɐ ᵅɑ ᵆᴂ ᵇb ᵈd ᵉe
+ᵊə ᵋɛ ᵌɜ ᵍg ᵏk ᵐm ᵑŋ ᵒo ᵓɔ ᵔᴖ ᵕᴗ ᵖp ᵗt ᵘu ᵙᴝ ᵚɯ ᵛv ᵜᴥ ᵝβ ᵞγ ᵟδ ᵠφ ᵡχ ᵢi ᵣr ᵤu ᵥv ᵦβ ᵧγ ᵨρ ᵩφ ᵪχ ᵸн ᶛɒ ᶜc ᶝɕ ᶞð ᶟɜ ᶠf ᶡɟ ᶢɡ ᶣɥ ᶤɨ ᶥɩ ᶦɪ ᶧᵻ ᶨʝ ᶩɭ ᶪᶅ ᶫʟ
+ᶬɱ ᶭɰ ᶮɲ ᶯɳ ᶰɴ ᶱɵ ᶲɸ ᶳʂ ᶴʃ ᶵƫ ᶶʉ ᶷʊ ᶸᴜ ᶹʋ ᶺʌ ᶻz ᶼʐ ᶽʑ ᶾʒ ᶿθ ẚaʾ ⁰0 ⁱi ⁴4 ⁵5 ⁶6 ⁷7 ⁸8 ⁹9 ⁿn ₀0 ₁1 ₂2 ₃3 ₄4 ₅5 ₆6 ₇7 ₈8 ₉9 ₐa ₑe ₒo ₓx ₔə ₕh ₖk ₗl ₘm ₙn
+ₚp ₛs ₜt ₨Rs ℀a~c ℁a~s ℂC ℃~C ℅c~o ℆c~u ℇƐ ℉~F ℊg ℋH ℌH ℍH ℎh ℏħ ℐI ℑI ℒL ℓl ℕN №No ℙP ℚQ ℛR ℜR ℝR ℠SM ℡TEL ™TM ℤZ ℨZ ℬB ℭC ℯe ℰE ℱF ℳM ℴo ℵא ℶב ℷג ℸד
+ℹi ℻FAX ℼπ ℽγ ℾΓ ℿΠ ⅅD ⅆd ⅇe ⅈi ⅉj ⅐1~7 ⅑1~9 ⅒1~10 ⅓1~3 ⅔2~3 ⅕1~5 ⅖2~5 ⅗3~5 ⅘4~5 ⅙1~6 ⅚5~6 ⅛1~8 ⅜3~8 ⅝5~8 ⅞7~8 ⅟1~ ⅠI ⅡII ⅢIII ⅣIV ⅤV ⅥVI ⅦVII ⅧVIII
+ⅨIX ⅩX ⅪXI ⅫXII ⅬL ⅭC ⅮD ⅯM ⅰi ⅱii ⅲiii ⅳiv ⅴv ⅵvi ⅶvii ⅷviii ⅸix ⅹx ⅺxi ⅻxii ⅼl ⅽc ⅾd ⅿm ↉0~3 ①1 ②2 ③3 ④4 ⑤5 ⑥6 ⑦7 ⑧8 ⑨9 ⑩10 ⑪11 ⑫12 ⑬13 ⑭14 ⑮15 ⑯16
+⑰17 ⑱18 ⑲19 ⑳20 ⑴~1~ ⑵~2~ ⑶~3~ ⑷~4~ ⑸~5~ ⑹~6~ ⑺~7~ ⑻~8~ ⑼~9~ ⑽~10~ ⑾~11~ ⑿~12~ ⒀~13~ ⒁~14~ ⒂~15~ ⒃~16~ ⒄~17~ ⒅~18~ ⒆~19~ ⒇~20~ ⒈1~ ⒉2~ ⒊3~ ⒋4~ ⒌5~ ⒍6~
+⒎7~ ⒏8~ ⒐9~ ⒑10~ ⒒11~ ⒓12~ ⒔13~ ⒕14~ ⒖15~ ⒗16~ ⒘17~ ⒙18~ ⒚19~ ⒛20~ ⒜~a~ ⒝~b~ ⒞~c~ ⒟~d~ ⒠~e~ ⒡~f~ ⒢~g~ ⒣~h~ ⒤~i~ ⒥~j~ ⒦~k~ ⒧~l~ ⒨~m~ ⒩~n~ ⒪~o~ ⒫~p~ ⒬~q~
+⒭~r~ ⒮~s~ ⒯~t~ ⒰~u~ ⒱~v~ ⒲~w~ ⒳~x~ ⒴~y~ ⒵~z~ ⒶA ⒷB ⒸC ⒹD ⒺE ⒻF ⒼG ⒽH ⒾI ⒿJ ⓀK ⓁL ⓂM ⓃN ⓄO ⓅP ⓆQ ⓇR ⓈS ⓉT ⓊU ⓋV ⓌW ⓍX ⓎY ⓏZ ⓐa ⓑb ⓒc ⓓd ⓔe ⓕf ⓖg ⓗh ⓘi
+ⓙj ⓚk ⓛl ⓜm ⓝn ⓞo ⓟp ⓠq ⓡr ⓢs ⓣt ⓤu ⓥv ⓦw ⓧx ⓨy ⓩz ⓪0 ﬀff ﬁfi ﬂfl ﬃffi ﬄffl ﬅst ﬆst"
+
+pub struct Letters { special: std.Map<str, str>, other: Rx }
+
+pub fn letters() -> Letters fails { Trouble } {
+    let special: std.Map<str, str> = std.Map.new()
+    for w in SPECIAL.split_whitespace() { let first = std.text.scalar_len(w.byte(0)); special.insert(w[0..first].clone(), w[first..w.len()].clone()) }
+    Letters { special, other: rx(r"[^\p{L}\p{N}]+")? }
+}
+
+priv fn spread(l: Letters, c: std.text.Char, mut out: str) {
+    match std.text.decompose(c) {
+        .None => {
+            let code: u32 = c
+            if l.special.get_view(std.text.from_scalar(c)) is .Some(x) { out.push(x) } else if code < 0x300 || code > 0x36f { out.push_char(c) }
+        }
+        .Some(.Single(a)) => spread(l, a, mut out)
+        .Some(.Pair(a, b)) => { spread(l, a, mut out); spread(l, b, mut out) }
+    }
+}
+
+/// `norm(s)`
+pub fn Letters.plain(l: Letters, s: str) -> str {
+    if std.text.is_ascii(s) { return trimmed(l.other.put(std.text.ascii_lower_str(s), " ")) }
+    let out = ""
+    for c in s.chars() { spread(l, c, mut out) }
+    trimmed(l.other.put(lower(out), " "))
+}
+
+/// `slug(s)`
+pub fn Letters.slug(l: Letters, s: str) -> str {
+    let t = cut(squeezed(l.plain(s), "_"), 40)
+    if t.is_empty() { "x" } else { t }
+}

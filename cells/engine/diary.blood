@@ -1,0 +1,82 @@
+/// What is asked of the journal. Writing into it is stem.Journal; both look at the same file, events.sqlite.
+namespace cells
+
+pub service Diary {
+    /// how many runs began since then, counted no further than `most`
+    fn runs_since(cell: str, since: str, most: i64) -> i64 fails { sql.Error }
+    fn had_part(cell: str, trace: str) -> bool fails { sql.Error }
+    fn has_run(cell: str, run_id: str) -> bool fails { sql.Error }
+    fn last(cell: str, step: str) -> std.json.Value fails { sql.Error }
+    /// every finished run of all workers, oldest first
+    fn runs() -> Vec<std.json.Value> fails { sql.Error }
+    /// the newest lines of one step, oldest first
+    fn newest(cell: str, step: str, most: i64) -> Vec<std.json.Value> fails { sql.Error }
+    /// what the pages read: the lines that fit, oldest first. `most` takes the newest ones, 0 takes all
+    fn read(what: Look) -> Vec<std.json.Value> fails { sql.Error }
+}
+
+/// Which lines to read. An empty word asks for nothing special; `raw` takes the lines that are no step as well.
+pub struct Look { pub cell: str = "", pub step: str = "", pub since: str = "", pub most: i64 = 0, pub raw: bool = false }
+
+pub layer Diary.Live: Diary needs { sql.Db } {
+    fn runs_since(cell: str, since: str, most: i64) -> i64 fails { sql.Error } {
+        // a run writes at least one line, so fewer lines than the limit are fewer runs: no line has to be read
+        let lines = sql"SELECT COUNT(*) FROM events WHERE cell = $cell AND kind IS NULL AND ts >= $since AND step NOT IN ('view', 'money', 'measure')".scalar<i64>()?
+        if lines < most { return lines }
+        let seen: std.Set<str> = std.Set.new()
+        for b in bodies(sql"SELECT body FROM events WHERE cell = $cell AND kind IS NULL AND ts >= $since AND step NOT IN ('view', 'money', 'measure')")? { let _ = seen.insert(str_in(b, "runId") ?? "") }
+        seen.len().to_i64()
+    }
+    fn had_part(cell: str, trace: str) -> bool fails { sql.Error } {
+        for b in bodies(sql"SELECT body FROM events WHERE cell = $cell AND step = 'run' AND kind = 'run'")? { if str_in(b, "trace") == .Some(trace.clone()) { return true } }
+        false
+    }
+    fn has_run(cell: str, run_id: str) -> bool fails { sql.Error } {
+        for b in bodies(sql"SELECT body FROM events WHERE cell = $cell AND kind IS NULL")? { if str_in(b, "runId") == .Some(run_id.clone()) { return true } }
+        false
+    }
+    fn runs() -> Vec<std.json.Value> fails { sql.Error } { bodies(sql"SELECT body FROM events WHERE step = 'run' AND kind = 'run' ORDER BY seq")? }
+    fn last(cell: str, step: str) -> std.json.Value fails { sql.Error } {
+        let got = bodies(sql"SELECT body FROM events WHERE cell = $cell AND step = $step AND kind IS NULL ORDER BY seq DESC LIMIT 1")?
+        if got.is_empty() { .Null } else { got[0].clone() }
+    }
+    fn newest(cell: str, step: str, most: i64) -> Vec<std.json.Value> fails { sql.Error } {
+        bodies(sql"SELECT body FROM (SELECT seq, body FROM events WHERE cell = $cell AND step = $step AND kind IS NULL ORDER BY seq DESC LIMIT $most) ORDER BY seq")?
+    }
+    fn read(what: Look) -> Vec<std.json.Value> fails { sql.Error } {
+        let most: i64 = if what.most > 0 { what.most } else { -1 }
+        let raw: i64 = if what.raw { 1 } else { 0 }
+        let cell = what.cell.clone()
+        let step = what.step.clone()
+        let since = what.since.clone()
+        if !cell.is_empty() && !step.is_empty() { return bodies(sql"SELECT body FROM (SELECT seq, body FROM events WHERE cell = $cell AND step = $step AND (kind IS NULL OR $raw = 1) AND ts >= $since ORDER BY seq DESC LIMIT $most) ORDER BY seq")? }
+        if !cell.is_empty() { return bodies(sql"SELECT body FROM (SELECT seq, body FROM events WHERE cell = $cell AND (kind IS NULL OR $raw = 1) AND ts >= $since ORDER BY seq DESC LIMIT $most) ORDER BY seq")? }
+        bodies(sql"SELECT body FROM (SELECT seq, body FROM events WHERE ($step = '' OR step = $step) AND (kind IS NULL OR $raw = 1) AND ts >= $since ORDER BY seq DESC LIMIT $most) ORDER BY seq")?
+    }
+}
+
+@derive(sql.Row)
+priv struct Body { priv body: str }
+
+priv fn bodies(q: sql.Query) -> Vec<std.json.Value> needs { sql.Db } fails { sql.Error } {
+    q.query_as<Body>()?.map { r => std.json.Value.parse(r.body) ?? std.json.Value.Null }
+}
+
+/// One line, the time first. What a note says is cleaned of keys before it is kept.
+pub fn tell(line: Obj) needs { stem.Journal, stem.Now, std.sys.Env } fails { sql.Error } {
+    let now = stem.Now.ms()
+    let all = Obj.new()
+    all.text("ts", stem.stamp(now))
+    for i in 0..line.names.len() {
+        let name = line.names[i]
+        if name == "note" { all.text(name, hide(line.values[i].as_str() ?? "")) }
+        else if name == "freeze" {
+            let f = Obj.of(line.values[i])
+            if str_in(line.values[i], "note") is .Some(n) { f.text("note", hide(n)) }
+            all.set(name, f.done())
+        }
+        else { all.set(name, line.values[i].clone()) }
+    }
+    let v = all.done()
+    stem.Journal.append(stem.Event { cell: str_in(v, "cell") ?? "", step: str_in(v, "step") ?? "", kind: str_in(v, "kind"), at_ms: now, body: std.json.encode(v) })?
+}

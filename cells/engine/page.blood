@@ -1,0 +1,92 @@
+/// The small words of the drawn pages: escaped text, times, lengths, addresses. Each is the same function in the steps of
+/// the release that draw.
+namespace cells
+
+/// `String(v ?? "")`, made safe for a page
+pub fn esc(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;") }
+
+pub fn esc_in(v: std.json.Value, name: str) -> str { esc(said(v, name, "")) }
+
+/// Nothing there, null, "", 0 and false are no.
+pub fn is_yes(v: std.json.Value) -> bool { match v { .Null => false, .Str { value } => !value.is_empty(), .Bool { value } => value, .Number { .. } => (v.as_f64() ?? 0.0) != 0.0, _ => true } }
+
+pub fn yes_in(v: std.json.Value, name: str) -> bool { match v.get_view(name) { .Some(x) => is_yes(x), .None => false } }
+
+/// `Math.round`
+pub fn round(x: f64) -> i64 { (x + 0.5).floor().to_i64() }
+
+pub fn ago(now: i64, iso: str) -> str {
+    if iso.is_empty() { return "—" }
+    let .Some(at) = ms_of(iso) else { return "NaNd ago" }
+    let s = std.num.max(0, round((now - at).to_f64() / 1000.0))
+    if s < 60 { return "${s}s ago" }
+    if s < 3600 { return "${round(s.to_f64() / 60.0)}m ago" }
+    if s < 86400 { return "${round(s.to_f64() / 3600.0)}h ago" }
+    "${round(s.to_f64() / 86400.0)}d ago"
+}
+
+/// How long something took: `950 ms`, `1.2 s`, `3 min`.
+pub fn lasted(ms: f64) -> str {
+    if ms < 1000.0 { "${js_number(ms)} ms" } else if ms < 60_000.0 { "${std.text.fmt_f64_fixed(ms / 1000.0, 1)} s" } else { "${round(ms / 60_000.0)} min" }
+}
+
+/// `encodeURIComponent`
+pub fn for_address(s: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+        if plain { out.push_byte(b) } else { let h = (b / 16).to_u64(); let l = (b % 16).to_u64(); out.push("%"); out.push(digits[h..h + 1]); out.push(digits[l..l + 1]) }
+    }
+    out
+}
+
+/// `?a=1&b=2` of a query without its empty words; `./` when nothing is left
+pub fn address(q: Obj) -> str {
+    let parts: Vec<str> = []
+    for i in 0..q.names.len() {
+        if q.values[i].as_str() == .Some("") { continue }
+        parts.push("${for_address(q.names[i])}=${for_address(shown(q.values[i]))}")
+    }
+    if parts.is_empty() { "./" } else { "?${std.text.join(parts, "&")}" }
+}
+
+// ── days in the words of a language ──
+
+priv const MONTHS_EN: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const MONTHS_RU: [str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+
+/// The zone of the owner, out of the time zones of this machine.
+pub fn zone_of(name: str) -> time.TimeZone needs { std.sys.Fs } fails { Trouble } {
+    try { time.load_system(name)? } catch { _ => fail Trouble.Failed { message: "Invalid time zone specified: $name" } }
+}
+
+/// `2026-12-31`, in that zone
+pub fn day_in(zone: time.TimeZone, ms: i64) -> str { std.time.format_date(zone.date_time_at(std.time.Timestamp { ns: ms * 1_000_000 }).date) }
+
+/// `2026-12-31 08:30`, in that zone
+pub fn minute_in(zone: time.TimeZone, ms: i64) -> str {
+    let t = zone.date_time_at(std.time.Timestamp { ns: ms * 1_000_000 })
+    "${std.time.format_date(t.date)} ${two(t.time.hour.to_u64())}:${two(t.time.minute.to_u64())}"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `31 December` or `31 декабря`, in that zone
+pub fn day_words(zone: time.TimeZone, iso: str, russian: bool) -> str {
+    let d = day_in(zone, ms_of(iso) ?? 0)
+    let month = (std.num.parse_u64(d[5..7]) ?? 1) - 1
+    "${std.num.parse_u64(d[8..10]) ?? 0} ${if russian { MONTHS_RU[month] } else { MONTHS_EN[month] }}"
+}
+
+/// The first `most` in words, and how many more there are.
+pub fn first_ones(all: Vec<str>, most: u64) -> str {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(all.len(), most) { out.push(all[i].clone()) }
+    if all.len() > most { out.push("+${all.len() - most}") }
+    std.text.join(out, ", ")
+}
+
+/// `$1.50`
+pub fn usd2(n: f64) -> str { dollars(std.text.fmt_f64_fixed(n, 2)) }

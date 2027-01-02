@@ -1,0 +1,481 @@
+/// Which model answers, and the ways to ask one: a program that speaks like `claude -p` (model.blood), Codex in a jail of its own,
+/// Ollama, and any service with the API of OpenAI (medium/src/model-*.ts, scripts/cli/context.ts).
+namespace cells
+
+@derive(Copy)
+pub struct Price { pub input: f64, pub cached: f64, pub output: f64 }
+
+@derive(Copy, Eq)
+pub enum Via { Claude, Codex, Ollama, OpenAi, Nobody }
+
+pub struct Model {
+    pub via: Via, pub command: str = "", pub model: Option<str> = .None,
+    /// what the machine said about time; each way has a default of its own
+    pub timeout_ms: Option<u64> = .None,
+    pub price: Option<Price> = .None, pub url: str = "", pub room: i64 = 0, pub key_env: str = "", pub extra: std.json.Value = std.json.Value.Null,
+    /// the word `model` in the settings of a worker goes along: a hint, and another maker's program drops it
+    pub hints: bool = true,
+    /// why nobody can be asked
+    pub why: str = "",
+}
+
+/// How one call ended: an answer, or words about what went wrong. `cost` is nothing when nobody named a price.
+pub struct Answer {
+    pub text: str = "", pub wrong: Option<str> = .None, pub cost: Option<f64> = .None, pub away_ms: Option<i64> = .None, pub model: Option<str> = .None, pub tokens: Option<Tokens> = .None,
+    /// a subscription pays: there are no dollars to show, and it is not free either
+    pub on_plan: bool = false,
+    /// asking again would end the same way
+    pub person: bool = false,
+    /// the program may have read files of this machine that nobody has checked
+    pub outside: bool = false,
+}
+
+pub struct Question { pub prompt: str, pub cwd: str, pub hint: Option<str>, pub cap: f64, pub minutes: i64, pub tools: Vec<str>, pub services: Vec<str>, pub folders: Vec<str>, pub env: Vec<str> }
+
+pub const CLOSED_MS: i64 = 900_000
+
+priv fn free_no(why: str, away: Option<i64>) -> Answer { Answer { wrong: .Some(why.clone()), cost: .Some(0.0), away_ms: away } }
+
+pub fn Model.name(m: Model) -> str {
+    let of = match m.model { .Some(x) => ":$x", .None => "" }
+    match m.via {
+        .Claude | .Codex => "cli:${m.command}$of"
+        .Ollama => "ollama$of"
+        .OpenAi => "${service_host(m.url)}$of"
+        .Nobody => "none"
+    }
+}
+
+priv fn service_host(url: str) -> str { match read_address(url) { .Some(u) => host_of(u), .None => url.clone() } }
+
+pub fn Model.provider(m: Model) -> Option<str> {
+    match m.via {
+        .Claude => .Some("anthropic")
+        .Codex => .Some("openai")
+        .Ollama => .Some("ollama")
+        .Nobody => .None
+        .OpenAi => .Some(match service_host(m.url) {
+            "openrouter.ai" => "openrouter", "api.openai.com" => "openai", "api.anthropic.com" => "anthropic", "api.mistral.ai" => "mistral", "api.deepseek.com" => "deepseek",
+            "api.groq.com" => "groq", "api.grok.com" | "api.x.ai" => "x_ai", "generativelanguage.googleapis.com" => "gcp.gemini", h => h.clone()
+        })
+    }
+}
+
+priv fn found(pattern: str, s: str) -> bool { let .Ok(m) = try regex.compile_pcre_with(pattern, case_insensitive: true) else { return false }; m.captures_at(s, 0).is_some() }
+
+// ── the choice ──
+
+/// "input=1.25 cached=0.125 output=10" in dollars per million tokens, or "free". Strict: a slip is a wrong sum in the book.
+pub fn parse_price(text_: str, at: str) -> Result<Price, str> {
+    if text_.trim() == "free" { return .Ok(Price { input: 0.0, cached: 0.0, output: 0.0 }) }
+    let end = ". It is US dollars per million tokens, like \"input=1.25 cached=0.125 output=10\", or \"free\""
+    let input: Option<f64> = .None
+    let cached: Option<f64> = .None
+    let output: Option<f64> = .None
+    for part in text_.replace(",", " ").replace("\t", " ").replace("\n", " ").split(" ") {
+        if part.is_empty() { continue }
+        let eq: Option<u64> = try part.find("=")
+        let value: Option<f64> = if found(r#"^(input|cached|output)=(\d+(?:\.\d+)?)$"#, part) { let v: Option<f64> = try std.num.parse_f64(part[(eq ?? 0) + 1..part.len()]); v } else { .None }
+        match part[0..eq ?? 0] { "input" => input = value, "cached" => cached = value, "output" => output = value, _ => () }
+        if value.is_none() { return .Err("$at: cannot read ${std.json.encode(text(part))}$end") }
+    }
+    let (.Some(i), .Some(o)) = (input, output) else { return .Err("$at: ${if input.is_none() { "input" } else { "output" }} is missing$end") }
+    .Ok(Price { input: i, cached: cached ?? i, output: o })
+}
+
+pub fn price_of(input: i64, cached: i64, output: i64, p: Price) -> f64 {
+    let c = std.num.min(cached, input)
+    ((input - c).to_f64() * p.input + c.to_f64() * p.cached + output.to_f64() * p.output) / 1_000_000.0
+}
+
+priv fn takes_of(via: str) -> Vec<str> {
+    match via {
+        "claude" => ["model", "command", "timeout_ms"]
+        "codex" => ["model", "command", "timeout_ms", "price"]
+        "ollama" => ["model", "url", "room", "timeout_ms"]
+        "openai" => ["url", "model", "key_env", "price", "timeout_ms", "extra"]
+        _ => []
+    }
+}
+
+priv fn read_entry(raw: std.json.Value, at: str) -> Result<Model, str> {
+    if !raw.is_object() { return .Err("$at: this is not an entry, like {\"via\": \"claude\", \"model\": \"sonnet\"}") }
+    let via = str_in(raw, "via") ?? ""
+    let takes = takes_of(via)
+    if takes.is_empty() { return .Err("$at: via must be one of claude, codex, ollama, openai") }
+    if raw is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys.get(i).clone()
+            if k == "via" || takes.contains(k) { continue }
+            if found("key|token|secret", k) { return .Err("$at: \"$k\" is not taken: write key_env with the name of the variable, and the key itself into .env") }
+            return .Err("$at: \"$k\" is not known here: $via takes ${std.text.join(takes, ", ")}")
+        }
+    }
+    for k in takes {
+        let needed = (via == "ollama" && k == "model") || (via == "openai" && (k == "url" || k == "model"))
+        if !there(raw, k) { if needed { return .Err("$at: $k is missing") }; continue }
+        if k == "room" || k == "timeout_ms" { if !((num_in(raw, k) ?? 0.0) > 0.0) { return .Err("$at: $k must be a number above zero") } }
+        else if k == "extra" { if !child(raw, k).is_object() { return .Err("$at: extra must be the fields to add, like {\"reasoning_effort\": \"low\"}") } }
+        else if (str_in(raw, k) ?? "").trim().is_empty() { return .Err("$at: $k must be a text") }
+    }
+    let key = str_in(raw, "key_env") ?? ""
+    if !key.is_empty() && !found(r#"^[A-Za-z_][A-Za-z0-9_]*$"#, key) { return .Err("$at: key_env is the name of the variable in .env, not the key") }
+    if !key.is_empty() && !found(r#"(?:^|_)(?:API_?KEY|ACCESS_KEY|SECRET_KEY|SECRET|TOKEN)(?:_|$)"#, key) { return .Err("$at: key_env: call the variable something like ${std.text.upper(key)}_API_KEY, a value is hidden from logs by that name") }
+    let m = Model { via: match via { "claude" => .Claude, "codex" => .Codex, "ollama" => .Ollama, _ => .OpenAi }, command: str_in(raw, "command") ?? (if via == "claude" || via == "codex" { via.clone() } else { "" }), model: str_in(raw, "model"), url: str_in(raw, "url") ?? "", key_env: key.clone(), extra: child(raw, "extra"), room: (num_in(raw, "room") ?? 0.0).to_i64() }
+    if num_in(raw, "timeout_ms") is .Some(t) { m.timeout_ms = .Some(t.to_u64()) }
+    if str_in(raw, "price") is .Some(p) { match parse_price(p, "$at: price") { .Ok(x) => m.price = .Some(x), .Err(why) => return .Err(why.clone()) } }
+    if m.via == .Ollama { if ollama_url(m.url) is .Err(why) { return .Err("$at: $why") } }
+    if m.via == .OpenAi {
+        let u = read_address(m.url)
+        let sound = u is .Some(a) && (a.scheme == "http" || a.scheme == "https")
+        if !sound { return .Err("$at: ${std.json.encode(text(m.url))} is not an address of a model service, like https://openrouter.ai/api/v1") }
+        if u is .Some(a) { if !key.is_empty() && a.scheme == "http" && !is_near(a.host) { return .Err("$at: ${m.url}: a key would travel there for everybody to read. Use https") } }
+    }
+    .Ok(m)
+}
+
+pub struct Models { pub names: Vec<str> = [], pub entries: Vec<Model> = [], pub chosen: Option<str> = .None, pub problem: Option<str> = .None }
+
+/// out/config/models.json. A mistake in it stops the asking and nothing else, so it is kept as words.
+pub fn read_models(instance: str) -> Models needs { std.sys.Fs } {
+    let path = "$instance/out/config/models.json"
+    if !exists(path) { return Models {} }
+    let .Ok(raw) = try read_json(path) else { return Models { problem: .Some("$path: it is no JSON") } }
+    if !raw.is_object() { return Models { problem: .Some("$path: this is not a list of models, like {\"default\": \"sonnet\", \"models\": {\"sonnet\": {\"via\": \"claude\", \"model\": \"sonnet\"}}}") } }
+    let out = Models {}
+    if child(raw, "models") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i).clone()
+            if !found(r#"^[\w.:/-]{1,80}$"#, name) { return Models { problem: .Some("$path: ${std.json.encode(text(name))} cannot be a name: letters, digits and . _ : / - only") } }
+            match read_entry(values.get(i).clone(), "$path: $name") { .Ok(m) => { out.names.push(name); out.entries.push(m.clone()) }, .Err(why) => return Models { problem: .Some(why.clone()) } }
+        }
+    }
+    if there(raw, "default") {
+        let d = str_in(raw, "default") ?? ""
+        if !out.names.contains(d) { return Models { problem: .Some("$path: default is ${std.json.encode(child(raw, "default"))}, and the list has ${if out.names.is_empty() { "nothing" } else { std.text.join(out.names, ", ") }}") } }
+        out.chosen = .Some(d)
+    }
+    out
+}
+
+priv fn Models.entry(l: Models, name: str, time: Option<u64>) -> Option<Model> {
+    for i in 0..l.names.len() { if l.names[i] == name { let m = l.entries[i].clone(); if m.timeout_ms.is_none() { m.timeout_ms = time }; return .Some(m) } }
+    .None
+}
+
+priv fn nobody(why: str) -> Model { Model { via: .Nobody, why: why.clone() } }
+
+/// The owner's word for this worker wins, then the program of the deployment, then the default of the list. The names in the
+/// files that a worker came with are left out on purpose: a hint must not send anybody's letters to another service.
+pub fn find_model(instance: str, cell: str) -> Model needs { std.sys.Env, std.sys.Fs } {
+    let list = read_models(instance)
+    let given: Option<u64> = try std.num.parse_u64(std.sys.Env.var("STEM_CELL_MODEL_TIMEOUT_MS") ?? "")
+    let time: Option<u64> = if given == .Some(0) { .None } else { given }
+    for path in ["$instance/out/config/cells/$cell.json", "$instance/out/config/organism.json"] {
+        let raw: Option<std.json.Value> = if exists(path) { try read_json(path) } else { .None }
+        let .Some(v) = raw else { continue }
+        if child(v, "model").is_null() { continue }
+        if list.entry((str_in(v, "model") ?? "").trim(), time) is .Some(m) { let own = m.clone(); own.hints = false; return own }
+        break
+    }
+    if std.sys.Env.var("STEM_CELL_MODEL_CMD") is .Some(command) {
+        if !command.is_empty() {
+            let name = command[(if (try command.rfind("/")) is .Ok(i) { i + 1 } else { 0u64 })..command.len()].clone()
+            let named = std.sys.Env.var("STEM_CELL_MODEL") ?? ""
+            let m = Model { via: match name { "codex" => .Codex, "ollama" => .Ollama, _ => .Claude }, command: if name == "ollama" { "" } else { command.clone() }, model: if named.is_empty() { .None } else { .Some(named) }, timeout_ms: time }
+            if m.via == .Codex { if std.sys.Env.var("STEM_CELL_MODEL_PRICE") is .Some(p) { if !p.is_empty() { match parse_price(p, "STEM_CELL_MODEL_PRICE") { .Ok(x) => m.price = .Some(x), .Err(why) => return nobody(why) } } } }
+            if m.via == .Ollama { m.url = std.sys.Env.var("OLLAMA_HOST") ?? ""; m.room = std.num.parse_i64(std.sys.Env.var("OLLAMA_CONTEXT_LENGTH") ?? "") ?? 0 }
+            return m
+        }
+    }
+    if list.chosen is .Some(d) { if list.entry(d, time) is .Some(m) { return m.clone() } }
+    nobody(list.problem ?? "no model is chosen on this machine — `stem-cell models find` lists what it has, and `stem-cell models use <name>` switches spending on")
+}
+
+/// Workers name Claude's models, and no other maker's tool knows those.
+priv fn not_claude(hint: Option<str>) -> Option<str> {
+    let .Some(h) = hint else { return .None }
+    if h.is_empty() || h.starts_with("claude-") || h == "haiku" || h == "sonnet" || h == "opus" || h == "fable" { .None } else { .Some(h.clone()) }
+}
+
+priv fn Model.chosen_for(m: Model, q: Question) -> Option<str> { match not_claude(q.hint) { .Some(h) => .Some(h), .None => m.model.clone() } }
+
+pub fn Model.wait_ms(m: Model, minutes: i64, usual: u64) -> u64 { std.num.max(m.timeout_ms ?? usual, (minutes * 60_000).to_u64()) }
+
+// ── Codex ──
+
+/// A subscription pays unless a price is named, an API key is set, or the program itself says that a key pays.
+pub fn Model.on_plan(m: Model) -> bool needs { std.sys.Process, std.sys.Env } {
+    if m.via != .Codex || m.price.is_some() || !(std.sys.Env.var("CODEX_API_KEY") ?? "").is_empty() { return false }
+    let out: Option<std.sys.Output> = try run_program([m.command.clone(), "login", "status"], "/", .Some(whole_env()), "", 5_000)
+    // never shown and never logged: for a key the line ends with a piece of it
+    match out { .Some(o) => !found("api key", "${o.stdout}${o.stderr}"), .None => true }
+}
+
+priv fn where_is(command: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if command.contains("/") { return if exists(command) { .Some(real_path(command)) } else { .None } }
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") { if !d.is_empty() && exists("$d/$command") { return .Some(real_path("$d/$command")) } }
+    .None
+}
+
+pub fn ask_codex(m: Model, q: Question) -> Answer needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let cmd = m.command
+    let on_plan = m.on_plan()
+    let .Some(exe) = where_is(cmd) else { return free_no("model call refused: $cmd was not found, so it cannot be put in the jail", .Some(CLOSED_MS)) }
+    let scratch = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/stem-cell-codex-${cut(new_id(), 8)}"
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(scratch, 0o700)
+    if made is .Err(_) { return free_no("model call to $cmd could not be started: no folder for its answer", .None) }
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    let model = m.chosen_for(q)
+    let args: Vec<str> = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-o", "$scratch/last.txt"]
+    if model is .Some(x) { args.push("-m"); args.push(x.clone()) }
+    args.push("-")
+    let argv: Vec<str> = []
+    if std.sys.Env.var("STEM_CELL_CODEX_JAIL") == .Some("off") { argv.push(cmd.clone()) } else {
+        if !has_bwrap() { return free_no("model call refused: Codex runs in a bubblewrap jail and bubblewrap is not installed (apt install bubblewrap). STEM_CELL_CODEX_JAIL=off runs it without one — then the model can read every file this user can", .Some(CLOSED_MS)) }
+        argv.push("bwrap")
+        let reads: Vec<str> = if q.tools.is_empty() { [] } else { q.folders.clone() }
+        for a in codex_walls(exe, std.sys.Env.var("HOME") ?? "/", scratch, q.cwd, reads) { argv.push(a.clone()) }
+        argv.push("--")
+        argv.push(exe)
+    }
+    for a in args { argv.push(a.clone()) }
+    let nothing: Option<f64> = if on_plan { .Some(0.0) } else { .None }
+    let ms = m.wait_ms(q.minutes, 180_000)
+    let out = try { run_program(argv, q.cwd, .Some(q.env.clone()), q.prompt, ms)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return Answer { wrong: .Some("model call to $cmd timed out after $ms ms"), cost: nothing, on_plan }
+        std.sys.IoError { kind, .. } => return Answer { wrong: .Some("model call to $cmd could not be started: ${no_start(cmd, "$kind")}"), cost: .Some(0.0), on_plan, away_ms: .Some(CLOSED_MS) }
+    }
+    let code: Option<i64> = match out.status { .Code { code } => .Some(code.to_i64()), _ => .None }
+    let ended = match code { .Some(c) => "$c", .None => "null" }
+    let was_cut = match code { .Some(c) => c > 128, .None => true }
+    let events: Vec<std.json.Value> = []
+    for l in out.stdout.lines() { if l.trim().starts_with("{") { let v: Option<std.json.Value> = try std.json.Value.parse(l.trim()); if v is .Some(e) { events.push(normal(e)) } } }
+    let said = cut(out.stderr.trim(), 400)
+    let heard = if said.is_empty() { "no stderr" } else { said.clone() }
+    if events.is_empty() { return refused_by("$cmd exited $ended and wrote no JSON events: $heard", said, !was_cut, on_plan) }
+    for e in events {
+        let t = str_in(e, "type") ?? ""
+        if t == "error" || t == "turn.failed" { let why = cut(str_in(e, "message") ?? str_in(child(e, "error"), "message") ?? "unknown", 400); return refused_by("$cmd reported an error: $why", why, false, on_plan) }
+    }
+    if code != .Some(0) { return refused_by("$cmd exited $ended: $heard", said, false, on_plan) }
+    let usage: std.json.Value = .Null
+    let last = ""
+    for e in events {
+        if str_in(e, "type") == .Some("turn.completed") && usage.is_null() { usage = child(e, "usage") }
+        if str_in(e, "type") == .Some("item.completed") && str_in(child(e, "item"), "type") == .Some("agent_message") { last = str_in(child(e, "item"), "text") ?? "" }
+    }
+    let tokens: Option<Tokens> = if usage.is_null() { .None } else { .Some(Tokens { input: whole_of(usage, "input_tokens"), cached: whole_of(usage, "cached_input_tokens"), output: whole_of(usage, "output_tokens") }) }
+    let cost: Option<f64> = match (m.price, tokens) { (.Some(p), .Some(t)) => .Some(price_of(t.input, t.cached, t.output, p)), _ => nothing }
+    let words: Option<str> = if exists("$scratch/last.txt") { try read_text("$scratch/last.txt") } else { .Some(last) }
+    let text_ = words ?? ""
+    if text_.trim().is_empty() { return Answer { wrong: .Some("$cmd answered with no text"), cost, on_plan } }
+    Answer { text: text_, cost, on_plan, tokens, model, outside: true }
+}
+
+priv fn whole_of(v: std.json.Value, name: str) -> i64 { (num_in(v, name) ?? 0.0).to_i64() }
+
+/// An error in the program's own words. A refusal that is about everybody was answered before any work, so it is free.
+priv fn refused_by(message: str, why: str, nothing_sent: bool, on_plan: bool) -> Answer {
+    let away = away_for(why, .None)
+    Answer { wrong: .Some(message.clone()), cost: if on_plan || nothing_sent || away.is_some() { .Some(0.0) } else { .None }, away_ms: away, on_plan }
+}
+
+// ── Ollama ──
+
+/// OLLAMA_HOST as the `ollama` command reads it: no scheme = http, no port = 11434, and "every address" = this machine.
+pub fn ollama_url(host: str) -> Result<str, str> {
+    let given = host.trim().clone()
+    let shown_ = given.clone()
+    if (try given.find("//")) is .Ok(a) { if (try given.rfind("@")) is .Ok(b) { if b > a { shown_ = "${given[0..a]}//…${given[b..given.len()]}" } } }
+    let bad = "OLLAMA_HOST: cannot read ${std.json.encode(text(shown_))}. It is an address like 192.168.0.5:11434 or https://box"
+    let .Ok(re) = try regex.compile_pcre_with(r#"^(?:(https?):\/\/)?(\[[0-9a-f:.]*\]|[a-z0-9._-]*)(?::(\d{1,5}))?(\/.*)?$"#, case_insensitive: true) else { return .Err(bad) }
+    let .Some(c) = re.captures_at(given, 0) else { return .Err(bad) }
+    let part: Vec<str> = []
+    for i in 0u64..5 { part.push(match c[i] { .Some(s) => given[s.lo..s.hi].clone(), .None => "" }) }
+    let scheme = std.text.lower(part[1])
+    let name = match part[2].clone() { "" | "0.0.0.0" => "127.0.0.1", "[::]" => "[::1]", n => n.clone() }
+    let port = if !part[3].is_empty() { part[3].clone() } else if scheme == "https" { "443" } else if scheme == "http" { "80" } else { "11434" }
+    let path = part[4].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    .Ok("${if scheme.is_empty() { "http" } else { scheme }}://$name:$port$path")
+}
+
+/// A model that thinks out loud: the thoughts stand in front of the answer.
+pub fn answer_only(t: str) -> str {
+    let s = t.trim_start().clone()
+    if s.starts_with("<think>") && (try s.find("</think>")) is .Ok(i) { s[i + 8..s.len()].trim().clone() } else { t.trim().clone() }
+}
+
+pub fn ask_ollama(m: Model, q: Question) -> Answer needs { Web, stem.Now } {
+    let hands: Vec<str> = q.tools.clone()
+    for s in q.services { hands.push(s.clone()) }
+    if !hands.is_empty() { return Answer { wrong: .Some("model call refused: this step looks things up by itself (${std.text.join(hands, ", ")}), and a model in Ollama only answers what it is asked"), cost: .Some(0.0), person: true } }
+    let .Some(model) = m.chosen_for(q) else { return free_no("model call refused: which model? STEM_CELL_MODEL=<one from `ollama list`>", .Some(CLOSED_MS)) }
+    let base = match ollama_url(m.url) { .Ok(u) => u.clone(), .Err(why) => return free_no("model call refused: $why", .Some(CLOSED_MS)) }
+    let ms = m.wait_ms(q.minutes, 600_000)
+    let until = stem.Now.ms() + ms.to_i64()
+    let o = Obj.new()
+    o.text("model", model)
+    let show = match ollama_post("$base/api/show", o.done(), until) { .Ok(a) => a, .Err(e) => return ollama_silent(e, model, base, ms) }
+    if show.status != 200 { return ollama_refused(show, model, base) }
+    let info = show.body
+    if there(info, "remote_host") || there(info, "remote_model") { return free_no("model call refused: $model is not on this machine, Ollama passes it on to ${said(info, "remote_host", "its cloud")}. Name one that is here: STEM_CELL_MODEL", .Some(CLOSED_MS)) }
+    let can = strs_in(info, "capabilities")
+    if there(info, "capabilities") && !can.contains("completion") { return free_no("model call refused: $model does not chat (it can: ${std.text.join(can, ", ")}). Name another: STEM_CELL_MODEL", .Some(CLOSED_MS)) }
+    let most: i64 = 8192
+    if child(info, "model_info") is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i).ends_with(".context_length") { let n = values.get(i).as_f64() ?? 0.0; if n > 0.0 { most = n.to_i64() }; break } } }
+    let bytes = q.prompt.len().to_i64()
+    let need = (bytes + 2) / 3 + 2048 + (if can.contains("thinking") { 4096 } else { 0 })
+    let room = std.num.max(4096, m.room)
+    while room < need { room *= 2 }
+    room = std.num.min(room, most)
+    loop {
+        let b = Obj.new()
+        b.text("model", model)
+        let said_ = Obj.new()
+        said_.text("role", "user")
+        said_.text("content", q.prompt)
+        b.set("messages", list([said_.done()]))
+        b.set("stream", truth(false))
+        b.set("truncate", truth(false))
+        b.set("shift", truth(false))
+        let options = Obj.new()
+        options.whole("num_ctx", room)
+        options.whole("num_predict", room)
+        b.set("options", options.done())
+        let a = match ollama_post("$base/api/chat", b.done(), until) { .Ok(a) => a, .Err(e) => return ollama_silent(e, model, base, ms) }
+        let read_ = (num_in(a.body, "prompt_eval_count") ?? 0.0).to_i64()
+        if found(r#"exceeds?\b.*\bcontext"#, str_in(a.body, "error") ?? "") || read_ >= room {
+            if room < most { room = std.num.min(room * 2, most); continue }
+            return free_no("the prompt is too long for $model: $bytes bytes, and it was trained on $most tokens", .None)
+        }
+        if a.status != 200 { return ollama_refused(a, model, base) }
+        if str_in(a.body, "done_reason") == .Some("length") { return free_no("the answer of $model was cut off: $room tokens were not enough for the prompt and the answer together. More room: OLLAMA_CONTEXT_LENGTH=${room * 2}", .None) }
+        let t = answer_only(str_in(child(a.body, "message"), "content") ?? "")
+        if t.is_empty() { return free_no("$model answered with no text", .None) }
+        return Answer { text: t, model: .Some(model), cost: .Some(0.0), tokens: .Some(Tokens { input: read_, cached: 0, output: (num_in(a.body, "eval_count") ?? 0.0).to_i64(), summed: true }) }
+    }
+}
+
+priv struct Heard { status: i64, body: std.json.Value }
+
+priv fn ollama_post(url: str, body: std.json.Value, until: i64) -> Result<Heard, WebFailure> needs { Web, stem.Now } {
+    let r: Result<WebAnswer, WebFailure> = try Web.ask(WebAsk { method: "POST", url: url.clone(), headers: [("content-type", "application/json")], body: .Some(std.json.encode(body)), timeout_ms: std.num.max(until - stem.Now.ms(), 1) })
+    match move r {
+        .Ok(a) => {
+            let v = a.json()
+            if !v.is_object() { let o = Obj.new(); let t = cut(a.text().trim(), 400); o.text("error", if t.is_empty() { "an empty answer" } else { t }); v = o.done() }
+            .Ok(Heard { status: a.status, body: v })
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn ollama_silent(e: WebFailure, model: str, base: str, ms: u64) -> Answer {
+    if e.late { free_no("$model at $base did not answer within $ms ms", .None) } else { free_no("Ollama does not answer at $base (${e.why}). Is it running? ollama serve", .Some(CLOSED_MS)) }
+}
+
+priv fn ollama_refused(a: Heard, model: str, base: str) -> Answer {
+    let why = str_in(a.body, "error") ?? "no reason given"
+    if a.status == 404 { return free_no("$base has no model $model ($why). To get it: ollama pull $model", .Some(CLOSED_MS)) }
+    free_no("$model at $base refused, ${a.status}: $why", if found("more system memory", why) { .Some(CLOSED_MS) } else { away_for(why, .Some(a.status.to_f64())) })
+}
+
+// ── a service with the API of OpenAI ──
+
+priv fn Model.is_free(m: Model) -> bool { m.price is .Some(p) && p.input == 0.0 && p.output == 0.0 }
+
+/// What an answer took. A list of the owner's is the owner's word; without one, the service's own.
+priv fn Model.cost_in(m: Model, u: std.json.Value) -> Option<f64> {
+    if m.is_free() { return .Some(0.0) }
+    if m.price is .Some(p) { return match tokens_in(u) { .Some(t) => .Some(price_of(t.input, t.cached, t.output, p)), .None => .None } }
+    if num_in(u, "cost_in_usd_ticks") is .Some(t) { return .Some(t / 1e10) }
+    let .Some(c) = num_in(u, "cost") else { return .None }
+    .Some(c + (if bool_in(u, "is_byok") == .Some(true) { num_in(child(u, "cost_details"), "upstream_inference_cost") ?? 0.0 } else { 0.0 }))
+}
+
+priv fn tokens_in(u: std.json.Value) -> Option<Tokens> {
+    let (.Some(i), .Some(o)) = (num_in(u, "prompt_tokens"), num_in(u, "completion_tokens")) else { return .None }
+    .Some(Tokens { input: i.to_i64(), cached: (num_in(child(u, "prompt_tokens_details"), "cached_tokens") ?? num_in(u, "prompt_cache_hit_tokens") ?? 0.0).to_i64(), output: o.to_i64(), summed: true })
+}
+
+pub fn ask_service(m: Model, q: Question) -> Answer needs { Web, stem.Now, std.sys.Env } {
+    let provider = m.provider() ?? ""
+    let hands: Vec<str> = q.tools.clone()
+    for s in q.services { hands.push(s.clone()) }
+    if !hands.is_empty() { return Answer { wrong: .Some("model call refused: this step looks things up by itself (${std.text.join(hands, ", ")}), and $provider is only asked over HTTP"), cost: .Some(0.0), person: true } }
+    let key = if m.key_env.is_empty() { "" } else { std.sys.Env.var(m.key_env) ?? "" }
+    if !m.key_env.is_empty() && key.is_empty() { return free_no("model call refused: the key for $provider is not set: ${m.key_env} in .env", .Some(CLOSED_MS)) }
+    let model = m.chosen_for(q) ?? ""
+    let limit: Option<i64> = match m.price { .Some(p) => if p.output > 0.0 { .Some(((q.cap * 1e6 - q.prompt.len().to_f64() / 3.0 * p.input) / p.output).floor().to_i64()) } else { .None }, .None => .None }
+    if limit is .Some(l) { if l < 256 { return Answer { wrong: .Some("model call refused: the prompt alone takes nearly all of the $$${js_number(q.cap)} this call may cost with $model. More money (max_usd_per_run), a shorter prompt or a cheaper model"), cost: .Some(0.0), person: true } } }
+
+    let base = m.url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base.ends_with("/chat/completions") { base = base[0..base.len() - 17].clone() }
+    let ms = m.wait_ms(q.minutes, 300_000)
+    let until = stem.Now.ms() + ms.to_i64()
+    let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    if !key.is_empty() { headers.push(("authorization", "Bearer $key")) }
+    let got: Option<WebAnswer> = .None
+    // services call the longest answer by one of two names; a refused name costs nothing
+    for name in (if limit.is_some() { ["max_tokens", "max_completion_tokens", ""].to_vec() } else { [""].to_vec() }) {
+        let b = Obj.of(if m.extra.is_null() { Obj.new().done() } else { m.extra.clone() })
+        b.text("model", model)
+        let said_ = Obj.new()
+        said_.text("role", "user")
+        said_.text("content", q.prompt)
+        b.set("messages", list([said_.done()]))
+        b.set("stream", truth(false))
+        if !name.is_empty() { b.whole(name, limit ?? 0) }
+        let r: Result<WebAnswer, WebFailure> = try Web.ask(WebAsk { method: "POST", url: "$base/chat/completions", headers: headers.clone(), body: .Some(std.json.encode(b.done())), timeout_ms: std.num.max(until - stem.Now.ms(), 1) })
+        match move r {
+            .Ok(a) => { if !name.is_empty() && a.status == 400 && found("max_(?:completion_)?tokens", a.text()) { continue }; got = .Some(a); break }
+            .Err(e) => {
+                let near = read_address(base) is .Some(u) && is_near(u.host)
+                if !e.sent { return free_no("$provider does not answer at $base (${e.why})", .Some(if near { CLOSED_MS } else { away_for(e.why, .None) ?? CLOSED_MS })) }
+                // cut after it was sent: the service may have worked, and nobody knows what it took
+                return Answer { wrong: .Some(if e.late { "$model at $provider did not answer within $ms ms" } else { "the connection to $provider broke before the answer came (${e.why})" }), cost: if m.is_free() { .Some(0.0) } else { .None } }
+            }
+        }
+    }
+    let .Some(a) = got else { return free_no("$provider refuses every question", .None) }
+    let v = a.json()
+    let cost = m.cost_in(child(v, "usage"))
+    if a.status != 200 || there(v, "error") {
+        let why = ""
+        let status = a.status
+        if a.status >= 300 && a.status < 400 { why = "it moved to ${a.header("location") ?? "another address"}, and the key is not sent there by itself. If that is right, change the url"; status = 401 } else {
+            let e = if there(v, "error") { child(v, "error") } else { v.clone() }
+            let words: Vec<str> = []
+            if e.is_object() {
+                for w in [if child(e, "message").is_null() { child(e, "detail") } else { child(e, "message") }, child(e, "code"), child(e, "type")] { if w is .Str { value } { if !value.is_empty() { words.push(value.clone()) } } else if w is .Number { .. } { words.push(shown(w)) } }
+                if a.status == 200 && num_in(e, "code").is_some() { status = (num_in(e, "code") ?? 0.0).to_i64() }
+            } else if e is .Str { value } { if !value.is_empty() { words.push(value.clone()) } } else if e is .Number { .. } { words.push(shown(e)) }
+            why = cut(if words.is_empty() { a.text().trim().clone() } else { std.text.join(words, " · ") }, 400)
+            if why.is_empty() { why = "no reason given" }
+        }
+        let wait: Option<i64> = if status == 404 || found(r#"model_not_found|\bmodel\b.*(?:does not exist|not found|not exist)|(?:invalid|unknown) model"#, why) { .Some(CLOSED_MS) } else {
+            match (away_for(why, .Some(status.to_f64())), asked_to_wait(a)) { (.Some(w), .Some(x)) => .Some(if w == CLOSED_MS { std.num.max(w, x) } else { x }), (w, _) => w }
+        }
+        return Answer { wrong: .Some("$model at $provider refused, $status: $why"), cost: .Some(cost ?? 0.0), away_ms: wait }
+    }
+    let choices = list_in(v, "choices")
+    let choice: std.json.Value = if choices.is_empty() { .Null } else { choices[0].clone() }
+    let ended = str_in(choice, "finish_reason") ?? ""
+    let message = child(choice, "message")
+    let no = str_in(message, "refusal") ?? ""
+    if no.is_empty() && ended == "content_filter" { no = "content_filter" }
+    if !no.is_empty() { return Answer { wrong: .Some("$model at $provider would not answer: ${cut(no, 300)}"), cost, person: true } }
+    if ended == "length" || ended == "model_length" {
+        let why = match limit { .Some(l) => "$$${js_number(q.cap)} buys $l tokens of it. More money (max_usd_per_run) or a cheaper model", .None => "it reached the most this service lets the model write" }
+        return Answer { wrong: .Some("the answer of $model was cut off: $why"), cost, person: true }
+    }
+    let t = str_in(message, "content") ?? ""
+    for p in list_in(message, "content") { if str_in(p, "type") == .Some("text") { t.push(str_in(p, "text") ?? "") } }
+    t = answer_only(t)
+    if t.is_empty() { return Answer { wrong: .Some("$model at $provider answered with no text${if !ended.is_empty() && ended != "stop" { " ($ended)" } else { "" }}"), cost } }
+    let who = str_in(v, "model") ?? ""
+    Answer { text: t, model: .Some(if who.is_empty() { model } else { who }), cost, tokens: tokens_in(child(v, "usage")) }
+}

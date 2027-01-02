@@ -1,0 +1,155 @@
+/// The one way to another machine: HTTP and HTTPS, each certificate checked (medium/src/model-http.ts, and `fetch` of the steps).
+namespace cells
+
+pub struct WebAsk {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Option<str> = .None,
+    pub timeout_ms: i64,
+    /// the longest answer that is read, in bytes
+    pub most: u64 = 33_554_432,
+    /// goes on to another address when it is sent there, as `fetch` does. Never with a key in the headers of ours
+    pub follow: bool = false,
+}
+
+pub struct WebAnswer { pub status: i64, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+/// No answer. `sent` tells the two cases apart: nothing had left this machine yet, or nobody knows what the other side did.
+@derive(Show)
+pub struct WebFailure { pub why: str, pub sent: bool, pub late: bool }
+
+pub fn WebAnswer.header(a: WebAnswer, name: str) -> Option<str> {
+    for (k, v) in a.headers { if std.text.lower(k) == name { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn WebAnswer.text(a: WebAnswer) -> str { std.text.from_utf8_lossy(a.body) }
+
+/// The answer as JSON, or null when it is none: something in between may answer with a page.
+pub fn WebAnswer.json(a: WebAnswer) -> std.json.Value { normal(std.json.Value.parse(a.text()) ?? std.json.Value.Null) }
+
+pub shareable service Web { fn ask(q: WebAsk) -> WebAnswer fails { WebFailure } }
+
+pub layer Web.Live: Web needs { http.Client } {
+    fn ask(q: WebAsk) -> WebAnswer fails { WebFailure } {
+        let headers_out = q.headers.clone()
+        let body = q.body.clone()
+        let method = match q.method { "GET" => http.Method.Get, "DELETE" => http.Method.Delete, "PUT" => http.Method.Put, "HEAD" => http.Method.Head, _ => http.Method.Post }
+        let url = as_sent(q.url)
+        let hops: i64 = 0
+        loop {
+            let ms = std.num.max(q.timeout_ms, 1).to_u64()
+            let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }).with_max_response_bytes(q.most)
+            if body is .Some(b) { r = r.with_text_body(b) }
+            for (k, v) in headers_out { r = r.with_header(k, v) catch { _ => fail WebFailure { why: "the header $k cannot be sent", sent: false, late: false } } }
+            let got = http.Client.execute(r) catch { e => fail web_failure(e, url) }
+            let headers: Vec<(str, str)> = []
+            for h in got.headers.entries() { headers.push((std.text.lower(h.name), std.text.from_utf8_lossy(h.value))) }
+            let a = WebAnswer { status: got.status.to_i64(), headers, body: got.body.clone() }
+            if !q.follow || a.status < 300 || a.status >= 400 || a.header("location").is_none() { return a }
+            hops += 1
+            if hops > 20 { fail WebFailure { why: "redirect count exceeded", sent: true, late: false } }
+            let to = std.url.resolve(url, a.header("location") ?? "") catch { _ => fail WebFailure { why: "it sends us on to something that is no address", sent: true, late: false } }
+            let next = as_sent(to.text)
+            if !next.starts_with("http://") && !next.starts_with("https://") { fail WebFailure { why: "it sends us on to something that is no web address", sent: true, late: false } }
+            // as `fetch` does it: a question that was posted goes on without its body, and a key or a cookie stays with the site it is for
+            let bare = a.status == 303 || ((a.status == 301 || a.status == 302) && q.method == "POST")
+            if bare { method = http.Method.Get; body = .None }
+            let same = site_of(next) == site_of(url)
+let kept: Vec<(str, str)> = []
+            for (k, v) in headers_out { if (same || !(k == "authorization" || k == "cookie" || k == "proxy-authorization")) && !(bare && k.starts_with("content-")) { kept.push((k.clone(), v.clone())) } }
+            headers_out = kept
+            url = next
+        }
+    }
+}
+
+/// Scheme, name and door of an address: what belongs to one site.
+priv fn site_of(url: str) -> str { match read_address(url) { .Some(u) => "${u.scheme}://${host_of(u)}", .None => "" } }
+
+/// The address as it may travel: a space, a letter that is not plain and the few signs that fetch does not send as they are.
+priv fn as_sent(url: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let from = 0u64
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b > ' ' && b < 0x7F && b != '"' && b != '<' && b != '>' { continue }
+        out.push(url[from..i])
+        let n = b.to_u64()
+        out.push("%${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}")
+        from = i + 1
+    }
+    out.push(url[from..url.len()])
+    out
+}
+
+priv fn web_failure(e: http.ClientError, at: str) -> WebFailure {
+    match e {
+        .Response { kind, .. } => WebFailure { why: match kind { .BodyTooLarge { max, .. } => "the answer is longer than ${max / 1_048_576} MB", _ => "the answer cannot be read" }, sent: true, late: false }
+        .Request { kind, url, .. } => match kind {
+            .Timeout { phase } => WebFailure { why: "timeout", sent: !(phase is .Connect), late: true }
+            .Connect { detail } => WebFailure { why: "connect ECONNREFUSED${door_in(at)}", sent: false, late: false }
+            .Dns { host, .. } => WebFailure { why: "getaddrinfo ENOTFOUND $host", sent: false, late: false }
+            .Tls { kind, detail } => WebFailure { why: "its certificate or its TLS is not in order: $kind", sent: false, late: false }
+            .Transport { .. } | .BodyRead { .. } => WebFailure { why: "the connection broke", sent: true, late: false }
+            _ => WebFailure { why: "the request could not be sent", sent: false, late: false }
+        }
+    }
+}
+
+/// The certificates of the system, and those of the file that NODE_EXTRA_CA_CERTS names, as in the release.
+pub layer RootsWith(more: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let all = provide { std.sys.TlsRoots.Live } { std.sys.TlsRoots.system_roots()? }
+        if more.is_empty() { return all }
+        match all {
+            .Pem { bytes } => {
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(bytes)
+                b.push_str("\n")
+                b.push_bytes(std.sys.Fs.read(more) ?? [])
+                .Pem { bytes: b }
+            }
+            _ => all
+        }
+    }
+}
+
+/// This machine, or one in the same house: an address that means nothing outside.
+pub fn is_near(host: str) -> bool {
+    let h = std.text.lower(host).replace("[", "").replace("]", "")
+    if h == "localhost" || h == "::1" || ((h.starts_with("fc") || h.starts_with("fd")) && h.contains(":")) { return true }
+    for end in [".local", ".lan", ".internal", ".home.arpa"] { if h.ends_with(end) { return true } }
+    let p = h.split(".")
+    let n: Vec<i64> = []
+    for x in p { if x.len() <= 3 { let v: Option<i64> = try std.num.parse_i64(x); if v is .Some(k) { n.push(k) } } }
+    if p.len() != 4 || n.len() != 4 { return !h.contains(".") && !h.contains(":") }
+    n[0] == 127 || n[0] == 10 || (n[0] == 192 && n[1] == 168) || (n[0] == 172 && n[1] >= 16 && n[1] <= 31) || (n[0] == 100 && n[1] >= 64 && n[1] <= 127)
+}
+
+/// A web address in its parts, or nothing when it is none.
+pub fn read_address(url: str) -> Option<std.url.Url> {
+    let u: Option<std.url.Url> = try std.url.parse(url.trim())
+    if u is .Some(x) { if !x.scheme.is_empty() && !x.host.is_empty() { return .Some(x.clone()) } }
+    .None
+}
+
+/// `new URL(x).host`: the port only when it is not the usual one.
+pub fn host_of(u: std.url.Url) -> str {
+    match u.port { .Some(p) if !(u.scheme == "https" && p == 443) && !(u.scheme == "http" && p == 80) => "${u.host}:$p", _ => u.host.clone() }
+}
+
+/// `fetch` of a step, and the words it has when nothing comes back.
+pub fn fetch(q: WebAsk) -> WebAnswer needs { Web } fails { Trouble } {
+    Web.ask(q) catch { e => fail Trouble.Failed { message: if e.late { "The operation was aborted due to timeout" } else { "fetch failed" } } }
+}
+
+/// The address and the port, as node names them in this case; nothing when the host has a name: node says the number behind it.
+priv fn door_in(url: str) -> str {
+    let .Some(u) = read_address(url) else { return "" }
+    let host = u.host.clone()
+    for c in host.chars() { if !(c >= '0' && c <= '9') && c != '.' { return "" } }
+    " $host:${u.port ?? (if u.scheme == "https" { 443 } else { 80 })}"
+}

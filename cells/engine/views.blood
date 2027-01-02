@@ -1,0 +1,104 @@
+/// What a step `observe` may look at (cell/src/observe.ts): a view of what other workers have recorded, never their files.
+namespace cells
+
+pub fn knows_view(name: str) -> bool { for v in ["leads", "runs", "cell", "organism", "report", "inbox", "codes"] { if v == name { return true } }; false }
+
+pub fn observe(step: Step, ctx: Ctx, bus: stem.Spool) -> Done needs { sql.Db, Purse, Diary, stem.Now, std.sys.Fs, std.sys.Env } fails { Trouble, sql.Error } {
+    let now = stem.Now.ms()
+    match step.view ?? "" {
+        "leads" => Done { output: leads_view("${ctx.paths.instance}/out/cells") }
+        "runs" => Done { output: runs_view(ctx)? }
+        "organism" => Done { output: organism_view(world_of(ctx, now), bus)? }
+        "inbox" => Done { output: inbox_view(world_of(ctx, now))? }
+        "codes" => Done { output: codes_view(world_of(ctx, now))? }
+        "report" => Done { output: report_view(world_of(ctx, now), bus, step, ctx)? }
+        "cell" => {
+            let asked = child(ctx.input, "cell")
+            if asked.is_null() { asked = child(child(ctx.input, "query"), "cell") }
+            Done { output: cell_view(world_of(ctx, now), bus, if asked.is_null() { "" } else { strip(shown(asked)) })? }
+        }
+        other => fail Trouble.Failed { message: "no view $other" }
+    }
+}
+
+/// The records of one step, oldest first, at most the 200 newest files. A record that cannot be read is passed over.
+pub fn step_records(root: str, cell: str, step: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let files = json_files("$root/$cell/records/$step")
+    let out: Vec<std.json.Value> = []
+    let from: u64 = if files.len() > 200 { files.len() - 200 } else { 0 }
+    for i in from..files.len() { if (try read_json(files[i])) is .Ok(v) { out.push(v) } }
+    out.sort_by({ a, b => (str_in(a, "at") ?? "").cmp(str_in(b, "at") ?? "") })
+    out
+}
+
+priv fn full(v: std.json.Value) -> bool { match v { .Null => false, .Str { value } => !value.is_empty(), .Bool { value } => value, .Number { .. } => (v.as_f64() ?? 0.0) != 0.0, _ => true } }
+
+/// `a ?? b`
+priv fn either(a: std.json.Value, b: std.json.Value) -> std.json.Value { if a.is_null() { b.clone() } else { a.clone() } }
+
+/// Every listing the workers have judged, newest first, with the letter that was written for it (view-leads.ts).
+pub fn leads_view(root: str) -> std.json.Value needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    let rows: Vec<Obj> = []
+    let latest: Option<str> = .None
+    for r in step_records(root, "lead-triage", "verify") {
+        let o = child(r, "output")
+        latest = str_in(r, "at")
+        let sent = list_in(o, "sent")
+        for fit in ["keep", "drop"] {
+            for v in list_in(o, fit) {
+                let id = said(v, "id", "undefined")
+                let known = std.json.Value.Null
+                for s in sent { if said(s, "id", "undefined") == id { known = s.clone() } }
+                let row = Obj.new()
+                row.text("id", id)
+                row.text("fit", fit)
+                row.maybe("judgedAt", str_in(r, "at"))
+                for name in ["source", "title", "url"] { let x = either(child(v, name), child(known, name)); if full(x) { row.set(name, x) } }
+                for name in ["why", "pay", "role"] { let x = child(v, name); if full(x) { row.set(name, x) } }
+                let at: Option<u64> = .None
+                for i in 0..ids.len() { if ids[i] == id { at = .Some(i) } }
+                match at { .Some(i) => rows[i] = row, .None => { ids.push(id); rows.push(row) } }
+            }
+        }
+    }
+    for r in step_records(root, "lead-letter", "verify") {
+        let o = child(r, "output")
+        for l in list_in(o, "drafted") {
+            for i in 0..ids.len() {
+                if ids[i] != said(l, "id", "undefined") { continue }
+                let w = Obj.new()
+                if there(l, "subject") { w.set("subject", child(l, "subject")) }
+                w.maybe("at", str_in(r, "at"))
+                if full(child(l, "letter")) { w.set("text", child(l, "letter")) }
+                if full(child(l, "file")) { w.set("file", child(l, "file")) }
+                rows[i].set("letter", w.done())
+                rows[i].drop_name("rejected")
+            }
+        }
+        for x in list_in(o, "rejected") {
+            for i in 0..ids.len() { if ids[i] == said(x, "id", "undefined") && !rows[i].names.contains("letter") { rows[i].set("rejected", child(x, "problems")) } }
+        }
+    }
+    let all = rows.map { r => r.done() }
+    all.sort_by({ a, b => match (str_in(b, "judgedAt") ?? "").cmp(str_in(a, "judgedAt") ?? "") { .Equal => (str_in(a, "id") ?? "").cmp(str_in(b, "id") ?? ""), other => other } })
+    let keep: i64 = 0
+    let drop: i64 = 0
+    let drafted: i64 = 0
+    let rejected: i64 = 0
+    for l in all {
+        if str_in(l, "fit") == .Some("keep") { keep += 1 } else { drop += 1 }
+        if there(l, "letter") { drafted += 1 } else if there(l, "rejected") { rejected += 1 }
+    }
+    let c = Obj.new()
+    c.whole("judged", all.len().to_i64())
+    c.whole("keep", keep)
+    c.whole("drop", drop)
+    c.whole("drafted", drafted)
+    c.whole("rejected", rejected)
+    let v = Obj.new()
+    v.set("listings", list(all))
+    v.set("counts", c.done())
+    v.maybe("latestJudgedAt", latest)
+    v.done()
+}

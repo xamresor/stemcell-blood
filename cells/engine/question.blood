@@ -1,0 +1,22 @@
+/// One question to a person about several things that were left over.
+namespace cells
+
+/// A short name for a set of ids: the same set has the same name, whatever order it comes in.
+pub fn set_mark(ids: Vec<str>) -> str { let all = ids.clone(); all.sort(); sha(std.text.join(all, "\n"))[0..12].clone() }
+
+pub fn question(id: str, title: str, detail: str, asked_by: str, listings: Vec<str>) -> std.json.Value {
+    let about = Obj.new()
+    about.set("listings", texts(listings))
+    let p = Obj.new()
+    p.text("id", id)
+    p.text("title", title)
+    p.text("detail", detail)
+    p.set("options", texts(["reviewed", "ignore"]))
+    p.text("askedBy", asked_by)
+    p.set("subject", about.done())
+    let m = Obj.new()
+    m.text("type", "task.human.decision_requested")
+    m.text("idempotency_key", id)
+    m.set("payload", p.done())
+    m.done()
+}

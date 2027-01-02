@@ -1,0 +1,312 @@
+/// contacts-import: a table out of another program becomes cards. Who is in the book already is filled up and never written over.
+/// The same rules and words as genome/contacts-import/steps/*.ts of the release.
+namespace cells.contacts_import
+
+// ── the table ──
+
+/// The cells of a CSV text. Empty lines stay, so that the place of a row is the number of its line.
+pub fn parse_csv(raw: str) -> Vec<Vec<str>> {
+    let s = if raw.starts_with("\u{feff}") { raw[3..raw.len()].clone() } else { raw.clone() }
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let field = ""
+    let quoted = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quoted {
+            if c == '"' { if i + 1 < s.len() && s.byte(i + 1) == '"' { field.push("\""); i += 1 } else { quoted = false }; i += 1; continue }
+        } else if c == '"' { quoted = true; i += 1; continue }
+        else if c == ',' { row.push(field.clone()); field = ""; i += 1; continue }
+        else if c == '\n' || c == '\r' {
+            if c == '\r' && i + 1 < s.len() && s.byte(i + 1) == '\n' { i += 1 }
+            row.push(field.clone())
+            field = ""
+            rows.push(row.clone())
+            row = []
+            i += 1
+            continue
+        }
+        let from = i
+        i += 1
+        while i < s.len() { let b = s.byte(i); if b == '"' || (!quoted && (b == ',' || b == '\n' || b == '\r')) { break }; i += 1 }
+        field.push(s[from..i])
+    }
+    row.push(field.clone())
+    if !blank(row) { rows.push(row.clone()) }
+    rows
+}
+
+priv fn blank(row: Vec<str>) -> bool { for c in row { if !cells.trimmed(c).is_empty() { return false } }; true }
+
+/// What a column is, by the many names that programs give it
+priv fn column(head: str, l: cells.Letters) -> str {
+    match cells.trimmed(l.other.put(cells.lower(head), " ")) {
+        "first name" | "firstname" | "given name" | "vorname" | "имя" | "vārds" => "first_name"
+        "last name" | "lastname" | "surname" | "family name" | "nachname" | "фамилия" | "uzvārds" => "last_name"
+        "name" | "full name" | "display name" => "name"
+        "email" | "e mail" | "email address" | "e mail address" | "email 1 value" | "primary email" => "emails"
+        "company" | "organisation" | "organization" | "organization name" | "employer" | "компания" => "organisation"
+        "position" | "title" | "job title" | "role" | "organization title" => "title"
+        "url" | "linkedin" | "linkedin url" | "profile url" => "linkedin_url"
+        "connected on" | "last contact" | "last contacted" | "date" => "last_contact"
+        "tags" | "labels" | "group membership" => "tags"
+        _ => ""
+    }
+}
+
+priv fn month_of(name: str) -> str {
+    match std.text.lower(name) { "jan" => "01", "feb" => "02", "mar" => "03", "apr" => "04", "may" => "05", "jun" => "06", "jul" => "07", "aug" => "08", "sep" => "09", "oct" => "10", "nov" => "11", "dec" => "12", _ => "" }
+}
+
+priv fn two(s: str) -> str { if s.len() == 1 { "0$s" } else { s.clone() } }
+
+/// The day, when the calendar has it: a 31 February is a date that was misread.
+priv fn iso_of(year: str, month: str, day: str) -> Option<str> {
+    let iso = "$year-${two(month)}-${two(day)}"
+    if month.is_empty() { return .None }
+    let .Some(n) = cells.day_of(iso) else { return .None }
+    if cells.day_text(n) == iso { .Some(iso) } else { .None }
+}
+
+pub struct Dates { clock: cells.Rx, iso: cells.Rx, day_first: cells.Rx, month_first: cells.Rx, numbers: cells.Rx }
+
+pub fn dates() -> Dates fails { cells.Trouble } {
+    Dates {
+        clock: cells.rx(r"\s+\d{1,2}:\d{2}(:\d{2})?(\s*[AP]M)?$", "i")?,
+        iso: cells.rx(r"^(\d{4})-(\d{2})-(\d{2})(?:T.*)?$")?,
+        day_first: cells.rx(r"^(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})$")?,
+        month_first: cells.rx(r"^([A-Za-z]{3})[a-z]*\s+(\d{1,2}),?\s+(\d{4})$")?,
+        numbers: cells.rx(r"^(\d{1,2})([./])(\d{1,2})\2(\d{4})$")?,
+    }
+}
+
+/// "12 Mar 2024", "March 12, 2024", "2024-03-12", "12.03.2024" and "12/03/2024", where a person has to say which comes first
+pub fn Dates.iso_day(d: Dates, written: str, order: str) -> Option<str> {
+    let s = d.clock.put(cells.trimmed(written), "", true)
+    if d.iso.at(s) is .Some(h) { return iso_of(h.groups[1], h.groups[2], h.groups[3]) }
+    if d.day_first.at(s) is .Some(h) { return iso_of(h.groups[3], month_of(h.groups[2]), h.groups[1]) }
+    if d.month_first.at(s) is .Some(h) { return iso_of(h.groups[3], month_of(h.groups[1]), h.groups[2]) }
+    let .Some(h) = d.numbers.at(s) else { return .None }
+    if h.groups[2] == "/" && order == "mdy" { iso_of(h.groups[4], h.groups[1], h.groups[3]) } else { iso_of(h.groups[4], h.groups[3], h.groups[1]) }
+}
+
+pub struct Parsed { pub rows: Vec<std.json.Value>, pub skipped: Vec<std.json.Value>, pub columns: Vec<str> }
+
+priv fn get(row: Vec<str>, head: Vec<str>, name: str) -> str {
+    for i in 0..head.len() { if head[i] == name { return if i < row.len() { cells.trimmed(row[i]) } else { "" } } }
+    ""
+}
+
+priv fn skip(line: u64, why: str) -> std.json.Value {
+    let o = cells.Obj.new()
+    o.whole("line", line.to_i64())
+    o.text("why", why)
+    o.done()
+}
+
+/// The rows of a table, or why it cannot be read
+pub fn rows_from(raw: str, order: str) -> Result<Parsed, str> fails { cells.Trouble } {
+    let l = cells.letters()?
+    let d = dates()?
+    let table = parse_csv(raw)
+    let at: u64 = 0
+    let head: Vec<str> = []
+    while at < table.len() {
+        head = table[at].map { c => column(c, l) }
+        at += 1
+        let any = false
+        for h in head { if !h.is_empty() { any = true } }
+        if any { break }
+        head = []
+    }
+    if head.is_empty() { return .Err("no header row found — a column called one of: first name, firstname, given name, vorname, имя, vārds, last name, lastname, surname, family name, nachname, фамилия, …") }
+    if !head.contains("first_name") && !head.contains("name") { return .Err("no name column (first name / last name / name)") }
+
+    let gaps = cells.rx(r"\s+")?
+    let between = cells.rx(r"[;,\s]+")?
+    let address = cells.rx(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")?
+    let digit = cells.rx(r"\d")?
+    let out = Parsed { rows: [], skipped: [], columns: head.filter { h => !h.is_empty() } }
+    for i in at..table.len() {
+        let row = table[i]
+        if blank(row) { continue }
+        let first = get(row, head, "first_name")
+        let last = get(row, head, "last_name")
+        if first.is_empty() && last.is_empty() {
+            let full = gaps.cut_at(get(row, head, "name"))
+            last = if full.len() > 1 { full[full.len() - 1].clone() } else { "" }
+            first = if full.len() > 1 { std.text.join(full.slice(0, full.len() - 1), " ") } else { full[0].clone() }
+        }
+        if first.is_empty() && last.is_empty() { out.skipped.push(skip(i + 1, "no name")); continue }
+        let emails: Vec<str> = []
+        for e in between.cut_at(get(row, head, "emails")) { let a = cells.lower(cells.trimmed(e)); if address.is(a) { emails.push(a) } }
+        let written = get(row, head, "last_contact")
+        let seen = d.iso_day(written, order)
+        if seen.is_none() && digit.is(written) {
+            let other = if order == "dmy" { "mdy" } else { "dmy" }
+            // one impossible date shows that the whole file is written the other way round
+            if d.iso_day(written, other).is_some() { return .Err("line ${i + 1}: \"$written\" is no date read $order. The file looks like $other: set `dateOrder` to \"$other\" in out/config/cells/contacts-import.json and import again. Nothing was written") }
+            out.skipped.push(skip(i + 1, "unreadable date \"$written\""))
+            continue
+        }
+        let tags: Vec<str> = []
+        for t in get(row, head, "tags").replace(";", ",").split(",") { let x = cells.trimmed(t); if !x.is_empty() { tags.push(x) } }
+        let r = cells.Obj.new()
+        r.text("first_name", first)
+        r.text("last_name", last)
+        r.set("emails", cells.texts(emails))
+        r.set("tags", cells.texts(tags))
+        for name in ["organisation", "title", "linkedin_url"] { let x = get(row, head, name); if !x.is_empty() { r.text(name, x) } }
+        r.maybe("last_contact", seen)
+        out.rows.push(r.done())
+    }
+    .Ok(out)
+}
+
+/// Opens one file in the folder for imports, and only there.
+pub fn parse(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let .Some(dir) = cells.book_folder(ctx) else { return cells.hand_over("this instance has not said where the картотека lives: set `dataDir` in out/config/cells/contacts-import.json") }
+    let inside = cells.said(ctx.config, "importDir", "import")
+    let folder = if inside.starts_with("/") { std.path.normalize(inside) } else { cells.path_in(dir, inside) }
+    let asked = cells.trimmed(cells.said(ctx.input, "file", ""))
+    if asked.is_empty() { return cells.hand_over("an import needs a file: which file in the import folder?") }
+    let file = if asked.starts_with("/") { std.path.normalize(asked) } else { cells.path_in(folder, asked) }
+    let rel = if file == folder { "" } else if file.starts_with("$folder/") { file[folder.len() + 1..file.len()].clone() } else { ".." }
+    if rel.starts_with("..") { return cells.hand_over("refused: $asked is outside the import folder ($folder)") }
+    if !cells.exists(file) { return cells.hand_over("no such file in the import folder: $rel") }
+    let order = cells.said(ctx.config, "dateOrder", "dmy")
+    if order != "dmy" && order != "mdy" { return cells.hand_over("dateOrder is \"$order\" — it must be \"dmy\" or \"mdy\"") }
+    let parsed = match rows_from(cells.read_loose(file)?, order)? { .Ok(p) => p, .Err(why) => return cells.hand_over("$rel: $why") }
+    let most = cells.setting(ctx.config, "maxRows", 5000.0)
+    if parsed.rows.len().to_f64() > most { return cells.hand_over("$rel has ${parsed.rows.len()} rows and this deployment's maxRows is ${cells.js_number(most)} — split the file or raise the cap; nothing was imported") }
+    let o = cells.Obj.new()
+    o.text("file", file)
+    o.set("rows", cells.list(parsed.rows))
+    o.set("skipped", cells.list(parsed.skipped))
+    o.set("columns", cells.texts(parsed.columns))
+    o.text("dataDir", dir)
+    o.text("source", "import:$rel")
+    cells.Done { output: o.done() }
+}
+
+// ── the cards ──
+
+pub fn write(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random, stem.Now } fails { cells.Trouble } {
+    let parsed = ctx.gave("parse")
+    if parsed.is_null() { return cells.hand_over("parse produced nothing — there is nothing to write") }
+    let today = cells.pipeline_tracker.local_day(ctx.config)?
+    let declared = cells.trimmed(cells.said(ctx.config, "defaultLastContact", ""))
+    let usual = dates()?.iso_day(declared, "dmy")
+    if !declared.is_empty() && usual.is_none() { return cells.hand_over("defaultLastContact is \"$declared\" — it must be a real date, YYYY-MM-DD") }
+    let dir = cells.word(parsed, "dataDir")
+    let from = cells.word(parsed, "source")
+    let days = cells.setting(ctx.config, "retentionDays", 1095.0)
+    let basis = cells.said(ctx.config, "defaultLegalBasis", "legitimate_interest")
+    let now = "${today}T12:00:00.000Z"
+
+    let l = cells.letters()?
+    let book = cells.read_book(dir)?
+    let taken: std.Set<str> = std.Set.new()
+    for p in book.people { taken.insert(cells.word(p, "id")) }
+    for c in book.companies { taken.insert(cells.word(c, "id")) }
+    let names = book.people.map { p => l.plain("${cells.word(p, "first_name")} ${cells.word(p, "last_name")}") }
+    let firms = book.companies.map { c => l.plain(cells.word(c, "name")) }
+    let old_firms = firms.len()
+    let changed: Vec<u64> = []
+    let created: i64 = 0
+    let matched: i64 = 0
+    for r in cells.list_in(parsed, "rows") {
+        let emails = cells.strs_in(r, "emails")
+        let first = cells.word(r, "first_name")
+        let last = cells.word(r, "last_name")
+        let found: Option<u64> = .None
+        if !emails.is_empty() { for i in 0..book.people.len() { if cells.has_address(book.people[i], emails)? { found = .Some(i); break } } }
+        let plain = l.plain("$first $last")
+        if found.is_none() { for i in 0..names.len() { if names[i] == plain { found = .Some(i); break } } }
+        let company: Option<str> = .None
+        if cells.str_in(r, "organisation") is .Some(firm) {
+            let want = l.plain(firm)
+            for i in 0..firms.len() { if firms[i] == want { company = .Some(cells.word(book.companies[i], "id")); break } }
+            if company.is_none() {
+                let id = cells.fresh_id("co", firm, l, mut taken)
+                book.companies.push(cells.company_card(id, firm, now))
+                firms.push(want)
+                company = .Some(id)
+            }
+        }
+        let .Some(at) = found else {
+            created += 1
+            let p = cells.Obj.new()
+            p.text("id", cells.fresh_id("p", "$first $last", l, mut taken))
+            p.text("first_name", first)
+            p.text("last_name", last)
+            p.set("emails", cells.child(r, "emails"))
+            p.set("phones", cells.texts([]))
+            p.set("skills", cells.texts([]))
+            p.set("tags", cells.child(r, "tags"))
+            p.text("status", "active")
+            p.maybe("current_title", cells.str_in(r, "title"))
+            p.maybe("current_company_id", company)
+            p.maybe("linkedin_url", cells.str_in(r, "linkedin_url"))
+            p.set("gdpr", cells.gdpr_card(basis, from, cells.str_in(r, "last_contact") ?? usual ?? today.clone(), days)?)
+            p.text("created", now)
+            p.text("updated", now)
+            changed.push(book.people.len())
+            book.people.push(p.done())
+            names.push(plain)
+            continue
+        }
+        // the book knows more than the table does: only what is missing is filled in
+        matched += 1
+        let p = book.people[at].clone()
+        let touched = false
+        for e in emails { if !cells.has_address(p, [e.clone()])? { p = cells.with_text(p, "emails", e); touched = true } }
+        for f in [("current_title", cells.str_in(r, "title")), ("current_company_id", company), ("linkedin_url", cells.str_in(r, "linkedin_url"))] {
+            if !cells.truthy(p, f.0) && f.1 is .Some(x) { p = cells.with(p, f.0, cells.text(x)); touched = true }
+        }
+        for t in cells.strs_in(r, "tags") {
+            let _ = cells.must(p, "tags", "includes")?
+            if !cells.strs_in(p, "tags").contains(t) { p = cells.with_text(p, "tags", t); touched = true }
+        }
+        if touched {
+            book.people[at] = cells.with(p, "updated", cells.text(now))
+            if !changed.contains(at) { changed.push(at) }
+        }
+    }
+
+    let files: Vec<str> = []
+    for i in changed { let f = cells.path_in(dir, "person/${cells.word(book.people[i], "id")}.json"); cells.save_json(f, book.people[i])?; files.push(f) }
+    for i in old_firms..book.companies.len() { let f = cells.path_in(dir, "company/${cells.word(book.companies[i], "id")}.json"); cells.save_json(f, book.companies[i])?; files.push(f) }
+    let organisations = (book.companies.len() - old_firms).to_i64()
+
+    let source = cells.said(ctx.input, "source", ctx.run_id)
+    let skipped = cells.list_in(parsed, "skipped")
+    let why: Vec<str> = []
+    for s in skipped { if why.len() < 5 { why.push("line ${cells.word(s, "line")}: ${cells.word(s, "why")}") } }
+    let tail = if skipped.is_empty() { "" } else { ", ${skipped.len()} rows skipped (${std.text.join(why, "; ")}${if skipped.len() > 5 { "; …" } else { "" }})" }
+    let name = if from.starts_with("import:") { from[7..from.len()].clone() } else { from.clone() }
+    let reply = "Imported $name: $created new people, $matched already in the book, $organisations new organisations$tail."
+    let p = cells.Obj.new()
+    p.text("file", from)
+    p.whole("created", created)
+    p.whole("matched", matched)
+    p.whole("organisations", organisations)
+    p.whole("skipped", skipped.len().to_i64())
+    let emit: Vec<std.json.Value> = [cells.letter("task.crm.imported", p.done(), "crm-imported:$source")]
+    if !files.is_empty() {
+        let q = cells.Obj.new()
+        q.text("why", "an import just landed")
+        emit.push(cells.letter("task.crm.refresh_due", q.done(), "crm-refresh:$source"))
+    }
+    for e in cells.replies(ctx.input, reply, "Re: import", source) { emit.push(e.clone()) }
+    let o = cells.Obj.new()
+    o.whole("created", created)
+    o.whole("matched", matched)
+    o.whole("organisations", organisations)
+    o.set("skipped", cells.list(skipped))
+    o.whole("files", files.len().to_i64())
+    o.text("reply", reply)
+    o.set("emit", cells.list(emit))
+    cells.Done { output: o.done(), evidence: files }
+}

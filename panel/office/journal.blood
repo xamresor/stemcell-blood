@@ -20,7 +20,7 @@ pub struct Entry {
 }
 
 /// An open journal. One process writes it, under a lock.
-pub struct Book { pub folder: str, day: str, n: i64, last: str, keep: i64, pub broken: str }
+pub struct Book { pub folder: str, day: str, n: i64, pub last: str, keep: i64, pub broken: str }
 
 pub fn sha(s: str) -> str { std.enc.hex_str(std.crypto.sha256(s)) }
 
@@ -88,6 +88,8 @@ pub fn Book.write(mut b: Book, e: Entry) needs { std.sys.Fs, std.sys.Clock } {
     let at = now_text()
     let day = at[0..10].clone()
     if day != b.day { b.forget(day); b.day = day.clone() }
+    // the last write failed and may have left half a line: the chain goes on through it, as after a power failure
+    if !b.broken.is_empty() && (try Book.open(b.folder, b.keep)) is .Ok(f) { b.n = f.n; b.last = f.last.clone() }
     let row = e.clone()
     row.n = b.n + 1
     row.at = at
@@ -110,10 +112,12 @@ priv fn Book.forget(b: Book, today: str) needs { std.sys.Fs, std.sys.Clock } {
 /// What a look at the whole chain gave.
 pub struct Checked { pub lines: i64, pub days: u64, pub bad: Vec<str> }
 
-pub fn check(folder: str) -> Checked needs { std.sys.Fs } {
+/// `last` is what the running server wrote last (`Book.last`), empty = not known: without it lines cut off the end cannot be seen.
+pub fn check(folder: str, last: str) -> Checked needs { std.sys.Fs } {
     let out = Checked { lines: 0, days: 0, bad: [] }
     let prev = ""
     let first = true
+    let met = last.is_empty()
     for d in days(folder) {
         let .Some(t) = day_text(folder, d) else { out.bad.push("$d cannot be read"); continue }
         out.days += 1
@@ -126,9 +130,12 @@ pub fn check(folder: str) -> Checked needs { std.sys.Fs } {
             if (try std.json.decode<Entry>(row)) is .Ok(e) { if !first && e.prev != prev && out.bad.len() < 20 { out.bad.push("$d, line $at does not follow the one before it") } }
                 else if out.bad.len() < 20 { out.bad.push("$d, line $at is not whole") }
             prev = sha(row)
+            if prev == last { met = true }
             first = false
         }
     }
+    // newer lines may have come while this was read, so the last one only has to be there
+    if !met { out.bad.push("the last line this server wrote is not there: the newest lines were cut off or changed") }
     out
 }
 

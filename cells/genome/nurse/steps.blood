@@ -1,0 +1,304 @@
+/// nurse: looks at every worker and says what changed: who stands still, who got better, which step could become code. She
+/// says a thing once for each episode. The same rules and words as genome/nurse/steps/*.ts of the release.
+namespace cells.nurse
+
+priv fn n(v: std.json.Value, name: str) -> f64 { cells.num_in(v, name) ?? 0.0 }
+priv fn shown(v: std.json.Value, name: str) -> str { cells.said(v, name, "undefined") }
+priv fn number(x: f64) -> str { cells.js_number(x) }
+
+// ── how a worker stands ──
+
+/// What she knows of a worker from her last round.
+priv fn first_record() -> std.json.Value {
+    let o = cells.Obj.new()
+    o.text("status", "up")
+    o.set("deadBaseline", .Null)
+    o.set("depthHistory", cells.list([]))
+    o.set("commands", std.json.object().finish())
+    o.set("transitionSweeps", cells.list([]))
+    o.done()
+}
+
+priv struct Seen { priv next: cells.Obj, priv change: std.json.Value }
+
+/// The state of a worker after this round, and the change when there is one.
+priv fn judge(before: std.json.Value, c: std.json.Value, sweep: f64, stall_ms: f64, no_money: bool) -> Seen {
+    let next = cells.Obj.of(before)
+    let depths = cells.list_in(before, "depthHistory")
+    depths.push(cells.real(n(c, "backlog")))
+    while depths.len() > 3 { let _ = try depths.remove(0) }
+    next.set("depthHistory", cells.list(depths))
+    let more_dead = cells.num_in(before, "deadBaseline") is .Some(b) && n(c, "dead") > b
+    next.set("deadBaseline", cells.real(n(c, "dead")))
+    let h = depths.map { d => d.as_f64() ?? 0.0 }
+    let grows = h.len() == 3 && h[0] < h[1] && h[1] < h[2]
+    let now = if n(cells.child(c, "untaken"), "ms") > stall_ms { "stalled" } else if no_money { "paused" } else if more_dead { "dead_letters" } else if grows { "backlog" } else { "up" }
+    let was = cells.said(before, "status", "up")
+    next.text("status", now)
+    if now == was { return Seen { next, change: .Null } }
+    let sweeps = cells.list_in(before, "transitionSweeps")
+    sweeps.push(cells.real(sweep))
+    let recent: u64 = 0
+    for s in sweeps { if sweep - (s.as_f64() ?? 0.0) < 10.0 { recent += 1 } }
+    next.set("transitionSweeps", cells.list(sweeps))
+    let t = cells.Obj.new()
+    t.text("from", was)
+    t.text("to", now)
+    t.text("severity", if now == "up" { "recovered" } else { now })
+    t.set("flapping", cells.truth(recent >= 3))
+    Seen { next, change: t.done() }
+}
+
+// ── when is it time to write code ──
+
+priv fn percent(x: f64) -> str { "${cells.round(x * 100.0)}%" }
+
+/// Has the share moved by so much, and further than chance alone moves it?
+priv fn is_move(c: std.json.Value, by: f64) -> bool {
+    let .Some(now) = cells.num_in(c, "now") else { return false }
+    let .Some(was) = cells.num_in(c, "was") else { return false }
+    let of = n(c, "nowOf")
+    let was_of = n(c, "wasOf")
+    if of == 0.0 || was_of == 0.0 { return false }
+    let share = (was * was_of + now * of) / (was_of + of)
+    let play = std.f64.sqrt(share * (1.0 - share) * (1.0 / was_of + 1.0 / of))
+    let moved = std.f64.abs(now - was)
+    moved >= by - 1e-9 && moved > 3.0 * play
+}
+
+priv fn time_to_write(c: std.json.Value, rewrite_at: f64, rewrite_usd: f64) -> Option<str> {
+    if cells.str_in(c, "state") == .Some("off") { return .None }
+    let goal = cells.child(c, "goal")
+    let runs = n(c, "runs")
+    if runs < n(goal, "every") && n(c, "usd") < rewrite_usd { return .None }
+    if cells.yes_in(c, "covered") { return .None }
+    let paid = "for ${cells.usd2(n(c, "usd"))}"
+    if !cells.there(c, "tried") { return .Some("its model has answered ${number(runs)} time(s) $paid, and nobody has written code from that yet") }
+    let since = "${number(runs)} answer(s) of the model $paid since the last try"
+    if cells.yes_in(c, "givenUp") {
+        if !is_move(c, rewrite_at) { return .None }
+        return .Some("it was given up, tries without gain: ${shown(c, "misses")}; its code gave ${percent(n(c, "was"))} of the model's answers then, and gives ${percent(n(c, "now"))} now; $since")
+    }
+    let gives = if cells.num_in(c, "now") is .Some(x) { "its code gives ${percent(x)} of the model's answers" } else { "there is no code for it yet" }
+    .Some("$gives, and the goal is ${shown(goal, "goal")}%; $since")
+}
+
+// ── what she asks about each worker ──
+
+/// `met` is nothing when she cannot know: unknown is not cleared.
+priv struct Check { priv latch: str, priv kind: str, priv met: Option<bool>, priv payload: std.json.Value, priv detail: str }
+
+priv struct Settings { priv stall_ms: f64, priv complexity: Option<f64>, priv codable: Option<f64>, priv alone: bool, priv rewrite: bool, priv rewrite_at: f64, priv rewrite_usd: f64 }
+
+/// null switches a check off; a name that is not there takes the shipped number
+priv fn or_off(config: std.json.Value, name: str, shipped: f64) -> Option<f64> { if cells.there(config, name) && cells.child(config, name).is_null() { .None } else { .Some(cells.num_in(config, name) ?? shipped) } }
+
+priv fn settings_of(c: std.json.Value) -> Settings {
+    let at = or_off(c, "rewriteAt", 0.2)
+    Settings { stall_ms: (cells.num_in(c, "stallAfterMinutes") ?? 5.0) * 60_000.0, complexity: or_off(c, "complexityMax", 3.0), codable: or_off(c, "codifiabilityMin", 0.8), alone: cells.bool_in(c, "onStabilityAlone") == .Some(true), rewrite: at.is_some(), rewrite_at: at ?? 0.2, rewrite_usd: cells.num_in(c, "rewriteUsd") ?? 20.0 }
+}
+
+priv fn listens(c: std.json.Value, kind: str) -> bool { cells.strs_in(c, "consumes").contains(kind) }
+
+/// Could the code of this step answer instead of the model?
+priv fn codable(name: str, st: std.json.Value, least: f64, alone: bool, somebody_decides: bool) -> Option<Check> {
+    let does = cells.said(st, "executor", "")
+    if does != "ai" && does != "shadow" { return .None }
+    let code = cells.child(st, "code")
+    let state = cells.said(code, "state", "")
+    if state == "off" || (state == "on" && !cells.yes_in(code, "back")) { return .None }
+    let shadow = cells.child(st, "shadow")
+    let step = shown(st, "step")
+    let version = n(code, "version")
+    // a new version has everything to prove, whatever was said about the one before
+    let tail = if version != 0.0 || somebody_decides { ":${number(version)}:${cells.said(shadow, "since", "")}${if somebody_decides { ":told" } else { "" }}" } else { "" }
+    let p = cells.Obj.new()
+    p.text("cell", name)
+    p.text("step", step)
+    let measured = cells.num_in(st, "measured")
+    if measured is .Some(m) { p.set("codifiability", cells.real(m)) }
+    p.set("codifiability_min", cells.real(least))
+    if alone {
+        let met: Option<bool> = if measured is .Some(m) { .Some(m >= least) } else { .None }
+        return .Some(Check { latch: "codable:$step$tail", kind: "task.ops.step_codifiable", met, payload: p.done(), detail: "code-check: step \"$step\" is stable at ${shown(st, "measured")} ≥ ${number(least)} and still ai — a candidate on STABILITY ALONE, never shadowed, so this is not proof" })
+    }
+    let goal = cells.child(st, "goal")
+    if !cells.is_yes(goal) { return .None }
+    let judged = n(shadow, "judged")
+    let matched = n(shadow, "matched")
+    let unsure = n(shadow, "unsure")
+    let met: Option<bool> = if judged < n(goal, "sample") { .None } else { .Some(n(shadow, "lost") == 0.0 && 100.0 * matched / judged >= n(goal, "goal") - 1e-9) }
+    p.set("version", cells.real(version))
+    p.set("goal", cells.child(goal, "goal"))
+    p.set("sample", cells.child(goal, "sample"))
+    p.set("shadow_judged", cells.real(judged))
+    p.set("shadow_matched", cells.real(matched))
+    p.set("shadow_unsure", cells.real(unsure))
+    let not_sure = if unsure != 0.0 { "; it was not sure ${number(unsure)} time(s), and there the model would still be asked" } else { "" }
+    .Some(Check { latch: "codable:$step$tail", kind: "task.ops.step_codifiable", met, payload: p.done(), detail: "code-check: a code path for step \"$step\" reproduced it ${number(matched)}/${number(judged)} times, and the goal is ${shown(goal, "goal")}%$not_sure — a candidate WITH evidence" })
+}
+
+priv fn cleared(latch: str) -> Check { Check { latch: latch.clone(), kind: "", met: .Some(false), payload: .Null, detail: "" } }
+
+/// `gathered:<step>:…` and `codable:<step>:…`: a latch that belongs to one try or one version
+priv fn is_dated(key: str) -> bool {
+    for head in ["gathered:", "codable:"] { if key.starts_with(head) { let rest = key[head.len()..key.len()].clone(); for i in 1..rest.len() { if rest.byte(i) == ':' { return true } } } }
+    false
+}
+
+/// A latch speaks once in an episode, and is free again when its condition has cleared.
+priv fn advise(mut commands: cells.Obj, checks: Vec<Check>) -> Vec<Check> {
+    let out: Vec<Check> = []
+    for c in checks {
+        let .Some(met) = c.met else { continue }
+        let told = cells.yes_in(commands.done(), c.latch)
+        if !met { commands.set(c.latch, cells.truth(false)) }
+        else if !told { commands.set(c.latch, cells.truth(true)); out.push(Check { latch: c.latch.clone(), kind: c.kind.clone(), met: c.met, payload: c.payload.clone(), detail: c.detail.clone() }) }
+    }
+    out
+}
+
+priv fn read_state(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let v = if cells.exists(path) { cells.read_json(path) ?? std.json.Value.Null } else { std.json.Value.Null }
+    // a broken file is a fresh start, and costs one quiet round
+    if v.is_object() { v } else { let o = cells.Obj.new(); o.whole("sweep", 0); o.set("cells", std.json.object().finish()); o.done() }
+}
+
+priv fn message(kind: str, payload: std.json.Value, key: str) -> std.json.Value {
+    let o = cells.Obj.new()
+    o.text("type", kind)
+    o.set("payload", payload.clone())
+    o.text("idempotency_key", key)
+    o.done()
+}
+
+pub fn judge_all(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let view = ctx.gave("look")
+    let standing = cells.list_in(ctx.gave("codes"), "standing")
+    let s = settings_of(ctx.config)
+    let path = "${ctx.paths.cell_out}/sweeps.json"
+    let state = read_state(path)
+    let sweep = n(state, "sweep") + 1.0
+    let totals = cells.child(view, "totals")
+    let no_money = n(totals, "limitUsd") > 0.0 && n(totals, "spentUsd") + n(totals, "assumedUsd") >= n(totals, "limitUsd")
+    // she does not judge herself
+    let swept: Vec<std.json.Value> = []
+    let announced: Vec<str> = cells.strs_in(view, "scheduled")
+    for c in cells.list_in(view, "cells") {
+        for t in cells.strs_in(c, "produces") { announced.push(t.clone()) }
+        if cells.str_in(c, "name") != .Some(ctx.cell.clone()) { swept.push(c.clone()) }
+    }
+    let somebody_writes = false
+    let somebody_decides = false
+    let writes = false
+    for c in swept {
+        if listens(c, "task.ops.answers_gathered") { somebody_writes = true; if n(c, "backlog") > 0.0 { writes = true } }
+        if listens(c, "task.ops.step_codifiable") { somebody_decides = true }
+    }
+    let records = cells.Obj.of(cells.child(state, "cells"))
+    let emit: Vec<std.json.Value> = []
+    let rows: Vec<std.json.Value> = []
+    for c in swept {
+        let name = shown(c, "name")
+        let before = cells.child(records.done(), name)
+        let seen = judge(if before.is_null() { first_record() } else { before }, c, sweep, s.stall_ms, no_money)
+        let commands = cells.Obj.of(cells.child(seen.next.done(), "commands"))
+        let checks: Vec<Check> = []
+        if s.complexity is .Some(most) {
+            let p = cells.Obj.new()
+            p.text("cell", name)
+            if cells.there(c, "complexity") { p.set("complexity", cells.child(c, "complexity")) }
+            p.set("complexity_max", cells.real(most))
+            let met: Option<bool> = if cells.num_in(c, "complexity") is .Some(x) { .Some(x > most) } else { .None }
+            checks.push(Check { latch: "complexity", kind: "task.ops.complexity_exceeded", met, payload: p.done(), detail: "complexity-check: ${shown(c, "complexity")} > complexity_max=${number(most)} — a candidate for a cut into atomic cells" })
+        }
+        if s.rewrite && somebody_writes {
+            for st in cells.list_in(c, "stability") {
+                let code = cells.child(st, "code")
+                if code.is_null() { continue }
+                let step = shown(st, "step")
+                let why = time_to_write(code, s.rewrite_at, s.rewrite_usd)
+                let p = cells.Obj.new()
+                p.text("cell", name)
+                p.text("step", step)
+                if code is .Object { keys, values } { for i in 0..keys.len() { p.set(keys.get(i), values.get(i).clone()) } }
+                // once for each try, and once more when as many answers have come again and nobody has tried
+                let times = (n(code, "runs") / n(cells.child(code, "goal"), "every")).floor()
+                let met: Option<bool> = if writes { .None } else { .Some(why.is_some()) }
+                checks.push(Check { latch: "gathered:$step:${cells.said(code, "tried", "never")}:${number(times)}", kind: "task.ops.answers_gathered", met, payload: p.done(), detail: "code-check: ${why ?? ""}" })
+            }
+        }
+        if s.codable is .Some(least) { for st in cells.list_in(c, "stability") { if codable(name, st, least, s.alone, somebody_decides) is .Some(k) { checks.push(Check { latch: k.latch.clone(), kind: k.kind.clone(), met: k.met, payload: k.payload.clone(), detail: k.detail.clone() }) } } }
+        for key in commands.names { if key.starts_with("wiring:") && cells.yes_in(commands.done(), key) { checks.push(cleared(key)) } }
+        let present: Vec<str> = []
+        for d in standing {
+            if cells.str_in(d, "cell") != .Some(name.clone()) { continue }
+            let latch = "dtc:${shown(d, "step")}:${shown(d, "code")}"
+            present.push(latch.clone())
+            let p = cells.Obj.new()
+            p.text("cell", name)
+            for field in ["code", "step", "count", "signature"] { if cells.there(d, field) { p.set(field, cells.child(d, field)) } }
+            checks.push(Check { latch, kind: "task.ops.diagnostic_alert", met: .Some(true), payload: p.done(), detail: "diagnostic: ${shown(d, "code")} on step \"${shown(d, "step")}\" ×${shown(d, "count")} (${shown(d, "state")})" })
+        }
+        // trouble that has cleared may speak again when it comes back
+        for key in commands.names { if key.starts_with("dtc:") && cells.yes_in(commands.done(), key) && !present.contains(key) { checks.push(cleared(key)) } }
+        let old: Vec<str> = []
+        for key in commands.names { if is_dated(key) { let asked = false; for k in checks { if k.latch == key { asked = true } }; if !asked { old.push(key.clone()) } } }
+        for key in old { commands.drop_name(key) }
+
+        let said = advise(mut commands, checks)
+        let next = cells.Obj.of(seen.next.done())
+        next.set("commands", commands.done())
+        records.set(name, next.done())
+        let stalled = cells.str_in(next.done(), "status") == .Some("stalled")
+        let at = stem.Now.ms()
+        if !seen.change.is_null() {
+            let better = cells.str_in(seen.change, "severity") == .Some("recovered")
+            let p = cells.Obj.new()
+            p.text("cell", name)
+            for field in ["from", "to", "flapping"] { p.set(field, cells.child(seen.change, field)) }
+            p.set("depth", cells.child(c, "backlog"))
+            p.set("dead", cells.child(c, "dead"))
+            if stalled && cells.there(c, "untaken") { p.set("untaken", cells.child(c, "untaken")) }
+            emit.push(message(if better { "task.ops.cell_recovered" } else { "task.ops.cell_unhealthy" }, p.done(), "${if better { "recovered" } else { "unhealthy" }}:$name:${shown(seen.change, "from")}→${shown(seen.change, "to")}:$at"))
+        }
+        let advisories: Vec<std.json.Value> = []
+        for a in said {
+            let p = cells.Obj.of(a.payload)
+            p.text("detail", a.detail)
+            emit.push(message(a.kind, p.done(), "${a.kind}:$name:${a.latch}:$at"))
+            let o = cells.Obj.new()
+            o.text("latchKey", a.latch)
+            o.text("envType", a.kind)
+            o.set("payload", a.payload.clone())
+            o.text("detail", a.detail)
+            advisories.push(o.done())
+        }
+        if seen.change.is_null() && advisories.is_empty() { continue }
+        let r = cells.Obj.new()
+        r.text("cell", name)
+        r.set("status", cells.child(next.done(), "status"))
+        r.set("depth", cells.child(c, "backlog"))
+        r.set("dead", cells.child(c, "dead"))
+        if stalled && cells.there(c, "untaken") { r.set("untaken", cells.child(c, "untaken")) }
+        if !seen.change.is_null() { r.set("transition", seen.change.clone()) }
+        r.set("advisories", cells.list(advisories))
+        rows.push(r.done())
+    }
+    // who waits for what nobody sends: a fact, and no alarm
+    let waits: Vec<std.json.Value> = []
+    for c in swept { for t in cells.strs_in(c, "consumes") { if !announced.contains(t) { let o = cells.Obj.new(); o.set("cell", cells.child(c, "name")); o.text("type", t); waits.push(o.done()) } } }
+    let kept = cells.Obj.new()
+    kept.set("sweep", cells.real(sweep))
+    kept.set("cells", records.done())
+    cells.write_text("$path.tmp", cells.pretty(kept.done()))?
+    try { std.sys.Fs.rename("$path.tmp", path)? } catch { e => fail cells.io_trouble(e) }
+    let o = cells.Obj.new()
+    o.set("emit", cells.list(emit))
+    o.set("sweep", cells.real(sweep))
+    o.whole("looked", swept.len().to_i64())
+    o.whole("said", emit.len().to_i64())
+    o.set("waitsForNobody", cells.list(waits))
+    o.set("rows", cells.list(rows))
+    cells.Done { output: o.done(), evidence: [path] }
+}

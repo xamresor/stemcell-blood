@@ -1,0 +1,161 @@
+/// The manifest of a worker, cell.toml, the same file as in the release (cell/src/manifest.ts).
+namespace cells
+
+pub struct Step {
+    pub name: str,
+    pub executor: str,
+    pub worker: Option<str>,
+    pub prompt: Option<str>,
+    pub action: Option<str>,
+    pub view: Option<str>,
+    pub when: Option<str>,
+    pub recorded: bool,
+    pub retention_days: f64,
+    pub evidence: Vec<str>,
+    /// read tools of the model, folders it may look into, tools of outside services: only what is named
+    pub tools: Vec<str>,
+    pub read_dirs: Vec<str>,
+    pub mcp_tools: Vec<str>,
+    /// where the files go that the model writes into its answer
+    pub files_to: Option<str>,
+    pub max_minutes: i64,
+    pub cases: i64,
+    pub code: Option<Code>,
+    /// the whole table of the step, for what only some of them say: args, compare, canary
+    pub raw: std.json.Value,
+    /// an outside action that is never done twice: always, or for messages of these types
+    pub once: bool = false,
+    pub once_for: Vec<str> = [],
+    /// the outside service that a `tool` step calls, its tool and what it is given
+    pub server: str = "",
+    pub tool: str = "",
+    pub args: std.json.Value = std.json.Value.Null,
+}
+
+pub fn Step.acts_once(s: Step, kind: str) -> bool { s.once || s.once_for.contains(kind) }
+
+pub struct Manifest {
+    pub name: str,
+    pub workflow: Option<str>,
+    pub consumes: Vec<str>,
+    pub produces: Vec<str>,
+    pub queue_limit: Option<i64>,
+    pub runs_per_hour: Option<i64>,
+    pub cap_usd: Option<f64>,
+    pub needs_: Vec<str>,
+    pub effects: Vec<str>,
+    pub ask: std.json.Value,
+    pub carries: bool,
+    pub codes: Vec<str>,
+    pub steps: Vec<Step>,
+    pub asks_model: bool,
+    /// some step of it acts outside, and never twice
+    pub acts: bool,
+    /// the variables of the environment that are this worker's own business
+    pub secrets: Vec<str>,
+    /// what this worker uses and the program does not know yet, in words; empty when it can be run here
+    pub lacks: Vec<str>,
+    /// looks at a place outside all the time, so often
+    pub watches: bool,
+    pub every_ms: i64,
+}
+
+pub fn load_toml(path: str) -> std.json.Value needs { std.sys.Fs } fails { Wrong } {
+    let raw = try { read_text(path)? } catch { e => fail Wrong { message: e.message() } }
+    let t = try { toml.parse(raw)? } catch { e => fail Wrong { message: "$path is no TOML: $e" } }
+    normal(std.json.Value.parse(toml.encode_json(t, false)) ?? std.json.Value.Null)
+}
+
+/// Everything that a step may say and this program understands. Another word stops the worker: it is refused, not half run.
+priv const KNOWN: [str; 25] = ["server", "tool", "args", "name", "executor", "worker", "module", "prompt", "action", "view", "when", "record", "retention_days", "evidence", "tools", "files_to", "mcp_tools", "read_dirs", "max_minutes", "cases", "once", "note", "description", "compare", "canary"]
+
+priv fn known(word: str) -> bool { for k in KNOWN { if k == word { return true } }; false }
+
+/// What belongs above the first table. Below one it would be lost without a word, and a worker whose `effects` are lost would
+/// run without a yes.
+priv const TOP: [str; 13] = ["name", "domain", "workflow", "consumes", "produces", "effects", "needs", "concurrency", "queue_limit", "max_runs_per_hour", "cell_version", "cell_contract_version", "trust"]
+
+pub fn load_manifest(path: str) -> Manifest needs { std.sys.Fs } fails { Wrong } {
+    let m = load_toml(path)?
+    let name = str_in(m, "name") ?? ""
+    if m is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values.get(i) is .Object { .. } { for k in TOP { if there(values.get(i), k) { fail Wrong { message: "$path: \"$k\" belongs at the top level — a bare key below [${keys.get(i)}] becomes ${keys.get(i)}.$k, and the declaration is silently lost. Move it above every table header." } } } }
+        }
+    }
+    let steps: Vec<Step> = []
+    let lacks: Vec<str> = []
+    for s in list_in(m, "steps") {
+        let step = str_in(s, "name") ?? ""
+        let does = str_in(s, "executor") ?? ""
+        let code = find_code("$name/$step")
+        let worker = str_in(s, "worker")
+        if s is .Object { keys, .. } { for i in 0..keys.len() { let k = keys.get(i); if !known(k) || (k == "once" && bool_in(s, k).is_none() && strs_in(s, k).is_empty()) { lacks.push("$step: $k") } } }
+        if there(s, "args") && str_in(s, "executor") != .Some("tool") && str_in(s, "view") != .Some("report") { lacks.push("$step: args") }
+        if code.is_some() && built_for(name) != str_in(m, "cell_version") { lacks.push("$step: the code here is for version ${built_for(name) ?? "?"} of this worker, and its folder has ${said(m, "cell_version", "none")}") }
+        if two_answers_wrong(s, does) is .Some(w) { lacks.push("$step: $w") }
+        if does == "shadow" && (str_in(s, "prompt") ?? "").is_empty() { lacks.push("$step: a step that asks a model needs a prompt") }
+        match does {
+            "code" | "shadow" => if code.is_none() && worker.is_none() { lacks.push("$step: this program has no code for it") }
+            "maintain" => if (str_in(s, "action") ?? "") != "delivery.prune" { lacks.push("$step: action ${str_in(s, "action") ?? ""}") }
+            "observe" => if !knows_view(str_in(s, "view") ?? "") { lacks.push("$step: view ${str_in(s, "view") ?? ""}") }
+            "ai" => if (str_in(s, "prompt") ?? "").is_empty() { lacks.push("$step: a step that asks a model needs a prompt") }
+            "tool" => if said(s, "server", "").is_empty() || said(s, "tool", "").is_empty() { lacks.push("$step: a tool step names a server and a tool") } else if !there(s, "once") { lacks.push("$step: once must be said here. once = true: it does something out there, and must not do it twice. once = false: it only looks") }
+            _ => lacks.push("$step: executor $does")
+        }
+        steps.push(Step {
+            name: step.clone(), executor: does, worker, prompt: str_in(s, "prompt"), action: str_in(s, "action"), view: str_in(s, "view"), when: str_in(s, "when"),
+            once: bool_in(s, "once") ?? false, once_for: strs_in(s, "once"), server: said(s, "server", ""), tool: said(s, "tool", ""), args: child(s, "args"), recorded: str_in(s, "record") == .Some("output"), retention_days: num_in(s, "retention_days") ?? 0.0, evidence: strs_in(s, "evidence"), code,
+            tools: strs_in(s, "tools"), read_dirs: strs_in(s, "read_dirs"), mcp_tools: strs_in(s, "mcp_tools"), files_to: str_in(s, "files_to"), max_minutes: (num_in(s, "max_minutes") ?? 0.0).to_i64(), cases: (num_in(s, "cases") ?? 200.0).to_i64(), raw: s.clone(),
+        })
+    }
+    if there(m, "watch") && !has_eyes(name) { lacks.push("watch: this program has no code for it") }
+    if name.is_empty() || steps.is_empty() { fail Wrong { message: "$path: a worker has a name and at least one step" } }
+    let codes: Vec<str> = []
+    let asks = false
+    let acts = false
+    for s in steps { if s.once || !s.once_for.is_empty() { acts = true }; if s.prompt.is_some() { asks = true } }
+    for c in list_in(m, "codes") { codes.push(str_in(c, "code") ?? "") }
+    let limit: Option<i64> = if num_in(m, "queue_limit") is .Some(n) { .Some(n.to_i64()) } else { .None }
+    let hourly: Option<i64> = if num_in(m, "max_runs_per_hour") is .Some(n) { .Some(n.to_i64()) } else { .None }
+    Manifest {
+        name, workflow: str_in(m, "workflow"), consumes: strs_in(m, "consumes"), produces: strs_in(m, "produces"), queue_limit: limit, runs_per_hour: hourly,
+        cap_usd: num_in(child(m, "budget"), "max_usd_per_run"), needs_: strs_in(m, "needs"), effects: strs_in(m, "effects"), ask: child(child(m, "health"), "ask"),
+        carries: str_in(m, "trust") == .Some("carry"), codes, asks_model: asks, acts, secrets: strs_in(child(m, "health"), "env"), steps, lacks,
+        watches: there(m, "watch"), every_ms: ((num_in(child(m, "watch"), "every_seconds") ?? 1.0) * 1000.0).to_i64(),
+    }
+}
+
+/// What each kind of effect means for the owner, in his words.
+pub fn effect_means(e: str) -> str {
+    match e {
+        "jira.write" => "write into Jira"
+        "external.send" => "send letters and messages to other people"
+        "external.publish" => "publish something where others see it"
+        "vcs.push" => "push code to a repository"
+        "territory.write" => "write files in a folder of yours"
+        "territory.delete" => "delete files in a folder of yours"
+        "corpus.egress" => "hand the texts it reads to the model you chose; with a model on another company's servers they leave this machine"
+        "payment" => "pay"
+        "provision.install" => "install programs"
+        _ => "undefined"
+    }
+}
+
+// ── when ──
+
+pub struct Condition { pub path: str, pub op: str, pub value: f64 }
+
+pub fn parse_when(raw: str) -> Option<Condition> {
+    for op in [">=", "<=", "==", "!=", ">", "<"] {
+        let .Ok(at) = try raw.find(op) else { continue }
+        let n: Option<f64> = try std.num.parse_f64(raw[at + op.len()..raw.len()].trim())
+        if n is .Some(value) { return .Some(Condition { path: raw[0..at].trim().clone(), op: op.clone(), value }) }
+        return .None
+    }
+    .None
+}
+
+pub fn Condition.holds(c: Condition, actual: f64) -> bool {
+    match c.op { ">" => actual > c.value, ">=" => actual >= c.value, "<" => actual < c.value, "<=" => actual <= c.value, "==" => actual == c.value, _ => actual != c.value }
+}

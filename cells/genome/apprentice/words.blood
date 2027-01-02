@@ -1,0 +1,73 @@
+/// What the apprentice says to the owner, in the owner's language (`language` in config/organism.json): `ru`, and English for
+/// every other one. The same words as genome/apprentice/steps/words.ts of the release.
+namespace cells.apprentice
+
+/// A letter that the owner did something else with: its title, and what that was
+pub struct Miss { pub title: str, pub did: str }
+
+pub fn place_in(ru: bool, act: str) -> str {
+    match act {
+        "trash" => if ru { "в корзину" } else { "to the trash" }
+        "junk" => if ru { "в спам" } else { "to spam" }
+        "archive" => if ru { "в архив" } else { "to the archive" }
+        "inbox" => if ru { "обратно во входящие" } else { "back to the inbox" }
+        "left" => if ru { "оставлено лежать" } else { "left lying" }
+        "answered" => if ru { "отвечено" } else { "answered" }
+        _ => { let name = if act.starts_with("folder:") { act[7..act.len()].clone() } else { act.clone() }; if ru { "в папку «$name»" } else { "to \"$name\"" } }
+    }
+}
+
+priv fn listed(ru: bool, misses: Vec<Miss>) -> str { std.text.join(misses.map { m => "\"${m.title}\" (${place_in(ru, m.did)})" }, ", ") }
+
+/// The question about one habit: what it is, how it was checked, where it would have been wrong, and what a yes means.
+pub fn question(p: Proof, ru: bool, before: str) -> cells.Obj {
+    let to = place_in(ru, p.act)
+    let n = p.open.len()
+    let titles: Vec<str> = []
+    for i in (if n > 3 { n - 3 } else { 0 })..n { titles.push("\"${p.open[i].title}\"") }
+    let now = "${std.text.join(titles, ", ")}${if n > 3 { "…" } else { "" }}"
+    let month = std.f64.floor(p.per_month + 0.5).to_i64()
+    let lines: Vec<str> = []
+    if before == "again" { lines.push(if ru { "В прошлый раз ответ был «пока смотри», и с тех пор пришли новые." } else { "You said to wait, and more of them have come since then." }) }
+    if before == "lost" { lines.push(if ru { "Это уже было разрешено, и потом вышло две ошибки. С тех пор догадка снова верна достаточно долго." } else { "This was allowed once, and then two were wrong. It has been foretold right often enough since then." }) }
+    if ru {
+        lines.push("Таких писем за год: ${p.letters}, сейчас в месяц: $month. ${if p.read_first { "Ты их читаешь, и потом они уходят $to." } else { "Они уходят $to непрочитанными." }}")
+        lines.push("Проверено на прошлых письмах, каждый раз сначала догадка, потом твой ответ: совпало ${p.right} из ${p.guessed}.")
+        if !p.misses.is_empty() { lines.push("Ошибка была бы тут: ${listed(ru, p.misses)}.") }
+        lines.push("Сейчас во входящих таких $n: $now.")
+        lines.push("")
+        lines.push("Ответишь «да», и они будут уходить туда сами${if p.read_first { ", когда ты их прочтёшь" } else { "" }}. Одно из двадцати останется лежать, чтобы увидеть, что ты с ним сделаешь. Вернёшь два письма назад, и это прекратится.")
+    } else {
+        lines.push("${p.letters} of them came in a year, $month a month now. ${if p.read_first { "You read them, and then they go $to." } else { "They go $to, unread." }}")
+        lines.push("Checked on the past ones, each time first the guess and then your answer: ${p.right} of ${p.guessed} the same.")
+        if !p.misses.is_empty() { lines.push("It would have been wrong here: ${listed(ru, p.misses)}.") }
+        lines.push("There are $n in the inbox now: $now.")
+        lines.push("")
+        lines.push("With \"do it\" they go there by themselves${if p.read_first { " after you have read them" } else { "" }}. One in twenty stays, to see what you do with it. Put two of them back, and this stops.")
+    }
+    let labels = cells.Obj.new()
+    labels.text("on", if ru { "да, убирай" } else { "do it" })
+    labels.text("watch", if ru { "пока смотри" } else { "go on watching" })
+    labels.text("never", if ru { "никогда" } else { "never" })
+    let o = cells.Obj.new()
+    o.text("title", if ru { "Убирать за тебя? ${p.kind} → $to" } else { "May I put these away? ${p.kind} → $to" })
+    o.text("detail", std.text.join(lines, "\n"))
+    o.set("labels", labels.done())
+    o
+}
+
+/// What the first look through the past has shown
+pub fn first(ru: bool, settled: i64, guessed: i64, right: i64, habits: u64) -> str {
+    if ru {
+        let found = if guessed > 0 { "Из них можно было убрать за тебя: $guessed, и так же, как убираешь ты: $right." } else { "Привычки, которую можно взять на себя, в них пока нет." }
+        return "Просмотрено писем: $settled, и видно, что с ними стало. $found${if habits > 0 { " Привычек, о которых есть вопрос: $habits." } else { "" }} Дальше просто смотрю."
+    }
+    let found = if guessed > 0 { "$guessed of them could have been put away for you, and $right times it would have been the way you did it." } else { "There is no habit in them yet that could be taken over." }
+    "I have looked through $settled letters and what you did with them. $found${if habits > 0 { " Habits to ask you about now: $habits." } else { "" }} I go on watching."
+}
+
+pub fn stopped(ru: bool, kind: str, act: str, misses: Vec<Miss>) -> str {
+    let to = place_in(ru, act)
+    let wrong = listed(ru, misses)
+    if ru { "$kind: эти письма снова твои, сами они $to больше не уходят. Из последних два раза вышло не так, как хочешь ты: $wrong." } else { "$kind is yours again: these letters do not go $to by themselves any more. Two of the last ones were wrong: $wrong." }
+}

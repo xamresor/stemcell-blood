@@ -1,0 +1,215 @@
+/// A step with two answers, the model's and a program's (cell/src/steps.ts, canary.ts).
+///
+/// shadow: the model's answer counts, and the code is only judged by it. canary: the code's answer counts, and in some runs
+/// the model is asked as well, to see whether the code still says the same. A code that is not sure asks for the model.
+/// The release asks both at once; here the code goes first and the model after it.
+namespace cells
+
+/// What the journal says about a step with two answers.
+pub struct Beside {
+    pub matched: Option<bool> = .None,
+    pub lost: bool = false,
+    pub note: Option<str> = .None,
+    /// why the code wanted the model's answer
+    pub unsure: Option<str> = .None,
+    pub canary: bool = false,
+    pub ai_mark: Option<str> = .None,
+    pub code_mark: Option<str> = .None,
+    /// the code is not trusted for now, so the model answers
+    pub withdrawn: bool = false,
+    /// the output is the model's own
+    pub by_model: bool = false,
+    /// what the model has said, for the kept questions
+    pub said: Option<std.json.Value> = .None,
+    pub said_usd: Option<f64> = .None,
+}
+
+/// May a run of this step ask the model?
+pub fn Step.may_ask(s: Step) -> bool { s.executor == "ai" || s.executor == "shadow" || (s.executor == "code" && s.prompt.is_some()) }
+
+/// What is wrong with the words of a step that has two answers, or nothing.
+pub fn two_answers_wrong(s: std.json.Value, does: str) -> Option<str> {
+    let prompt = !(str_in(s, "prompt") ?? "").is_empty()
+    if there(s, "canary") {
+        let rate = num_in(s, "canary") ?? 0.0
+        if does != "code" || !prompt || !(rate > 0.0) || rate > 1.0 { return .Some("canary") }
+    }
+    if there(s, "compare") {
+        let c = child(s, "compare")
+        let format = str_in(c, "format") ?? ""
+        let asks = does == "ai" || does == "shadow" || (does == "code" && prompt)
+        if !asks || (format != "jsonl" && format != "json") || strs_in(c, "equal").is_empty() { return .Some("compare") }
+    }
+    .None
+}
+
+/// The same runs every time: the number of a run decides, and no dice.
+priv fn is_sampled(rate: f64, run_id: str, step: str) -> bool {
+    if !(rate > 0.0) { return false }
+    if rate >= 1.0 { return true }
+    let n: u64 = 0
+    let h = sha("$run_id\n$step")
+    for i in 0..8u64 { let b = h.byte(i); n = n * 16 + (if b >= 'a' { b - 'a' + 10 } else { b - '0' }).to_u64() }
+    n.to_f64() / 4_294_967_295.0 < rate
+}
+
+pub fn broke(t: Trouble) -> Gave { Gave { done: nothing_yet(), broken: .Some(t.clone()) } }
+
+/// The program's own answer. What goes wrong in it is part of the answer here.
+priv fn own_answer(m: Manifest, step: Step, ctx: Ctx, around: Around) -> Gave needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, stem.Now, Web, Keys } {
+    let r: Result<Done, Trouble> = try {
+        match step.code {
+            .Some(c) => if around.jail.is_some() { run_inside("${m.name}/${step.name}", step, ctx, around)? } else { provide { std.sys.Env.Fixed(env_map(around.env)) } { run_code(c, ctx)? } }
+            .None => run_worker(step, ctx, step.worker ?? "", around)?
+        }
+    }
+    match r { .Ok(d) => { let spend = Spend { cost_usd: d.cost_usd }; Gave { done: d, spend } }, .Err(t) => broke(t) }
+}
+
+priv fn model_answer(m: Manifest, step: Step, ctx: Ctx, around: Around) -> Gave needs { Purse, Diary, stem.Journal, stem.Now, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, Web, Keys } fails { sql.Error } {
+    let g = try { ask_model(m, step, ctx, around)? } catch {
+        Trouble.Failed { message } => broke(.Failed { message })
+        Trouble.Person { message } => broke(.Person { message })
+        Trouble.Silent { who, message } => broke(.Silent { who, message })
+        Trouble.Fault { code, message } => broke(.Fault { code, message })
+        _ => ?
+    }
+    g.beside.by_model = true
+    g
+}
+
+/// The model has given an answer, and not a reason why there is none.
+priv fn Gave.answered(g: Gave) -> bool { g.broken.is_none() && g.waits.is_none() && g.done.person.is_none() }
+
+priv fn keep_said(mut b: Beside, ai: Gave) { b.said = .Some(ai.done.output.clone()); b.said_usd = ai.spend.cost_usd }
+
+pub fn ask_alone(m: Manifest, step: Step, ctx: Ctx, around: Around) -> Gave needs { Purse, Diary, stem.Journal, stem.Now, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, Web, Keys } fails { sql.Error } {
+    let ai = model_answer(m, step, ctx, around)?
+    if ai.answered() { ai.beside.said = .Some(ai.done.output.clone()); ai.beside.said_usd = ai.spend.cost_usd }
+    ai
+}
+
+pub fn shadowed(m: Manifest, step: Step, ctx: Ctx, around: Around) -> Gave
+    needs { Purse, Diary, stem.Journal, stem.Now, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, Web, Keys } fails { sql.Error }
+{
+    let code = own_answer(m, step, ctx, around)
+    let ai = ask_alone(m, step, ctx, around)?
+    if !ai.answered() { return ai }
+    if code.broken is .Some(t) {
+        ai.beside.matched = .Some(false)
+        ai.beside.note = .Some("code path threw: ${cut(t.message(), 160)}")
+        return ai
+    }
+    if code.done.ask_model is .Some(why) { ai.beside.unsure = .Some(why.clone()); return ai }
+    let j = judge(child(step.raw, "compare"), ai.done.output, code.done.output)
+    ai.beside.matched = j.matched
+    ai.beside.lost = j.lost
+    ai.beside.note = j.note.clone()
+    ai
+}
+
+/// A code step: alone, with the model beside it in some runs, or with the model in its place when it is not sure.
+pub fn crystallized(m: Manifest, step: Step, ctx: Ctx, around: Around) -> Gave
+    needs { Purse, Diary, stem.Journal, stem.Now, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, Web, Keys } fails { sql.Error }
+{
+    let code = own_answer(m, step, ctx, around)
+    let watched = step.prompt.is_some() && is_sampled(num_in(step.raw, "canary") ?? 0.0, ctx.run_id, step.name)
+    if !watched {
+        let .Some(why) = code.done.ask_model else { return code }
+        if (step.prompt ?? "").is_empty() { return broke(.Failed { message: "\"${step.name}\" asks the model ($why) and has no prompt to ask it with" }) }
+        let ai = ask_alone(m, step, ctx, around)?
+        ai.beside.unsure = .Some(why.clone())
+        return ai
+    }
+    let ai = ask_alone(m, step, ctx, around)?
+    if code.done.ask_model is .Some(why) { ai.beside.unsure = .Some(why.clone()); return ai }
+    let took = if ai.waits.is_some() { Spend {} } else { ai.spend }
+    if code.broken.is_some() { code.spend = took; return code }
+    code.beside.canary = true
+    if !ai.answered() { code.spend = code.spend.plus(took); return code }
+    let j = judge(child(step.raw, "compare"), ai.done.output, code.done.output)
+    if j.lost {
+        // the code was about to lose something, and the model has just said so: this time its answer counts
+        ai.beside.canary = true
+        ai.beside.matched = j.matched
+        ai.beside.lost = true
+        ai.beside.note = j.note.clone()
+        ai.beside.ai_mark = .Some(mark(.Some(ai.done.output.clone())))
+        ai.beside.code_mark = .Some(mark(.Some(code.done.output.clone())))
+        return ai
+    }
+    code.beside.matched = j.matched
+    code.beside.note = j.note.clone()
+    code.beside.ai_mark = .Some(mark(.Some(ai.done.output.clone())))
+    code.beside.said = .Some(ai.done.output.clone())
+    code.beside.said_usd = ai.spend.cost_usd
+    code.model = ai.model.clone()
+    code.provider = ai.provider.clone()
+    code.spend = code.spend.plus(took)
+    code
+}
+
+// ── code that is not trusted for now ──
+
+priv fn quarantine_file(ctx: Ctx) -> str { "${ctx.paths.instance}/out/quarantine.json" }
+
+priv fn held_back(ctx: Ctx) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    if !exists(quarantine_file(ctx)) { return [] }
+    let o = Obj.new()
+    o.set("all", read_json(quarantine_file(ctx)) ?? std.json.Value.Null)
+    list_in(o.done(), "all")
+}
+
+pub fn is_withdrawn(ctx: Ctx, step: str) -> bool needs { std.sys.Fs } {
+    for e in held_back(ctx) { if str_in(e, "cell") == .Some(ctx.cell.clone()) && str_in(e, "step") == .Some(step.clone()) { return true } }
+    false
+}
+
+priv struct Class { priv mark: str, priv apart: f64, priv last: bool }
+
+/// The code of a watched step has said something else than the model. Once may be the model's mood; again on the same
+/// question, and the code is not trusted until a person has looked.
+pub fn tell_drift(ctx: Ctx, step: Step, b: Beside, input_mark: str, output_mark: str) -> bool needs { Diary, stem.Journal, stem.Now, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Trouble, sql.Error } {
+    let f = Obj.new()
+    f.text("executor", step.executor)
+    f.text("inputHash", input_mark)
+    f.maybe("aiHash", b.ai_mark)
+    f.text("codeHash", b.code_mark ?? output_mark)
+    let l = Obj.new()
+    l.text("kind", "dtc")
+    l.text("code", "S0-canary-divergence")
+    l.text("cell", ctx.cell)
+    l.text("step", step.name)
+    l.text("runId", ctx.run_id)
+    l.text("signature", input_mark)
+    l.set("freeze", f.done())
+    tell(l)?
+
+    let classes: Vec<Class> = []
+    let compared: u64 = 0
+    let diverged: u64 = 0
+    for e in Diary.read(Look { cell: ctx.cell.clone(), step: step.name.clone() })? {
+        if bool_in(e, "canary") != .Some(true) || !there(e, "shadowMatched") { continue }
+        let same = bool_in(e, "shadowMatched") == .Some(true)
+        compared += 1
+        if !same { diverged += 1 }
+        let name = str_in(e, "inputHash") ?? ""
+        let known = false
+        for i in 0..classes.len() { if classes[i].mark == name { known = true; classes[i].last = same; if !same { classes[i].apart += 1.0 } } }
+        if !known { classes.push(Class { mark: name, apart: if same { 0.0 } else { 1.0 }, last: same }) }
+    }
+    let least = load_policy(Place { root: ctx.paths.release.clone(), instance: ctx.paths.instance.clone() }).confirm_after
+    let on: Option<str> = .None
+    for c in classes { if !c.last && c.apart >= least { on = .Some(c.mark.clone()) } }
+    if on.is_none() || is_withdrawn(ctx, step.name) { return false }
+    let e = Obj.new()
+    e.text("cell", ctx.cell)
+    e.text("step", step.name)
+    e.text("since", stem.stamp(stem.Now.ms()))
+    e.text("reason", "canary drift confirmed: $diverged/$compared comparisons diverged")
+    e.maybe("signature", on)
+    let all = held_back(ctx)
+    all.push(e.done())
+    save_json(quarantine_file(ctx), list(all))?
+    true
+}

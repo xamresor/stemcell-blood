@@ -11,6 +11,8 @@ pub struct Key {
     pub write: bool = false
     /// May open the admin pages.
     pub admin: bool = false
+    /// May read the code itself, for a server that has some.
+    pub source: bool = true
     pub made: str = ""
     pub by: str = ""
     /// The last day the key works, `2027-03-31`; empty = no end.

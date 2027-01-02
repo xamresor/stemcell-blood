@@ -1,0 +1,145 @@
+/// lead-log: the page of listings, what was written for each and what a person decided. It draws and never spends.
+/// The same page, letter by letter, as genome/lead-log/steps/*.mjs of the release.
+namespace cells.lead_log
+
+/// Keeps what the wire said about a decision. A run that only draws the page changes nothing.
+pub fn remember(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random } fails { cells.Trouble } {
+    let path = "${ctx.paths.cell_out}/decisions.json"
+    // a store that cannot be read is an empty one: the page then says "нет решения" until the next decision comes
+    let kept = cells.read_json(path) ?? std.json.Value.Null
+    let store = cells.Obj.of(kept)
+    let notes: Vec<str> = []
+    if ctx.kind == "task.human.decided" {
+        let id = cells.strip(cells.said(ctx.input, "id", ""))
+        if id.is_empty() {
+            notes.push("a decided message without an id was ignored")
+        } else {
+            let one = cells.Obj.new()
+            one.text("id", id)
+            for name in ["chose", "decidedBy", "decidedAt", "title", "didInstead"] { if cells.there(ctx.input, name) { one.text(name, cells.shown(cells.child(ctx.input, name))) } }
+            let chose = cells.str_in(one.done(), "chose") ?? "?"
+            store.set(id, one.done())
+            cells.save_json(path, store.done())?
+            notes.push("remembered $id: $chose")
+        }
+    }
+    let o = cells.Obj.new()
+    o.set("decisions", store.done())
+    o.whole("count", store.names.len().to_i64())
+    o.set("notes", cells.texts(notes))
+    cells.Done { output: o.done() }
+}
+
+pub fn esc(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;") }
+
+priv fn field(v: std.json.Value, name: str) -> str { cells.said(v, name, "") }
+
+/// `2026-09-10 08:30` of a whole time; something else as it is
+priv fn at_minute(iso: str) -> str {
+    if iso.is_empty() { return "" }
+    let .Some(ms) = cells.ms_of(if iso.len() == 10 { "${iso}T00:00:00Z" } else { iso }) else { return esc(iso) }
+    let t = stem.stamp(ms)
+    "${t[0..10]} ${t[11..16]}"
+}
+
+priv fn one_line(s: str, most: u64) -> str {
+    let t = std.text.join(cells.words_between_gaps(s), " ")
+    if cells.js_len(t) > most { "${cells.cut(t, most - 1)}…" } else { t }
+}
+
+priv fn decision_cell(d: std.json.Value, has_letter: bool) -> str {
+    if d.is_null() { return if has_letter { "<span class=\"warnc\">ждёт решения</span>" } else { "<span class=\"muted\">—</span>" } }
+    let chose = field(d, "chose")
+    let look = match chose { "send" => "okc", "drop" => "badc", _ => "warnc" }
+    let who = if field(d, "decidedBy").is_empty() { "" } else { " <span class=\"muted\">· ${esc(field(d, "decidedBy"))}</span>" }
+    let when = if field(d, "decidedAt").is_empty() { "" } else { " <span class=\"muted\">${at_minute(field(d, "decidedAt"))}</span>" }
+    let instead = field(d, "didInstead")
+    let did = if instead.is_empty() || instead == chose { "" } else { "<div class=\"muted\">по факту: ${esc(instead)}</div>" }
+    "<span class=\"$look\">${esc(cells.said(d, "chose", "?"))}</span>$who$when$did"
+}
+
+priv fn row(l: std.json.Value, decision: std.json.Value) -> str {
+    let id = field(l, "id")
+    let title = if field(l, "title").is_empty() { id.clone() } else { one_line(field(l, "title"), 90) }
+    let link = if field(l, "url").is_empty() { esc(title) } else { "<a href=\"${esc(field(l, "url"))}\" target=\"_blank\" rel=\"noopener\">${esc(title)}</a>" }
+    let src = if field(l, "source").is_empty() { "<div class=\"muted\">${esc(id)}</div>" } else { "<div class=\"muted\">${esc(field(l, "source"))} · ${esc(id)}</div>" }
+    let fit = if field(l, "fit") == "keep" { "<span class=\"okc\">keep</span>" } else { "<span class=\"muted\">drop</span>" }
+    let why = if field(l, "why").is_empty() { "" } else { "<div class=\"muted\">${esc(one_line(field(l, "why"), 140))}</div>" }
+    let pay = if field(l, "pay").is_empty() || field(l, "pay") == "unknown" { "" } else { "<div class=\"muted\">оплата: ${esc(field(l, "pay"))}</div>" }
+    let w = cells.child(l, "letter")
+    let refused = cells.strs_in(l, "rejected")
+    let written = if !w.is_null() {
+        let subject = esc(one_line(field(w, "subject"), 70))
+        let body = if field(w, "text").is_empty() { subject } else { "<details><summary>$subject</summary><pre>${esc(field(w, "text"))}</pre></details>" }
+        "$body<div class=\"muted\">${at_minute(field(w, "at"))}</div>"
+    } else if !refused.is_empty() {
+        "<span class=\"badc\">черновик отклонён</span><div class=\"muted\">${esc(one_line(std.text.join(refused, "; "), 140))}</div>"
+    } else { "<span class=\"muted\">—</span>" }
+    "<tr>\n  <td class=\"muted nowrap\">${at_minute(field(l, "judgedAt"))}</td>\n  <td>$link$src</td>\n  <td>$fit$why$pay</td>\n  <td>$written</td>\n  <td>${decision_cell(decision, !w.is_null())}</td>\n</tr>"
+}
+
+priv const HEAD: str = r#"<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>stem-cell · заявки</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--warn:#d29922;--bad:#f85149;--ok:#3fb950}
+@media (prefers-color-scheme: light){:root{--bg:#f6f8fa;--panel:#fff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76}}
+*{box-sizing:border-box}body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;max-width:1200px}
+h1{font-size:18px;margin:0 0 4px}a{color:#58a6ff;text-decoration:none}a:hover{text-decoration:underline}.nav{font-size:12px;margin-left:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;overflow-x:auto}
+.totals{display:flex;gap:28px;flex-wrap:wrap}.tot b{font-size:20px}.tot span{color:var(--muted);font-size:12px;display:block}
+table{border-collapse:collapse;width:100%}th{color:var(--muted);text-align:left;font-weight:normal;font-size:12px}
+th,td{padding:6px 8px;border-top:1px solid var(--border);vertical-align:top}thead th{border-top:0}
+.muted{color:var(--muted)}.warnc{color:var(--warn)}.badc{color:var(--bad)}.okc{color:var(--ok)}.nowrap{white-space:nowrap}
+details summary{cursor:pointer}pre{white-space:pre-wrap;font:inherit;margin:6px 0 0;padding:8px;background:var(--bg);border:1px solid var(--border);border-radius:6px;max-width:520px}
+.filters{font-size:12px;margin:0 0 8px}.filters a,.filters b{margin-right:10px}
+</style></head><body>"#
+
+priv fn total(look: str, n: str, label: str) -> str { "<div class=\"tot\"><b$look>$n</b><span>$label</span></div>\n  " }
+
+pub fn leads_page(view_: std.json.Value, decisions: std.json.Value, query: std.json.Value) -> str {
+    let c = cells.child(view_, "counts")
+    let fit = match cells.str_in(query, "fit") ?? "" { "keep" => "keep", "drop" => "drop", _ => "" }
+    let body = ""
+    let decided: u64 = 0
+    let waiting: u64 = 0
+    for l in cells.list_in(view_, "listings") {
+        // the last decision about a listing is the one that counts
+        let d = std.json.Value.Null
+        if decisions is .Object { values, .. } { for i in 0..values.len() { if cells.said(values.get(i), "id", "") == "letter-${field(l, "id")}" { d = values.get(i).clone() } } }
+        if !d.is_null() { decided += 1 } else if cells.there(l, "letter") { waiting += 1 }
+        if fit.is_empty() || field(l, "fit") == fit { body.push(row(l, d)) }
+    }
+    if body.is_empty() { body = "<tr><td colspan=\"5\" class=\"muted\">пока ничего не судили — записи появятся после первого прогона lead-triage</td></tr>" }
+    let filters = ""
+    for f in [("", "все"), ("keep", "только keep"), ("drop", "только drop")] {
+        filters.push(if fit == f.0 { "<b>${f.1}</b>" } else { "<a href=\"?${if f.0.is_empty() { "" } else { "fit=${f.0}" }}\">${f.1}</a>" })
+    }
+    let latest = cells.str_in(view_, "latestJudgedAt") ?? ""
+    let last = if latest.is_empty() { "" } else { "<div class=\"tot\"><b class=\"muted\" style=\"font-size:14px\">${at_minute(latest)}</b><span>последний триаж</span></div>" }
+    let out = "$HEAD\n<h1>📋 заявки <span class=\"muted\">${cells.said(c, "judged", "0")} объявлений</span><a class=\"nav\" href=\"../dashboard/\">🧬 Обзор</a><a class=\"nav\" href=\"../human-inbox/\">✋ Входящие</a></h1>\n<div class=\"card totals\">\n  "
+    out.push(total(" class=\"okc\"", cells.said(c, "keep", "0"), "keep"))
+    out.push(total(" class=\"muted\"", cells.said(c, "drop", "0"), "drop"))
+    out.push(total("", cells.said(c, "drafted", "0"), "писем написано"))
+    out.push(total(if waiting > 0 { " class=\"warnc\"" } else { " class=\"muted\"" }, "$waiting", "ждут решения"))
+    out.push(total("", "$decided", "решено"))
+    out.push("$last\n</div>\n<div class=\"filters\">$filters</div>\n<div class=\"card\"><table>\n<thead><tr><th>когда</th><th>объявление</th><th>вердикт</th><th>письмо</th><th>решение</th></tr></thead>\n<tbody>$body</tbody>\n</table></div>\n")
+    out.push("<div class=\"muted\">страница только читает: вердикты и письма — из записей шагов, решения — с шины; она ничего не пишет в мир</div>\n<script>\nnew EventSource(\"events\").onmessage = () => { document.title = \"• stem-cell · заявки\"; };\n</script></body></html>")
+    out
+}
+
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let look = ctx.gave("look")
+    let decisions = cells.child(ctx.gave("remember"), "decisions")
+    let page = "${ctx.paths.cell_out}/leads.html"
+    let state = "${ctx.paths.cell_out}/state.json"
+    cells.write_text(page, leads_page(look, decisions, cells.child(ctx.input, "query")))?
+    let all = cells.Obj.of(look)
+    all.set("decisions", decisions.clone())
+    cells.write_text(state, cells.pretty(all.done()))?
+    let c = cells.child(look, "counts")
+    let o = cells.Obj.new()
+    o.set("judged", cells.child(c, "judged"))
+    o.set("drafted", cells.child(c, "drafted"))
+    o.whole("decided", decisions.len().to_i64())
+    cells.Done { output: o.done(), evidence: [page, state] }
+}

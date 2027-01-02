@@ -1,0 +1,74 @@
+/// What can be checked without files and without the release. Everything else is in tests/diff.py.
+namespace cells
+
+test "numbers and objects are written as JavaScript writes them" {
+    let v = std.json.Value.parse("[0.10, 1.0, 1e21, 1.2345e25, 1e-7, 123456789012345678901, 0.000001, -0.0, 1E3]") ?? std.json.Value.Null
+    assert std.json.encode(normal(v)) == "[0.1,1,1e+21,1.2345e+25,1e-7,123456789012345680000,0.000001,0,1000]"
+    let o = std.json.Value.parse(r#"{"b":3,"7":[],"a":"é","2":{},"b":4}"#) ?? std.json.Value.Null
+    assert std.json.encode(normal(o)) == r#"{"2":{},"7":[],"b":4,"a":"é"}"#
+    assert mark(.None) == stem.output_hash("undefined")
+}
+
+test "a text is measured and cut in the units of JavaScript" {
+    assert js_len("aé€😀") == 5
+    assert cut("aé€😀b", 3) == "aé€"
+    assert cut("short", 100) == "short"
+}
+
+test "a condition of a step" {
+    let .Some(c) = parse_when("state.pick.count >= 2") else { assert false; return }
+    assert c.path == "state.pick.count" && c.op == ">="
+    assert c.holds(2.0) && !c.holds(1.9)
+    assert parse_when("input.text").is_none()
+}
+
+test "the label of a run can only get worse" {
+    let t = worst(high(), low("web"))
+    assert t.level == "low" && t.reasons == ["web"]
+    assert worst(t, high()).level == "low"
+    assert read_trust(std.json.Value.Null).level == "low"
+}
+
+test "a tick is known by its time" {
+    let now = ms_of("2027-01-02T10:37:12.000Z") ?? 0
+    assert bucket_key("minute", now) == "2027-01-02T10:37"
+    assert bucket_key("five", now) == "2027-01-02T10:F7"
+    assert bucket_key("hour", now) == "2027-01-02T10"
+    assert bucket_key("day", now) == "2027-01-02"
+    assert bucket_key("week", now) == "2026-W53"
+}
+
+test "why the model is away" {
+    assert away_for("You have hit your weekly limit", .None) == .Some(900_000)
+    assert away_for("Overloaded, try again", .None) == .Some(120_000)
+    assert away_for("something", .Some(402.0)) == .Some(900_000)
+    assert away_for("your question is wrong", .Some(400.0)).is_none()
+}
+
+test "money in words" {
+    assert usd(0.15) == "$$0.15" && usd(0.0642) == "$$0.064" && usd(2.0) == "$$2.00" && usd(0.00123) == "$$0.0012"
+    assert usd_in_ledger(5.0) == "$$5" && usd_in_ledger(0.0642) == "$$0.06" && usd_in_ledger(0.00123) == "$$0.0012"
+}
+
+test "a secret does not get into a note" {
+    provide { std.sys.Host } {
+        assert hide("see password=hunter2hunter2 there") != "see password=hunter2hunter2 there"
+        assert hide("nothing to hide") == "nothing to hide"
+    }
+}
+
+test "expressions and white space are those of JavaScript" {
+    let .Ok(todo) = try rx(r"\bTODO\b") else { assert false; return }
+    assert todo.is("a TODOы") && !todo.is("TODO_1")
+    let .Ok(last) = try rx(r"b$") else { assert false; return }
+    assert !last.is("b\n") && last.is("ab")
+    let .Ok(rows) = try rx(r"^[ \t]*-\s*\S", "m") else { assert false; return }
+    assert rows.all("- a\n -\u{a0}b\n-").len() == 2
+    let .Ok(any) = try rx(r"a[\s\S]*?b.") else { assert false; return }
+    assert any.is("a\n\nbc") && !any.is("a\nb\n")
+    let .Ok(names) = try rx(r"\p{Lu}[\p{L}'’-]+(?=[ \u00a0](\p{Lu}[\p{L}'’-]+))") else { assert false; return }
+    let found = names.all("Jānis Bērziņš и Анна Петрова")
+    assert found.len() == 2 && found[1].groups == ["Анна", "Петрова"]
+    assert trimmed("\u{a0} \u{feff}é \u{3000}") == "é" && trimmed(" \n") == ""
+    assert squeezed("a \u{a0}\n b", " ") == "a b"
+}

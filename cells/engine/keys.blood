@@ -1,0 +1,29 @@
+/// Signatures with the key of this machine (Ed25519). A service of its own, because a step has no way to the C library itself.
+namespace cells
+
+pub shareable service Keys {
+    /// the public half of a key of 32 bytes
+    fn public_of(secret: Vec<u8>) -> Option<Vec<u8>>
+    fn sign(secret: Vec<u8>, words: str) -> Option<Vec<u8>>
+    fn is_signed(key: Vec<u8>, words: str, signature: Vec<u8>) -> bool
+}
+
+pub layer Keys.Live: Keys needs { crypto.Crypto } {
+    fn public_of(secret: Vec<u8>) -> Option<Vec<u8>> {
+        let sk = crypto.ed25519.SecretKey.from_bytes(secret) catch { _ => return .None }
+        let pk: Option<crypto.ed25519.PublicKey> = try sk.public_key()
+        sk.wipe()
+        match pk { .Some(k) => .Some(k.to_bytes().to_vec()), .None => .None }
+    }
+    fn sign(secret: Vec<u8>, words: str) -> Option<Vec<u8>> {
+        let sk = crypto.ed25519.SecretKey.from_bytes(secret) catch { _ => return .None }
+        let s: Option<crypto.ed25519.Signature> = try sk.sign(words)
+        sk.wipe()
+        match s { .Some(x) => .Some(x.to_bytes().to_vec()), .None => .None }
+    }
+    fn is_signed(key: Vec<u8>, words: str, signature: Vec<u8>) -> bool {
+        let pk: Option<crypto.ed25519.PublicKey> = try crypto.ed25519.PublicKey.from_bytes(key)
+        let sg: Option<crypto.ed25519.Signature> = try crypto.ed25519.Signature.from_bytes(signature)
+        match (pk, sg) { (.Some(k), .Some(x)) => k.verify(words, x), _ => false }
+    }
+}

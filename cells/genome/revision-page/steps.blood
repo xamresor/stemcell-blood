@@ -1,0 +1,182 @@
+/// revision-page: what the owner wants of this machine, the requirements it became, the audit, and what became of every
+/// proposal. The same page, letter by letter, as genome/revision-page/steps/*.mjs of the release.
+namespace cells.revision_page
+
+priv fn esc(s: str) -> str { cells.esc(s) }
+priv fn field(v: std.json.Value, name: str) -> str { cells.esc_in(v, name) }
+
+// ── what the page remembers ──
+
+priv fn read_store(path: str) -> cells.Obj needs { std.sys.Fs } {
+    let s = cells.Obj.new()
+    s.whole("version", 0)
+    s.text("text", "")
+    s.text("by", "")
+    for name in ["rows", "problems", "redactions"] { s.set(name, cells.list([])) }
+    s.set("audit", .Null)
+    s.set("decisions", std.json.object().finish())
+    if !cells.exists(path) { return s }
+    if (cells.read_json(path) ?? std.json.Value.Null) is .Object { keys, values } { for i in 0..keys.len() { s.set(keys.get(i), values.get(i).clone()) } }
+    s
+}
+
+priv fn list_or_none(v: std.json.Value, name: str) -> std.json.Value { cells.list(cells.list_in(v, name)) }
+
+/// `revision:<version>:<number>`
+priv fn is_ours(id: str) -> bool {
+    let p = id.split(":")
+    if p.len() != 3 || p[0] != "revision" { return false }
+    for i in 1..3u64 { if p[i].is_empty() { return false }; for k in 0..p[i].len() { if p[i].byte(k) < '0' || p[i].byte(k) > '9' { return false } } }
+    true
+}
+
+pub fn remember(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random } fails { cells.Trouble } {
+    let path = "${ctx.paths.cell_out}/state.json"
+    let s = read_store(path)
+    let p = ctx.input.clone()
+    let version = cells.counted(p, "version", 0.0)
+    let changed = false
+    match ctx.kind {
+        "task.revision.manifested" => {
+            s.set("version", if version is .Some(n) { cells.real(n) } else { .Null })
+            s.text("text", cells.said(p, "text", ""))
+            s.text("by", cells.said(p, "by", ""))
+            for name in ["rows", "problems", "redactions"] { s.set(name, list_or_none(p, name)) }
+            // a new manifest has not been audited yet
+            s.set("audit", .Null)
+            s.set("decisions", std.json.object().finish())
+            changed = true
+        }
+        "task.revision.audited" => {
+            if version is .Some(n) && cells.num_in(s.done(), "version") == .Some(n) {
+                let a = cells.Obj.new()
+                for name in ["verdicts", "proposals", "problems"] { a.set(name, list_or_none(p, name)) }
+                a.set("counts", if cells.child(p, "counts").is_null() { std.json.object().finish() } else { cells.child(p, "counts") })
+                s.set("audit", a.done())
+                changed = true
+            }
+        }
+        "task.human.decided" => {
+            let id = cells.said(p, "id", "")
+            if is_ours(id) {
+                let d = cells.Obj.new()
+                d.text("chose", cells.said(p, "chose", ""))
+                d.text("by", cells.said(p, "decidedBy", ""))
+                d.text("at", cells.said(p, "decidedAt", cells.said(p, "at", "")))
+                let all = cells.Obj.of(cells.child(s.done(), "decisions"))
+                all.set(id, d.done())
+                s.set("decisions", all.done())
+                changed = true
+            }
+        }
+        _ => {}
+    }
+    if changed { cells.write_text("$path.tmp", cells.pretty(s.done()))?; try { std.sys.Fs.rename("$path.tmp", path)? } catch { e => fail cells.io_trouble(e) } }
+    s.set("changed", cells.truth(changed))
+    let files: Vec<str> = []
+    if changed { files.push(path.clone()) }
+    cells.Done { output: s.done(), evidence: files }
+}
+
+// ── the page ──
+
+priv fn link_to(cell: str) -> str { "<a href=\"/cell/cell-page/?cell=${cells.for_address(cell)}\"><code>${esc(cell)}</code></a>" }
+
+priv fn rows_table(rows: Vec<std.json.Value>, verdicts: Vec<std.json.Value>) -> str {
+    if rows.is_empty() { return "<div class=\"muted\">требований пока нет — опишите программу выше и сохраните</div>" }
+    let out = "<table><thead><tr><th>id</th><th>требование</th><th>слова владельца</th><th>аудит</th><th>чем</th></tr></thead><tbody>"
+    for r in rows {
+        let v = std.json.Value.Null
+        for x in verdicts { if cells.child(x, "id") == cells.child(r, "id") { v = x.clone() } }
+        let status = if v.is_null() { "<span class=\"muted\">${if cells.yes_in(r, "implicit") { "вопрос" } else { "не проверено" }}</span>" } else {
+            let look = match cells.said(v, "status", "") { "covered" => "okc", "partial" => "warnc", "missing" => "badc", _ => "" }
+            "<span class=\"$look\" title=\"${field(v, "why")}\">${field(v, "status")}</span>"
+        }
+        let by = cells.list_in(v, "by").map { c => link_to(cells.shown(c)) }
+        out.push("<tr><td><code>${field(r, "id")}</code></td><td>${field(r, "requirement")}</td><td class=\"muted\">«${field(r, "quote")}»</td><td>$status</td><td>${if by.is_empty() { "<span class=\"muted\">—</span>" } else { std.text.join(by, " ") }}</td></tr>")
+    }
+    "$out</tbody></table>"
+}
+
+priv fn joined(v: std.json.Value, name: str) -> str { std.text.join(cells.list_in(v, name).map { x => cells.shown(x) }, ", ") }
+
+priv fn proposal_list(s: std.json.Value, audit: std.json.Value) -> str fails { cells.Trouble } {
+    let all = cells.list_in(audit, "proposals")
+    if all.is_empty() { return if audit.is_null() { "<div class=\"muted\">аудита ещё не было</div>" } else { "<div class=\"okc\">аудит: всё, что написано, покрыто — предложений нет</div>" } }
+    let out = "<table><thead><tr><th>предложение</th><th>для</th><th>что</th><th>решение</th></tr></thead><tbody>"
+    for p in all {
+        let d = cells.child(cells.child(s, "decisions"), cells.said(p, "decision", "undefined"))
+        let fate = if d.is_null() { "<a href=\"/cell/human-inbox/\">ждёт визы</a>" } else { "<span class=\"${if cells.str_in(d, "chose") == .Some("approve") { "okc" } else { "muted" }}\">${field(d, "chose")}</span> <span class=\"muted\">${field(d, "by")}</span>" }
+        let what = if cells.str_in(p, "kind") == .Some("forge") {
+            for name in ["consumes", "produces"] { if !cells.there(p, name) { fail cells.Trouble.Failed { message: "Cannot read properties of undefined (reading 'join')" } } }
+            "<b>forge</b> <code>${field(p, "name")}</code> — ${field(p, "purpose")}<div class=\"muted\">takes ${esc(joined(p, "consumes"))} → gives ${esc(joined(p, "produces"))}</div>"
+        } else { "<b>${field(p, "kind")}</b> <a href=\"/cell/cell-page/?cell=${cells.for_address(cells.said(p, "cell", "undefined"))}\"><code>${field(p, "cell")}</code></a> — ${field(p, "what")}" }
+        let whom = joined(p, "for")
+        out.push("<tr><td>$what</td><td class=\"muted\">${esc(if whom.is_empty() { "—" } else { whom })}</td><td class=\"muted\"><code>${field(p, "decision")}</code></td><td>$fate</td></tr>")
+    }
+    "$out</tbody></table>"
+}
+
+pub fn render(s: std.json.Value) -> str fails { cells.Trouble } {
+    let audit = cells.child(s, "audit")
+    let c = cells.child(audit, "counts")
+    let refused = if cells.yes_in(c, "problems") { "<span class=\"pill muted\">отклонено проверкой ${cells.said(c, "problems", "")}</span>" } else { "" }
+    let counters = if c.is_null() { "" } else { "<div class=\"card\"><span class=\"pill okc\">покрыто ${cells.said(c, "covered", "0")}</span><span class=\"pill warnc\">частично ${cells.said(c, "partial", "0")}</span><span class=\"pill badc\">нет ${cells.said(c, "missing", "0")}</span><span class=\"pill\">предложений ${cells.said(c, "proposals", "0")}</span>$refused</div>" }
+    let hidden = cells.list_in(s, "redactions").map { r => "${field(r, "kind")} ×${cells.said(r, "count", "undefined")}" }
+    let redactions = if hidden.is_empty() { "" } else { "<div class=\"warnc\">в тексте были скрыты секреты: ${std.text.join(hidden, ", ")} — значения не сохранены</div>" }
+    let wrong = cells.list_in(s, "problems").map { p => "<li class=\"muted\">${esc(cells.shown(p))}</li>" }
+    let problems = if wrong.is_empty() { "" } else { "<details><summary class=\"muted\">строки, отклонённые проверкой (${wrong.len()})</summary><ul>${std.text.join(wrong, "")}</ul></details>" }
+    let by = if cells.yes_in(s, "by") { " · ${field(s, "by")}" } else { "" }
+    let version = if cells.yes_in(s, "version") { "<span class=\"muted\">· версия ${cells.said(s, "version", "")}$by</span>" } else { "" }
+    let out = "$HEAD\n<h1>📝 ревизия $version <a class=\"nav\" href=\"/cell/dashboard/\">← обзор</a><a class=\"nav\" href=\"/cell/human-inbox/\">✋ входящие</a></h1>\n"
+    out.push("$BOX${field(s, "text")}$AFTER\n$redactions\n</div>\n")
+    out.push("<h2>требования</h2>$counters<div class=\"card\">${rows_table(cells.list_in(s, "rows"), cells.list_in(audit, "verdicts"))}$problems</div>\n<h2>предложения</h2><div class=\"card\">${proposal_list(s, audit)?}</div>\n$SCRIPT")
+    out
+}
+
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let s = ctx.gave("remember")
+    let page = "${ctx.paths.cell_out}/revision.html"
+    cells.write_text(page, render(s)?)?
+    let o = cells.Obj.new()
+    o.set("version", if cells.child(s, "version").is_null() { cells.whole(0) } else { cells.child(s, "version") })
+    o.whole("rows", cells.list_in(s, "rows").len().to_i64())
+    o.whole("proposals", cells.list_in(cells.child(s, "audit"), "proposals").len().to_i64())
+    cells.Done { output: o.done(), evidence: [page] }
+}
+
+priv const HEAD: str = r##"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stem-cell · ревизия</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--warn:#d29922;--bad:#f85149;--ok:#3fb950;--accent:#58a6ff}
+@media (prefers-color-scheme: light){:root{--bg:#f6f8fa;--panel:#fff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76}}
+*{box-sizing:border-box}body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;max-width:1100px}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:13px;margin:22px 0 8px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}.nav{font-size:12px;margin-left:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;overflow-x:auto}
+.muted{color:var(--muted)}.okc{color:var(--ok)}.warnc{color:var(--warn)}.badc{color:var(--bad)}
+code{background:rgba(110,118,129,.2);padding:1px 5px;border-radius:4px;font-size:12.5px}
+table{border-collapse:collapse;width:100%}th{color:var(--muted);text-align:left;font-weight:normal;font-size:12px}
+th,td{padding:6px 8px;border-top:1px solid var(--border);vertical-align:top}thead th{border-top:0}
+textarea{width:100%;min-height:180px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:10px;font:13px/1.5 ui-monospace,monospace;resize:vertical}
+button{background:var(--accent);color:#0d1117;border:0;border-radius:8px;padding:8px 14px;font:600 13px ui-monospace,monospace;cursor:pointer}button:disabled{opacity:.5}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;border:1px solid var(--border);margin-right:6px}
+#msg{margin-left:12px;font-size:12px}
+</style></head><body>"##
+priv const BOX: str = r##"<h2>что эта машина должна делать</h2>
+<div class="card">
+<textarea id="text" placeholder="Опишите программу обычными словами: что она должна делать, для кого, что нельзя. Каждое предложение станет требованием с вашими словами.">"##
+priv const AFTER: str = r##"</textarea>
+<div style="margin-top:8px"><button id="save">Сохранить ревизию</button><span id="msg" class="muted"></span></div>
+<div class="muted" style="margin-top:6px">после сохранения текст становится списком требований (ваши слова — дословно), затем аудит сверяет его с клетками и кладёт предложения во входящие. Требование снимается только правкой этого текста.</div>"##
+priv const SCRIPT: str = r##"<script>
+"use strict";
+const btn=document.getElementById("save"),ta=document.getElementById("text"),msg=document.getElementById("msg");
+btn.onclick=async()=>{const text=ta.value.trim();if(!text){msg.textContent="пустой текст";return;}
+btn.disabled=true;msg.textContent="отправляю…";
+const key="revision:"+Date.now();const headers={"content-type":"application/json","idempotency-key":key};
+const token=localStorage.getItem("stem-cell.token");if(token)headers["authorization"]="Bearer "+token;
+try{const r=await fetch("submit",{method:"POST",headers,body:JSON.stringify({text,by:"owner",source:key})});
+msg.textContent=r.ok?"принято: манифест и аудит появятся здесь через минуту-две (страница обновится)":"отказ "+r.status+" — "+(await r.text()).slice(0,200);
+}catch(e){msg.textContent="ошибка: "+e;}finally{btn.disabled=false;}};
+</script></body></html>"##

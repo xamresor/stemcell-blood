@@ -1,0 +1,28 @@
+/// The message this process works on now. A thread beside the work renews its lease, so that a long step keeps it.
+namespace cells
+
+@derive(Copy)
+pub struct Holding { pub seq: i64, pub attempts: i64, pub since: i64 }
+
+pub shareable service Lease {
+    fn take(h: Holding)
+    fn leave()
+    fn now_held() -> Option<Holding>
+}
+
+pub layer Lease.Live: Lease {
+    let held: std.sync.Mutex<Option<Holding>> = std.sync.Mutex.new(Option.None)
+    fn take(h: Holding) { held.with { mut v => v = .Some(h) } }
+    fn leave() { held.with { mut v => v = .None } }
+    fn now_held() -> Option<Holding> { held.with { mut v => v } }
+}
+
+/// The longest one run may keep its message. Past this it counts as hung, and another copy may take it over.
+priv const MAX_HOLD_MS: i64 = 30 * 60_000
+
+/// Renews until the work is over. A busy store is no trouble: the next round tries again, and the fence decides anyway.
+pub fn keep_lease(bus: stem.Spool, over: std.tasks.CancelToken) needs { Lease, sql.Db, stem.Now, std.tasks.Tasks } {
+    while !over.wait_timeout((bus.lease_ms / 3).to_u64() * 1_000_000) {
+        if Lease.now_held() is .Some(h) && stem.Now.ms() - h.since <= MAX_HOLD_MS { let _ = try bus.renew(h.seq, h.attempts) }
+    }
+}

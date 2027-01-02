@@ -1,0 +1,452 @@
+/// Speaks to an outside service in MCP (medium/src/mcp-client.ts): a program of this machine over its stdin and stdout, or an
+/// address over HTTP. Today's version of the protocol is tried first, and an older server is greeted the old way.
+///
+/// The release keeps a server open for a minute. Here it is opened for one call and closed after it.
+namespace cells
+
+priv const TODAY: str = "2026-07-28"
+priv const EARLIER: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const MOST_BYTES: u64 = 8_388_608
+
+/// Why a call gave nothing. `closed`: nothing has left. `refused`: read, and not acted on. `unknown`: nobody knows.
+/// `forbidden`: the owner has not allowed it.
+@derive(Show)
+pub struct ToolFailure { pub why: str, pub kind: str, pub retry_ms: Option<i64> = .None }
+
+pub struct ToolAnswer { pub text: str, pub data: Option<std.json.Value>, pub is_error: bool }
+
+/// Where a service is: `argv` with its whole environment, or `url` with its headers.
+pub struct ServerAt { pub argv: Vec<str> = [], pub env: Vec<str> = [], pub hint: Option<str> = .None, pub url: str = "", pub headers: Vec<(str, str)> = [], pub call_ms: i64 = 120_000 }
+
+priv const START_MS: i64 = 60_000
+priv const PROBE_MS: i64 = 5_000
+priv const END_NS: u64 = 2_000_000_000
+
+priv fn me() -> std.json.Value { let o = Obj.new(); o.text("name", "stem-cell"); o.text("version", "3"); o.done() }
+
+priv fn about_me() -> std.json.Value {
+    let o = Obj.new()
+    o.text("io.modelcontextprotocol/protocolVersion", TODAY)
+    o.set("io.modelcontextprotocol/clientInfo", me())
+    o.set("io.modelcontextprotocol/clientCapabilities", Obj.new().done())
+    o.done()
+}
+
+priv fn with_meta(params: std.json.Value) -> std.json.Value { let o = Obj.of(params); o.set("_meta", about_me()); o.done() }
+
+priv fn rpc(id: Option<i64>, method: str, params: std.json.Value) -> std.json.Value {
+    let o = Obj.new()
+    o.text("jsonrpc", "2.0")
+    if id is .Some(n) { o.whole("id", n) }
+    o.text("method", method)
+    o.set("params", params.clone())
+    o.done()
+}
+
+/// What an older server may ask back. It is told that nobody is here, or it would wait.
+priv fn answer_back(m: std.json.Value) -> Option<std.json.Value> {
+    let .Some(method) = str_in(m, "method") else { return .None }
+    if !there(m, "id") { return .None }
+    let o = Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.set("id", child(m, "id"))
+    if method == "ping" { o.set("result", Obj.new().done()) } else {
+        let e = Obj.new()
+        e.whole("code", -32601)
+        e.text("message", "This client only calls tools")
+        o.set("error", e.done())
+    }
+    .Some(o.done())
+}
+
+priv fn messages_in(raw: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let v = std.json.Value.parse(raw) ?? std.json.Value.Null
+    if v.is_object() { out.push(normal(v)) }
+    else if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(x) { if x.is_object() { out.push(normal(x.to_owned())) } } } }
+    out
+}
+
+priv fn answers(m: std.json.Value, id: i64) -> bool { num_in(m, "id") == .Some(id.to_f64()) && (there(m, "result") || there(m, "error")) }
+
+priv fn empty() -> std.json.Value { Obj.new().done() }
+
+// ── a program ──
+
+priv struct Talk { label: str, hint: Option<str>, held: std.bytes.Bytes, heard: Vec<std.json.Value>, last: i64, ended: Option<str> }
+
+/// The line that names the error, because what stands below it is for whoever wrote the server. Without one, the last words.
+priv fn reason_in(words: str) -> str {
+    let found = ""
+    for l in words.split("\n") {
+        let head: u64 = 0
+        while head < l.len() && ((l.byte(head) >= 'a' && l.byte(head) <= 'z') || (l.byte(head) >= 'A' && l.byte(head) <= 'Z') || (l.byte(head) >= '0' && l.byte(head) <= '9') || l.byte(head) == '_' || l.byte(head) == '.') { head += 1 }
+        if l[0..head].ends_with("Error") || l[0..head].ends_with("Exception") { found = l.clone() }
+    }
+    if found.is_empty() { let t = words.trim(); found = if t.len() > 600 { t[t.len() - 600..t.len()].clone() } else { t.clone() } }
+    cut(found, 600)
+}
+
+priv fn write_line(mut c: std.sys.IoChild, v: std.json.Value) { let _ = try c.write_all("${std.json.encode(v)}\n") }
+
+/// Waits for the answer to question `id`. A line that is no message is a greeting for people, or a stray print.
+priv fn wait_for(mut c: std.sys.IoChild, mut t: Talk, id: i64, ms: i64) -> Option<std.json.Value> needs { std.sys.Clock } fails { ToolFailure } {
+    let until = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    loop {
+        for m in t.heard { if answers(m, id) { return .Some(m.clone()) } }
+        if t.ended is .Some(why) { fail ToolFailure { why: why.clone(), kind: "unknown" } }
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        let n: u64 = 0
+        let over = false
+        match (try c.read_stdout_within(mut t.held, until - now)) { .Ok(k) => { n = k; over = k == 0 }, .Err(e) => if !(e.kind is .TimedOut) { over = true } }
+        if over {
+            let code = match (try c.wait_within(END_NS)) { .Ok(.Some(.Code { code })) => "$code", .Ok(.Some(.Signal { number })) => signal_name(number.to_i64()), _ => "null" }
+            let words = std.bytes.Bytes.new()
+            while (try c.read_stderr_within(mut words, 200_000_000)) is .Ok(k) { if k == 0 || words.len() > 64_000 { break } }
+            let why = reason_in(std.text.from_utf8_lossy(words.view_of()))
+            t.ended = .Some("${t.label} ended ($code)${if why.is_empty() { "" } else { ": $why" }}${match t.hint { .Some(h) => ". $h", .None => "" }}")
+            continue
+        }
+        if t.held.len() > MOST_BYTES { t.ended = .Some("${t.label} answered with more than 8 MB"); continue }
+        if n == 0 { continue }
+        let all = std.text.from_utf8_lossy(t.held.view_of())
+        let .Ok(end) = try all.rfind("\n") else { continue }
+        t.held = std.bytes.Bytes.new()
+        t.held.push_str(all[end + 1..all.len()])
+        let whole_lines = all[0..end].clone()
+        for line in whole_lines.split("\n") { for m in messages_in(line) { if answer_back(m) is .Some(b) { write_line(mut c, b) } else { t.heard.push(m.clone()) } } }
+    }
+}
+
+priv fn signal_name(n: i64) -> str { match n { 9 => "SIGKILL", 15 => "SIGTERM", 11 => "SIGSEGV", 6 => "SIGABRT", _ => "$n" } }
+
+priv fn say_to(mut c: std.sys.IoChild, mut t: Talk, method: str, params: std.json.Value) -> i64 {
+    t.last += 1
+    write_line(mut c, rpc(.Some(t.last), method, params))
+    t.last
+}
+
+priv fn hear(mut c: std.sys.IoChild, mut t: Talk, id: i64, ms: i64) -> std.json.Value needs { std.sys.Clock } fails { ToolFailure } {
+    if wait_for(mut c, mut t, id, ms)? is .Some(m) { return m }
+    let p = Obj.new()
+    p.whole("requestId", id)
+    p.text("reason", "no answer in time")
+    write_line(mut c, rpc(.None, "notifications/cancelled", p.done()))
+    fail ToolFailure { why: "${t.label} gave no answer in $ms ms", kind: "unknown" }
+}
+
+/// What came of a greeting: the version to speak, or that the server has to be started again and only asked what it knows.
+priv enum Greeted { Version { v: str }, Again }
+
+priv fn shake(mut c: std.sys.IoChild, mut t: Talk) -> str needs { std.sys.Clock } fails { ToolFailure } {
+    let id = say_to(mut c, mut t, "initialize", greeting())
+    let v = agreed(hear(mut c, mut t, id, START_MS)?)?
+    write_line(mut c, rpc(.None, "notifications/initialized", empty()))
+    v
+}
+
+priv fn greeting() -> std.json.Value {
+    let o = Obj.new()
+    o.text("protocolVersion", EARLIER[0])
+    o.set("capabilities", empty())
+    o.set("clientInfo", me())
+    o.done()
+}
+
+priv fn agreed(r: std.json.Value) -> str fails { ToolFailure } {
+    if !there(r, "result") { let e = child(r, "error"); fail ToolFailure { why: "it does not take the greeting: ${str_in(e, "message") ?? "no reason given"} (${said(e, "code", "undefined")})", kind: "closed" } }
+    let v = said(child(r, "result"), "protocolVersion", "undefined")
+    for e in EARLIER { if e == v { return v } }
+    fail not_ours(v)
+}
+
+priv fn not_ours(v: str) -> ToolFailure { ToolFailure { why: "it speaks version $v of the protocol, and this release knows $TODAY, ${std.text.join(EARLIER.to_vec(), ", ")}", kind: "closed" } }
+
+/// Does this answer to today's question come from a server of today? If not, it is an older one.
+priv fn of_today(r: std.json.Value) -> bool fails { ToolFailure } {
+    let e = child(r, "error")
+    let from = if there(child(r, "result"), "supportedVersions") { child(r, "result") } else if num_in(e, "code") == .Some(-32022.0) { let o = Obj.new(); o.set("supportedVersions", child(child(e, "data"), "supported")); o.done() } else { std.json.Value.Null }
+    if !child(from, "supportedVersions").is_array() { return false }
+    let offered = list_in(from, "supportedVersions").map { v => shown(v) }
+    if offered.contains(TODAY) { return true }
+    for v in EARLIER { if offered.contains(v) { return false } }
+    fail not_ours(std.text.join(offered, ", "))
+}
+
+priv fn greet(mut c: std.sys.IoChild, mut t: Talk) -> Greeted needs { std.sys.Clock } fails { ToolFailure } {
+    let p = Obj.new()
+    p.set("_meta", about_me())
+    let first = say_to(mut c, mut t, "server/discover", p.done())
+    let early = wait_for(mut c, mut t, first, PROBE_MS) catch { _ => return .Again }
+    if early is .Some(r) { return if of_today(r)? { .Version { v: TODAY } } else { .Version { v: shake(mut c, mut t)? } } }
+    match (try shake(mut c, mut t)) {
+        .Ok(v) => .Version { v }
+        .Err(x) => {
+            let late: Option<Option<std.json.Value>> = try wait_for(mut c, mut t, first, START_MS - PROBE_MS)
+            if late is .Some(.Some(r)) { if of_today(r)? { return .Version { v: TODAY } } }
+            fail x
+        }
+    }
+}
+
+priv fn start_program(at: ServerAt, label: str) -> std.sys.IoChild needs { std.sys.Process } fails { ToolFailure } {
+    let cmd = std.sys.command(at.argv[0])
+    for i in 1..at.argv.len() { std.sys.arg(mut cmd, at.argv[i]) }
+    cmd.env = .Some(at.env.clone())
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail ToolFailure { why: "$label could not be started: spawn ${at.argv[0]} ${if e.kind is .NotFound { "ENOENT" } else { "${e.kind}" }}", kind: "closed" } }
+}
+
+/// Closing its input is how a server is asked to end. What it has started itself may not hear that, so the group goes too.
+priv fn end_program(move c: std.sys.IoChild) needs { std.sys.Process } {
+    c.close_stdin()
+    let _ = try c.wait_within(END_NS)
+    std.sys.IoChild.abort(move c)
+}
+
+priv fn fresh_talk(at: ServerAt, label: str) -> Talk { Talk { label: label.clone(), hint: at.hint.clone(), held: std.bytes.Bytes.new(), heard: [], last: 0, ended: .None } }
+
+priv fn call_program(at: ServerAt, label: str, tool: str, args: std.json.Value) -> ToolAnswer needs { std.sys.Process, std.sys.Clock } fails { ToolFailure } {
+    let c = start_program(at, label)?
+    let t = fresh_talk(at, label)
+    let version = ""
+    let bad: Option<ToolFailure> = .None
+    match (try greet(mut c, mut t)) {
+        .Ok(.Version { v }) => version = v
+        .Ok(.Again) => {
+            end_program(move c)
+            c = start_program(at, label)?
+            t = fresh_talk(at, label)
+            match (try shake(mut c, mut t)) { .Ok(v) => version = v, .Err(x) => bad = .Some(x) }
+        }
+        .Err(x) => bad = .Some(x)
+    }
+    // whatever goes wrong before the call, nothing was done yet
+    if bad is .Some(x) { end_program(move c); fail ToolFailure { why: x.why.clone(), kind: "closed", retry_ms: x.retry_ms } }
+    let p = Obj.new()
+    p.text("name", tool)
+    p.set("arguments", args.clone())
+    let id = say_to(mut c, mut t, "tools/call", if version == TODAY { with_meta(p.done()) } else { p.done() })
+    let r = try hear(mut c, mut t, id, at.call_ms)
+    end_program(move c)
+    match r { .Ok(m) => tool_answer(result_of(m, label)?, label)?, .Err(x) => fail x }
+}
+
+// ── what came back ──
+
+priv fn result_of(m: std.json.Value, label: str) -> std.json.Value fails { ToolFailure } {
+    if child(m, "result").is_object() { return child(m, "result") }
+    let e = child(m, "error")
+    let code = (num_in(e, "code") ?? 0.0).to_i64()
+    let read = false
+    // these say that the message was read and not acted on
+    for n in [-32700i64, -32600, -32601, -32602, -32020, -32021, -32022, -32042] { if n == code { read = true } }
+    fail ToolFailure { why: "$label: ${str_in(e, "message") ?? "no reason given"} (${said(e, "code", "undefined")})", kind: if read { "refused" } else { "unknown" } }
+}
+
+priv fn tool_answer(r: std.json.Value, label: str) -> ToolAnswer fails { ToolFailure } {
+    let kind = str_in(r, "resultType")
+    if kind == .Some("input_required") {
+        let asks: Vec<str> = []
+        if child(r, "inputRequests") is .Object { keys, values } { for i in 0..keys.len() { if str_in(child(values.get(i), "params"), "message") is .Some(s) { if !s.is_empty() { asks.push(s) } } } }
+        fail ToolFailure { why: "$label asks something before it does this, and nobody is here to answer: ${if asks.is_empty() { "it does not say what" } else { std.text.join(asks, "; ") }}", kind: "refused" }
+    }
+    if kind is .Some(k) && k != "complete" { fail ToolFailure { why: "$label answered with \"$k\", which is not known here", kind: "unknown" } }
+    let lines: Vec<str> = []
+    for c in list_in(r, "content") {
+        if !c.is_object() { continue }
+        let inside = child(c, "resource")
+        lines.push(said(c, "text", said(inside, "text", said(c, "uri", said(inside, "uri", "[${said(c, "mimeType", said(c, "type", "undefined"))}]")))))
+    }
+    // most tools put their data into the text; a bare word or a number stays a text
+    let data: Option<std.json.Value> = .None
+    if there(r, "structuredContent") && !child(r, "structuredContent").is_null() { data = .Some(child(r, "structuredContent")) }
+    else if !lines.is_empty() && (lines[0].trim_start().starts_with("[") || lines[0].trim_start().starts_with("{")) { let v: Option<std.json.Value> = try std.json.Value.parse(lines[0]); if v is .Some(x) { data = .Some(normal(x)) } }
+    ToolAnswer { text: std.text.join(lines, "\n"), data, is_error: bool_in(r, "isError") == .Some(true) }
+}
+
+// ── an address ──
+
+priv struct Site { at: ServerAt, label: str, last: i64, session: Option<str>, version: Option<str> }
+
+priv fn Site.post(s: Site, method: str, message: std.json.Value, ms: i64, more: Vec<(str, str)>) -> WebAnswer needs { Web } fails { WebFailure } {
+    let h: Vec<(str, str)> = [("accept", "application/json, text/event-stream"), ("content-type", "application/json")]
+    for x in s.at.headers { h.push(x.clone()) }
+    if s.version is .Some(v) { h.push(("mcp-protocol-version", v.clone())) }
+    if s.session is .Some(v) { h.push(("mcp-session-id", v.clone())) }
+    for x in more { h.push(x.clone()) }
+    Web.ask(WebAsk { method: method.clone(), url: s.at.url.clone(), headers: h, body: if method == "DELETE" { .None } else { .Some(std.json.encode(message)) }, timeout_ms: ms, most: MOST_BYTES })?
+}
+
+/// What a status means when no message of the protocol came with it.
+priv fn Site.refusal(s: Site, r: WebAnswer) -> ToolFailure needs { stem.Now } {
+    let all = r.text()
+    let low_ = std.text.lower(all)
+    let words = if low_.contains("<html") || low_.contains("<!doctype") { "it answered with a page for people" } else { cut(all.trim(), 300) }
+    let tail = if words.is_empty() { "" } else { ": $words" }
+    let n = r.status
+    let wait: Option<i64> = if n == 429 || n == 503 { asked_to_wait(r) } else { .None }
+    let (kind, why) = if n == 401 || n == 403 { ("closed", "${s.at.url} ${if s.at.headers.is_empty() { "wants a key" } else { "does not take the key it was given" }} ($n)$tail") }
+        else if n >= 300 && n < 400 { ("closed", "it moved to ${moved_to(s.at.url, r)}, and a key is not sent there by itself. If that is right, change the url") }
+        else if n == 429 { ("closed", "too many questions for now (429)$tail") }
+        else if n >= 200 && n < 300 { ("unknown", "no answer to the question ($n)$tail") }
+        else { (if n >= 400 && n < 500 && n != 408 { "refused" } else { "unknown" }, "$n$tail") }
+    ToolFailure { why: "${s.label}: $why", kind, retry_ms: wait }
+}
+
+priv fn moved_to(from: str, r: WebAnswer) -> str {
+    let .Some(l) = r.header("location") else { return "another address" }
+    let u: Option<std.url.Url> = try std.url.resolve(from, l)
+    match u { .Some(x) => "${x.scheme}://${host_of(x)}${if x.path.is_empty() { "/" } else { x.path.clone() }}", .None => "another address" }
+}
+
+pub fn asked_to_wait(r: WebAnswer) -> Option<i64> needs { stem.Now } {
+    let raw = (r.header("retry-after") ?? "").trim().clone()
+    let n: Option<f64> = try std.num.parse_f64(raw)
+    if n is .Some(s) { return if s > 0.0 { .Some((s * 1000.0).to_i64()) } else { .None } }
+    if http_date_ms(raw) is .Some(t) { let ms = t - stem.Now.ms(); if ms > 0 { return .Some(ms) } }
+    .None
+}
+
+/// `Wed, 21 Oct 2026 07:28:00 GMT`
+priv fn http_date_ms(s: str) -> Option<i64> {
+    let p = s.split(" ")
+    if p.len() != 6 { return .None }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..months.len() { if months[i] == p[2] { return ms_of("${p[3]}-${if i < 9 { "0" } else { "" }}${i + 1}-${p[1]}T${p[4]}.000Z") } }
+    .None
+}
+
+priv fn Site.ask(mut s: Site, method: str, params: std.json.Value, ms: i64, more: Vec<(str, str)>) -> std.json.Value needs { Web, stem.Now } fails { ToolFailure } {
+    s.last += 1
+    let r = s.post("POST", rpc(.Some(s.last), method, params), ms, more) catch { WebFailure { why, sent, late } =>
+        if !sent { fail ToolFailure { why: "${s.label} does not answer at ${s.at.url} (${if late { "no connection in $ms ms" } else { why }})", kind: "closed" } }
+        else { fail ToolFailure { why: if late { "${s.label} gave no answer in $ms ms" } else { "${s.label}: the line broke before the answer came ($why)" }, kind: "unknown" } }
+    }
+    let stream = std.text.lower(r.header("content-type") ?? "").starts_with("text/event-stream")
+    let found: Option<std.json.Value> = .None
+    let all: Vec<std.json.Value> = []
+    if stream {
+        for event in r.text().replace("\r\n", "\n").replace("\r", "\n").split("\n\n") {
+            let data: Vec<str> = []
+            for l in event.split("\n") { if l.starts_with("data:") { data.push(l[5..l.len()].clone()) } }
+            if !data.is_empty() { for m in messages_in(std.text.join(data, "\n")) { all.push(m.clone()) } }
+        }
+    } else { all = messages_in(r.text()) }
+    for m in all {
+        if answer_back(m) is .Some(b) { let _ = try s.post("POST", b, ms, []) }
+        else if answers(m, s.last) || (there(m, "error") && child(m, "id").is_null()) { found = .Some(m.clone()) }
+    }
+    if stream && found.is_none() { fail ToolFailure { why: "${s.label}: the answer ended before it was complete", kind: "unknown" } }
+    if method == "initialize" && r.header("mcp-session-id") is .Some(x) { s.session = .Some(x) }
+    if found is .Some(m) { m.clone() } else { fail s.refusal(r) }
+}
+
+priv fn todays(method: str) -> Vec<(str, str)> { [("mcp-protocol-version", TODAY), ("mcp-method", method.clone())] }
+
+priv fn Site.shake(mut s: Site) needs { Web, stem.Now } fails { ToolFailure } {
+    let v = agreed(s.ask("initialize", greeting(), START_MS, [])?)?
+    s.version = .Some(v)
+    let _ = try s.post("POST", rpc(.None, "notifications/initialized", empty()), 10_000, [])
+}
+
+priv fn Site.greet(mut s: Site) -> bool needs { Web, stem.Now } fails { ToolFailure } {
+    let p = Obj.new()
+    p.set("_meta", about_me())
+    match (try s.ask("server/discover", p.done(), START_MS, todays("server/discover"))) {
+        .Ok(r) => if of_today(r)? { true } else { s.shake()?; false }
+        .Err(e) => {
+            if e.kind == "closed" { fail e }
+            s.shake() catch { x => fail if x.kind != "closed" { ToolFailure { why: "${x.why} — so this is no MCP server, or one in trouble", kind: "closed" } } else { x } }
+            false
+        }
+    }
+}
+
+priv fn header_value(v: str) -> str {
+    let plain = !v.is_empty() && v.trim() == v && !(v.starts_with("=?base64?") && v.ends_with("?="))
+    for c in v.chars() { let n: u32 = c; if (n < 32 && n != 9) || n > 126 { plain = false } }
+    if plain { v.clone() } else { "=?base64?${std.enc.base64_str(v, .Standard)}?=" }
+}
+
+/// Which arguments also travel as headers: where each stands, and what its header is called. Nothing when the tool says it in
+/// a way that nobody can follow.
+priv fn mirrored(schema: std.json.Value) -> Option<Vec<(Vec<str>, str)>> {
+    let out: Vec<(Vec<str>, str)> = []
+    if !mirror_walk(schema, .Some([]), mut out) { return .None }
+    let seen: Vec<str> = []
+    for (_, h) in out { let l = std.text.lower(h); if seen.contains(l) { return .None }; seen.push(l) }
+    .Some(out)
+}
+
+priv fn mirror_walk(at: std.json.Value, path: Option<Vec<str>>, mut out: Vec<(Vec<str>, str)>) -> bool {
+    let good = true
+    match at {
+        .List { items } => for i in 0..items.len() { if !mirror_walk(items.get(i), .None, mut out) { good = false } }
+        .Object { keys, values } => {
+            if there(at, "x-mcp-header") {
+                let h = str_in(at, "x-mcp-header") ?? ""
+                let kind = str_in(at, "type") ?? ""
+                let fine = !h.is_empty() && (kind == "string" || kind == "integer" || kind == "boolean")
+                for c in h.chars() { let n: u32 = c; if !((n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') || (n >= '0' && n <= '9') || n == '_' || n == '-' || n == '.' || n == '~' || n == '!' || n == '#' || n == '$' || n == '%' || n == '&' || n == '*' || n == '+' || n == '^' || n == '`' || n == '|' || n == 39) { fine = false } }
+                if fine && path is .Some(p) && !p.is_empty() { out.push((p.clone(), h)) } else { good = false }
+            }
+            for i in 0..keys.len() {
+                if keys.get(i) == "properties" && values.get(i) is .Object { keys: names, values: kinds } {
+                    for j in 0..names.len() {
+                        let deeper: Option<Vec<str>> = .None
+                        if path is .Some(p) { let q = p.clone(); q.push(names.get(j).clone()); deeper = .Some(q) }
+                        if !mirror_walk(kinds.get(j), deeper, mut out) { good = false }
+                    }
+                } else if !mirror_walk(values.get(i), .None, mut out) { good = false }
+            }
+        }
+        _ => ()
+    }
+    good
+}
+
+/// The arguments that the tool wants in the headers as well. To know them, its list has to be read first.
+priv fn Site.headers_for(mut s: Site, tool: str, args: std.json.Value) -> Vec<(str, str)> needs { Web, stem.Now } fails { ToolFailure } {
+    let out: Vec<(str, str)> = [("mcp-name", header_value(tool))]
+    let cursor: Option<std.json.Value> = .None
+    for _ in 0..100 {
+        let p = Obj.new()
+        if cursor is .Some(c) { p.set("cursor", c.clone()) }
+        let page = result_of(s.ask("tools/list", with_meta(p.done()), START_MS, todays("tools/list"))?, s.label)?
+        for t in list_in(page, "tools") {
+            if str_in(t, "name") != .Some(tool.clone()) { continue }
+            let .Some(all) = mirrored(child(t, "inputSchema")) else { continue }
+            for (path, header) in all {
+                let at = args.clone()
+                for k in path { at = child(at, k) }
+                if !at.is_null() { out.push(("mcp-param-${std.text.lower(header)}", header_value(shown(at)))) }
+            }
+            return out
+        }
+        if child(page, "nextCursor").is_null() { break }
+        cursor = .Some(child(page, "nextCursor"))
+    }
+    out
+}
+
+priv fn call_site(at: ServerAt, label: str, tool: str, args: std.json.Value) -> ToolAnswer needs { Web, stem.Now } fails { ToolFailure } {
+    let s = Site { at: at.clone(), label: label.clone(), last: 0, session: .None, version: .None }
+    let today = s.greet() catch { e => fail ToolFailure { why: e.why.clone(), kind: "closed", retry_ms: e.retry_ms } }
+    let p = Obj.new()
+    p.text("name", tool)
+    p.set("arguments", args.clone())
+    let r: Result<std.json.Value, ToolFailure> = try {
+        if today {
+            let h = todays("tools/call")
+            for x in s.headers_for(tool, args)? { h.push(x.clone()) }
+            s.ask("tools/call", with_meta(p.done()), at.call_ms, h)?
+        } else { s.ask("tools/call", p.done(), at.call_ms, [])? }
+    }
+    if s.session.is_some() { let _ = try s.post("DELETE", std.json.Value.Null, 3000, []) }
+    match r { .Ok(m) => tool_answer(result_of(m, label)?, label)?, .Err(e) => fail e }
+}
+
+pub fn call_server(at: ServerAt, label: str, tool: str, args: std.json.Value) -> ToolAnswer needs { Web, stem.Now, std.sys.Process, std.sys.Clock } fails { ToolFailure } {
+    if at.url.is_empty() { call_program(at, label, tool, args)? } else { call_site(at, label, tool, args)? }
+}

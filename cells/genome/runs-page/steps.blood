@@ -1,0 +1,92 @@
+/// runs-page: every run of every worker on one page, newest first. The same page, letter by letter, as
+/// genome/runs-page/steps/draw.mjs of the release.
+namespace cells.runs_page
+
+priv fn label(status: str) -> str { match status { "needs_human" => "needs a person", _ => status.clone() } }
+
+priv fn or_dash(s: str) -> str { if s.is_empty() { "—" } else { s.clone() } }
+
+priv fn step_row(s: std.json.Value) -> str {
+    let marks: Vec<str> = []
+    if cells.yes_in(s, "resumed") { marks.push("done by an earlier try") } else if cells.yes_in(s, "replayed") { marks.push("replayed") }
+    match cells.bool_in(s, "shadowMatched") { .Some(true) => marks.push("shadow matched"), .Some(false) => marks.push("shadow differed"), .None => () }
+    let status = cells.said(s, "status", "undefined")
+    let who = cells.esc_in(s, "executor")
+    let said = if marks.is_empty() { "" } else { "<div>${cells.esc(std.text.join(marks, " · "))}</div>" }
+    "<tr><td><code>${cells.esc_in(s, "step")}</code></td><td><span class=\"ex ex-$who\">$who</span></td><td><span class=\"st st-${cells.esc(status)}\">${cells.esc(label(status))}</span></td><td class=\"num\">${cells.esc(cells.lasted(cells.num_in(s, "ms") ?? 0.0))}</td><td class=\"num\">${cells.esc(or_dash(cells.said(s, "price", "")))}</td><td class=\"muted\">${cells.esc_in(s, "note")}$said</td></tr>"
+}
+
+priv fn run_block(r: std.json.Value, now: i64, open: bool) -> str {
+    let steps = cells.list_in(r, "steps")
+    let only = cells.Obj.new()
+    only.text("cell", cells.said(r, "cell", ""))
+    let rows = std.text.join(steps.map { s => step_row(s) }, "")
+    "<details class=\"run\"${if open { " open" } else { "" }}><summary><span class=\"when\" title=\"${cells.esc_in(r, "startedAt")}\">${cells.esc(cells.ago(now, cells.said(r, "startedAt", "")))}</span><a href=\"${cells.esc(cells.address(only))}\"><b>${cells.esc_in(r, "cell")}</b></a><span class=\"st st-${cells.esc_in(r, "status")}\">${cells.esc(label(cells.said(r, "status", "")))}</span><span class=\"num\">${cells.esc(cells.lasted(cells.num_in(r, "ms") ?? 0.0))}</span><span class=\"num\">${cells.esc(or_dash(cells.said(r, "price", "")))}</span><span class=\"muted\">${steps.len()} step${if steps.len() == 1 { "" } else { "s" }} · <code>${cells.esc_in(r, "runId")}</code></span></summary>\n<table><thead><tr><th>step</th><th>who</th><th>outcome</th><th class=\"num\">time</th><th class=\"num\">cost</th><th>note</th></tr></thead><tbody>$rows</tbody></table></details>"
+}
+
+/// A saved filter is a link: the address with one word changed.
+priv fn filter(q: cells.Obj, label: str, name: str, value: str) -> str {
+    let next = cells.Obj.of(q.done())
+    next.text(name, value)
+    let is_ = cells.child(q.done(), name)
+    let on = match is_ { .Null => value.is_empty(), .Str { value: v } => v == value, _ => false }
+    "<a class=\"f${if on { " on" } else { "" }}\" href=\"${cells.esc(cells.address(next))}\">${cells.esc(label)}</a>"
+}
+
+priv fn many(totals: std.json.Value, name: str) -> str { cells.js_number(cells.num_in(totals, name) ?? 0.0) }
+
+pub fn render(view: std.json.Value, now: i64, query: std.json.Value, open_first: f64) -> str {
+    let q = cells.Obj.of(query)
+    let t = cells.child(view, "totals")
+    let nav = "<a href=\"/cell/dashboard/\" style=\"font-size:12px;margin-left:12px\">← overview</a>"
+    let pages = cells.num_in(view, "pageRuns") ?? 0.0
+    let more = ""
+    if pages != 0.0 {
+        if cells.str_in(query, "pages") == .Some("1") { more = filter(q, "hide page renders", "pages", "") } else {
+            let all = cells.Obj.of(query)
+            all.text("pages", "1")
+            more = "<a class=\"f\" href=\"${cells.esc(cells.address(all))}\">+ ${cells.js_number(pages)} page renders</a>"
+        }
+    }
+    let of_cells = std.text.join(cells.strs_in(view, "cells").map { c => filter(q, c, "cell", c) }, "")
+    let bar = "<div class=\"bar\">${filter(q, "all", "status", "")}${filter(q, "failed", "status", "failed")}${filter(q, "needs a person", "status", "needs_human")}${filter(q, "ok", "status", "ok")}\n<span class=\"muted\" style=\"margin-left:8px\">cell:</span>${filter(q, "any", "cell", "")}$of_cells\n$more</div>"
+    let price = cells.said(view, "price", "")
+    let totals = "<p class=\"totals\"><b>${many(t, "runs")}</b> runs · <span class=\"st-ok\">${many(t, "ok")} ok</span> · <span class=\"st-needs_human\">${many(t, "needsHuman")} need a person</span> · <span class=\"st-failed\">${many(t, "failed")} failed</span> · cost <b>${cells.esc(if price.is_empty() { cells.dollars("0") } else { price })}</b></p>"
+    let runs = cells.list_in(view, "runs")
+    let blocks: Vec<str> = []
+    for i in 0..runs.len() { blocks.push(run_block(runs[i], now, i.to_f64() < open_first)) }
+    let filtered = cells.yes_in(query, "cell") || cells.yes_in(query, "status")
+    let body = if blocks.is_empty() { "<p class=\"muted\">No runs yet${if filtered { " for this filter" } else { "" }}. A run appears here as soon as a cell takes its first message.</p>" } else { std.text.join(blocks, "\n") }
+    "$HEAD<h1>⏱ Runs $nav</h1>$bar$totals$body</body></html>"
+}
+
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let view = ctx.gave("look")
+    let page = "${ctx.paths.cell_out}/runs.html"
+    let open_first = cells.num_in(ctx.config, "openFirst") ?? 3.0
+    cells.write_text(page, render(view, stem.Now.ms(), cells.child(ctx.input, "query"), open_first))?
+    let o = cells.Obj.new()
+    o.whole("runs", cells.list_in(view, "runs").len().to_i64())
+    cells.Done { output: o.done(), evidence: [page] }
+}
+
+priv const HEAD: str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stem-cell · runs</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--warn:#d29922;--bad:#f85149;--ok:#3fb950;--accent:#58a6ff}
+@media (prefers-color-scheme: light){:root{--bg:#f6f8fa;--panel:#fff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76}}
+*{box-sizing:border-box}body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;max-width:1100px}
+h1{font-size:18px;margin:0 0 10px}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.muted{color:var(--muted)}code{background:rgba(110,118,129,.2);padding:1px 5px;border-radius:4px;font-size:12px}
+.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px}
+.f{padding:2px 10px;border:1px solid var(--border);border-radius:12px;font-size:12px;color:var(--fg)}.f.on{border-color:var(--accent);color:var(--accent)}
+.totals{margin:0 0 12px;color:var(--muted)}.totals b{color:var(--fg)}
+details.run{background:var(--panel);border:1px solid var(--border);border-radius:10px;margin-bottom:8px}
+details.run summary{cursor:pointer;padding:9px 12px;display:grid;grid-template-columns:90px minmax(140px,1fr) 130px 80px 80px minmax(160px,2fr);gap:10px;align-items:center}
+details.run table{border-collapse:collapse;width:100%;font-size:13px}details.run th{color:var(--muted);text-align:left;font-weight:normal;font-size:12px}
+details.run th,details.run td{padding:5px 12px;border-top:1px solid var(--border);vertical-align:top}
+.num{text-align:right;font-variant-numeric:tabular-nums}.when{color:var(--muted)}
+.st{font-size:12px}.st-ok{color:var(--ok)}.st-needs_human{color:var(--warn)}.st-failed{color:var(--bad)}.st-skipped{color:var(--muted)}
+.ex{padding:0 7px;border-radius:10px;font-size:12px;border:1px solid var(--border)}.ex-ai,.ex-shadow,.ex-replay{color:#d2a8ff;border-color:#d2a8ff}.ex-code{color:var(--ok);border-color:var(--ok)}
+@media (max-width:700px){details.run summary{grid-template-columns:1fr 1fr}}
+</style></head><body>"#

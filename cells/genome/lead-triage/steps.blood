@@ -1,0 +1,192 @@
+/// lead-triage: which new listings are worth the owner's evening, and why. A model judges, plain rules judge beside it, and
+/// code looks at every verdict. The same rules and words as genome/lead-triage/steps/*.ts of the release.
+namespace cells.lead_triage
+
+priv fn field(v: std.json.Value, name: str) -> str { cells.said(v, name, "") }
+priv fn trimmed(v: std.json.Value, name: str) -> str { cells.strip(field(v, name)) }
+/// The first of two that says anything.
+priv fn either(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// The listings as one question, and the list of what was sent: an invented listing is caught by it.
+pub fn brief(ctx: cells.Ctx) -> cells.Done {
+    let most = cells.num_in(ctx.config, "maxListingsPerRun") ?? 12.0
+    let chars = cells.num_in(ctx.config, "bodyChars") ?? 900.0
+    let done: Vec<str> = []
+    for x in cells.list_in(ctx.config, "alreadyAnswered") { let id = cells.strip(cells.shown(x)); if !id.is_empty() { done.push(id) } }
+    let answered: Vec<str> = []
+    let sent: Vec<std.json.Value> = []
+    let deferred: Vec<std.json.Value> = []
+    let parts: Vec<str> = []
+    for l in cells.list_in(ctx.input, "fresh") {
+        let id = field(l, "id")
+        if cells.strip(id).is_empty() { continue }
+        if done.contains(id) { answered.push(id); continue }
+        let title = trimmed(l, "title")
+        if sent.len().to_f64() >= most {
+            let d = cells.Obj.new()
+            d.text("id", id)
+            d.text("title", title)
+            d.text("url", field(l, "url"))
+            deferred.push(d.done())
+            continue
+        }
+        // the page of the advertisement itself, when a collector had to fetch it, or what the feed gave
+        let whole = cells.strip(either(field(l, "fullText"), field(l, "body")))
+        let text = if cells.js_len(whole).to_f64() <= chars { whole } else { "${cells.cut(whole, chars.to_u64())}…" }
+        let source = cells.said(l, "source", cells.said(ctx.input, "source", "unknown"))
+        let lines: Vec<str> = ["### ${sent.len() + 1}. id=$id ($source)", "title: ${either(title, "(none)")}"]
+        lines.push(if text.is_empty() { "text: (the source gave none — judge on the title alone, and say if it is unclear)" } else { "text: $text" })
+        for name in ["company", "schedule"] { if cells.yes_in(l, name) { lines.push("$name: ${field(l, name)}") } }
+        parts.push(std.text.join(lines, "\n"))
+        let o = cells.Obj.new()
+        o.text("id", id)
+        o.text("source", source)
+        o.text("title", title)
+        o.text("url", field(l, "url"))
+        o.text("text", text)
+        sent.push(o.done())
+    }
+    let o = cells.Obj.new()
+    o.text("text", if parts.is_empty() { "(no listings)" } else { std.text.join(parts, "\n\n") })
+    o.set("sent", cells.list(sent))
+    o.set("deferred", cells.list(deferred))
+    o.set("alreadyAnswered", cells.texts(answered))
+    o.text("readAtIso", field(ctx.input, "readAtIso"))
+    cells.Done { output: o.done() }
+}
+
+// ── the same question answered by rules: the draft beside the model ──
+
+// a different profession that merely mentions computers, an internship, sales; a stack the applicant does not have; a whole
+// product; backend, integrations, data, automation; proofreading and editing; full time on site
+priv const DROP_PROFESSION: [str; 18] = ["prakse", "praktikant", "стажир", "стажёр", "internship", "intern ", "pārdevēj", "pārdošanas", "менеджер по продаж", "sales manager", "smm", "sociālo tīklu", "соцсет", "datora remont", "datoru remont", "ремонт компьютер", "ремонт ноутбук", "pc repair"]
+priv const DROP_STACK: [str; 8] = [".net", "c#", " java ", "java-", "1c", "1с", "embedded", "plc "]
+priv const KEEP_PRODUCT: [str; 26] = ["mājaslap", "mājas lap", "weblap", "website", "web site", "landing", "сайт", "лендинг", "interneta veikal", "e-veikal", "internetveikal", "online shop", "e-commerce", "интернет-магазин", "интернет магазин", "lietotn", "aplikācij", "mobile app", "мобильн", "приложени", "portāl", "portal", "портал", "admin panel", "админк", "crm"]
+priv const KEEP_WORK: [str; 32] = ["php", "laravel", "python", "backend", "back-end", "бэкенд", " api", "api ", "integrācij", "integration", "интеграц", "automatiz", "automation", "автоматиз", "datu apstrād", "datu bāz", "data extraction", "scraping", "scraper", "парсер", "парсинг", "database", "баз данных", "базу данных", "chatbot", "čatbot", "чат-бот", "telegram bot", "mākslīgā intelekta", "искусственн", "tech lead", "tehniskais vadītāj"]
+priv const KEEP_TEXT: [str; 8] = ["korektūr", "rediģēšan", "korektor", "корректур", "редактур", "вычитк", "proofread", "copy edit"]
+priv const ON_SITE: [str; 6] = ["klātienē pilnu", "tikai klātienē", "только в офисе", "работа в офисе полный", "on-site full", "on site full"]
+
+priv fn first_in(t: str, words: [str]) -> Option<str> { for w in words { if t.contains(w) { return .Some(w.clone()) } }; .None }
+
+priv fn verdict(l: std.json.Value, fit: str, why: str, role: str) -> std.json.Value {
+    let o = cells.Obj.new()
+    o.text("id", field(l, "id"))
+    o.text("fit", fit)
+    o.text("why", why)
+    o.text("pay", "unknown")
+    o.text("role", role)
+    o.done()
+}
+
+pub fn judge_listing(l: std.json.Value) -> std.json.Value {
+    let t = " ${field(l, "title")} ${field(l, "text")} ".lower()
+    if trimmed(l, "text").is_empty() && cells.js_len(trimmed(l, "title")) < 12 { return verdict(l, "drop", "rule: the listing is unclear — no text and a short title", "") }
+    if first_in(t, DROP_PROFESSION) is .Some(w) { return verdict(l, "drop", "rule: a different profession or an internship (\"${w.trim()}\")", "") }
+    if first_in(t, ON_SITE) is .Some(w) { return verdict(l, "drop", "rule: full time on site (\"$w\")", "") }
+    if first_in(t, KEEP_PRODUCT) is .Some(w) { return verdict(l, "keep", "rule: an order for a whole product (\"${w.trim()}\")", "product build") }
+    if first_in(t, DROP_STACK) is .Some(w) { return verdict(l, "drop", "rule: only a stack the applicant does not have (\"${w.trim()}\")", "") }
+    if first_in(t, KEEP_WORK) is .Some(w) { return verdict(l, "keep", "rule: backend, integration or automation work (\"${w.trim()}\")", "backend work") }
+    if first_in(t, KEEP_TEXT) is .Some(w) { return verdict(l, "keep", "rule: proofreading or editing (\"$w\")", "text editing") }
+    verdict(l, "drop", "rule: no rule recognised this work — unclear", "")
+}
+
+pub fn judge(ctx: cells.Ctx) -> cells.Done {
+    let lines = cells.list_in(ctx.gave("brief"), "sent").map { l => std.json.encode(judge_listing(l)) }
+    let o = cells.Obj.new()
+    o.text("text", std.text.join(lines, "\n"))
+    cells.Done { output: o.done() }
+}
+
+// ── the model's answer is a claim, and this is the check ──
+
+priv struct Judged { priv verdicts: Vec<std.json.Value>, priv problems: Vec<str> }
+
+priv fn parse_verdicts(answer: str, sent: Vec<str>) -> Judged {
+    let problems: Vec<str> = []
+    let verdicts: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for raw in answer.split("\n") {
+        let line = cells.strip(raw)
+        if line.is_empty() || line.starts_with("```") { continue }
+        if !line.starts_with("{") { problems.push("a line that is not a verdict: ${cells.cut(line, 60)}"); continue }
+        let got: Option<std.json.Value> = try std.json.Value.parse(line)
+        let .Some(found) = got else { problems.push("unparseable line: ${cells.cut(line, 60)}"); continue }
+        let o = cells.normal(found)
+        let id = trimmed(o, "id")
+        let fit = trimmed(o, "fit").lower()
+        let why = trimmed(o, "why")
+        // what this check is for: a verdict about a listing that nobody sent
+        if !sent.contains(id) { problems.push("verdict for an id that was never sent: ${either(id, "(empty)")}"); continue }
+        if seen.contains(id) { problems.push("two verdicts for $id — the second is ignored"); continue }
+        if fit != "keep" && fit != "drop" { problems.push("$id: fit is \"$fit\", which is neither keep nor drop"); continue }
+        if cells.js_len(why) < 3 { problems.push("$id: kept or dropped without a reason"); continue }
+        seen.push(id.clone())
+        let v = cells.Obj.new()
+        v.text("id", id)
+        v.text("fit", fit)
+        v.text("why", cells.cut(why, 200))
+        v.text("pay", either(cells.cut(cells.strip(cells.said(o, "pay", "unknown")), 80), "unknown"))
+        v.text("role", cells.cut(trimmed(o, "role"), 60))
+        verdicts.push(v.done())
+    }
+    for id in sent { if !seen.contains(id) { problems.push("no verdict came back for $id") } }
+    Judged { verdicts, problems }
+}
+
+priv fn with_emit(judged: cells.Obj, emit: Vec<std.json.Value>) -> std.json.Value { let o = cells.Obj.of(judged.done()); o.set("emit", cells.list(emit)); o.done() }
+
+pub fn verify(ctx: cells.Ctx) -> cells.Done {
+    let brief = ctx.gave("brief")
+    if brief.is_null() { return cells.Done { output: .Null, person: .Some("the brief step produced nothing — there is nothing to verify against") } }
+    let sent = cells.list_in(brief, "sent")
+    let deferred = cells.list_in(brief, "deferred")
+    let answer = ctx.gave("judge")
+    let got = if sent.is_empty() { Judged { verdicts: [], problems: [] } } else { parse_verdicts(answer.as_str() ?? field(answer, "text"), sent.map { s => field(s, "id") }) }
+    let keep: Vec<std.json.Value> = []
+    let drop_: Vec<std.json.Value> = []
+    for v in got.verdicts {
+        if cells.str_in(v, "fit") == .Some("drop") { drop_.push(v.clone()); continue }
+        let l = std.json.Value.Null
+        for s in sent { if cells.str_in(s, "id") == cells.str_in(v, "id") { l = s.clone() } }
+        let o = cells.Obj.of(v)
+        for name in ["url", "title", "source", "text"] { o.text(name, field(l, name)) }
+        keep.push(o.done())
+    }
+    let counts = cells.Obj.new()
+    counts.whole("sent", sent.len().to_i64())
+    counts.whole("keep", keep.len().to_i64())
+    counts.whole("drop", drop_.len().to_i64())
+    counts.whole("problems", got.problems.len().to_i64())
+    counts.whole("deferred", deferred.len().to_i64())
+    let judged = cells.Obj.new()
+    judged.set("sent", cells.list(sent.map { s => { let o = cells.Obj.new(); for name in ["id", "title", "url", "source"] { o.text(name, field(s, name)) }; o.done() } }))
+    judged.set("keep", cells.list(keep))
+    judged.set("drop", cells.list(drop_))
+    judged.set("counts", counts.done())
+    judged.set("problems", cells.texts(got.problems))
+    judged.text("readAtIso", field(brief, "readAtIso"))
+    if sent.is_empty() { return cells.Done { output: with_emit(judged, []) } }
+
+    // half the answer missing is no triage
+    if got.verdicts.len() < (sent.len() + 1) / 2 {
+        let first: Vec<str> = []
+        for i in 0..std.num.min(3, got.problems.len()) { first.push(got.problems[i].clone()) }
+        return cells.Done { output: with_emit(judged, []), person: .Some("the model returned ${got.verdicts.len()} usable verdicts out of ${sent.len()}: ${std.text.join(first, "; ")}") }
+    }
+    // nothing kept must not wake the worker that pays a model to write letters
+    let emit: Vec<std.json.Value> = []
+    if !keep.is_empty() { let m = cells.Obj.new(); m.text("type", "task.leads.judged"); m.set("payload", judged.done()); emit.push(m.done()) }
+    if !deferred.is_empty() { emit.push(ask_about(deferred, sent.len())) }
+    cells.Done { output: with_emit(judged, emit) }
+}
+
+/// One question about the listings over the cap. Its name is the set of their ids, so another run asks it once.
+priv fn ask_about(left: Vec<std.json.Value>, judged: u64) -> std.json.Value {
+    let ids = left.map { l => field(l, "id") }
+    let id = "untriaged-${cells.set_mark(ids)}"
+    let lines: Vec<str> = ["The collector will not bring them again, so this list is the only place they are:"]
+    for l in left { lines.push(cells.strip("- ${either(field(l, "title"), field(l, "id"))} (${field(l, "id")}) ${field(l, "url")}")) }
+    lines.push("")
+    lines.push("Neither answer restarts the triage: open the ones worth a look by hand. To stop this, raise maxListingsPerRun for this machine or scan more often.")
+    cells.question(id, "${left.len()} listing(s) did not fit this run's cap of $judged and were not judged", std.text.join(lines, "\n"), "lead-triage", ids)
+}

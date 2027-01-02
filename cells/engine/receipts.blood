@@ -1,0 +1,143 @@
+/// A receipt for everything that was done outside (cell/src/receipt.ts): what, to whom, in which words, who allowed it and
+/// which runs led here. out/receipts/<day>-<id>.json, and the same action of the same message is the same file.
+namespace cells
+
+/// What a step has done outside, in its own words: `deed("mail", "a@example.org", text("…"))`.
+pub fn deed(what: str, to: str, content: std.json.Value) -> std.json.Value {
+    let o = Obj.new()
+    o.text("what", what)
+    o.text("to", to)
+    o.set("content", content.clone())
+    o.done()
+}
+
+/// `did` of an answer: nothing said, one deed or a list of them.
+pub fn read_deeds(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if v.is_null() { return .None }
+    if v.is_array() { let o = Obj.new(); o.set("l", v.clone()); return .Some(list_in(o.done(), "l")) }
+    .Some([v.clone()])
+}
+
+priv fn cleaned(v: std.json.Value) -> std.json.Value needs { std.sys.Env } {
+    match v {
+        .Str { value } => text(hide(value))
+        .List { items } => { let all: Vec<std.json.Value> = []; for i in 0..items.len() { all.push(cleaned(items.get(i))) }; list(all) }
+        .Object { keys, values } => { let o = Obj.new(); for i in 0..keys.len() { o.set(keys.get(i), cleaned(values.get(i))) }; o.done() }
+        _ => v.clone()
+    }
+}
+
+/// The runs that led to this one, oldest first. An answer comes from another story, so from there it goes on where the
+/// question was asked.
+priv fn leading_to(ctx: Ctx, lines: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let back: Vec<std.json.Value> = []
+    let cell = ctx.cell.clone()
+    let trace = ctx.trace.clone()
+    let source: Option<str> = .Some(ctx.source.clone())
+    let cause = ctx.cause.clone()
+    let left = lines.len()
+    while cause is .Some(run) {
+        let sender: Option<std.json.Value> = .None
+        while left > 0 && sender.is_none() { left -= 1; if str_in(lines[left], "runId") == .Some(run.clone()) && str_in(lines[left], "cell") == source { sender = .Some(lines[left].clone()) } }
+        let .Some(s) = sender else { break }
+        back.push(s.clone())
+        let at = s.clone()
+        if str_in(s, "trace") != .Some(trace.clone()) {
+            let asked: Option<std.json.Value> = .None
+            while left > 0 && asked.is_none() { left -= 1; if str_in(lines[left], "cell") == .Some(cell.clone()) && str_in(lines[left], "trace") == .Some(trace.clone()) { asked = .Some(lines[left].clone()) } }
+            let .Some(a) = asked else { break }
+            back.push(a.clone())
+            at = a.clone()
+        }
+        cell = str_in(at, "cell") ?? ""
+        trace = str_in(at, "trace") ?? ""
+        source = str_in(at, "source")
+        cause = str_in(at, "cause")
+    }
+    back.reverse()
+    back
+}
+
+/// What an earlier step of this run says goes before what the message says: the step is this worker's own.
+priv fn allowed_by(ctx: Ctx, led: Vec<std.json.Value>) -> Option<std.json.Value> needs { std.sys.Env } {
+    let places: Vec<std.json.Value> = []
+    for s in ctx.state { places.push(s.value.clone()) }
+    places.push(ctx.input.clone())
+    for p in places {
+        let claim = child(p, "approved")
+        let o = Obj.new()
+        if there(claim, "by") {
+            o.text("by", shown(child(claim, "by")))
+            if there(claim, "at") { o.text("at", shown(child(claim, "at"))) }
+            for r in led {
+                if there(claim, "run") && str_in(r, "runId") == str_in(claim, "run") && strs_in(r, "emitted").contains("task.human.decided") {
+                    o.text("cell", str_in(r, "cell") ?? "")
+                    o.text("run", str_in(r, "runId") ?? "")
+                    return .Some(o.done())
+                }
+            }
+            o.text("note", "the message says so, and no run of this story confirms it")
+            return .Some(o.done())
+        }
+        if there(claim, "rule") { o.text("rule", hide(shown(child(claim, "rule")))); return .Some(o.done()) }
+    }
+    .None
+}
+
+/// Safe to call again: a receipt that is there already is named and not written anew.
+pub fn write_receipts(step: str, deeds: Vec<std.json.Value>, ctx: Ctx, spent: Spend) -> Vec<str> needs { Diary, std.sys.Fs, std.sys.Random, std.sys.Env, stem.Now } fails { sql.Error } {
+    let out: Vec<str> = []
+    if deeds.is_empty() { return out }
+    let dir = "${ctx.paths.instance}/out/receipts"
+    let led = leading_to(ctx, Diary.runs()?)
+    let approved = allowed_by(ctx, led)
+    let there_ = json_files(dir)
+    for i in 0..deeds.len() {
+        let id = sha("${ctx.cell}\n$step\n${ctx.message_key}\n$i")[0..10].clone()
+        let old: Option<str> = .None
+        for f in there_ { if old.is_none() && f.ends_with("-$id.json") { old = .Some(f.clone()) } }
+        if old is .Some(f) { out.push(f.clone()); continue }
+        let at = stem.stamp(stem.Now.ms())
+        let own = Obj.new()
+        spent.write(mut own)
+        let story: Vec<std.json.Value> = []
+        let cost = Spend { cost_usd: .Some(0.0) }
+        for r in led {
+            let l = Obj.new()
+            l.text("cell", str_in(r, "cell") ?? "")
+            l.text("run", str_in(r, "runId") ?? "")
+            l.text("type", str_in(r, "type") ?? "")
+            l.text("at", str_in(r, "ts") ?? "")
+            l.text("outcome", str_in(r, "outcome") ?? "")
+            l.set("spend", child(r, "spend"))
+            story.push(l.done())
+            cost = cost.plus(read_spend(child(r, "spend")))
+        }
+        cost = cost.plus(spent)
+        let last = Obj.new()
+        last.text("cell", ctx.cell)
+        last.text("run", ctx.run_id)
+        last.text("type", ctx.kind)
+        last.text("at", at)
+        last.text("outcome", "ok")
+        last.set("spend", own.done())
+        story.push(last.done())
+        let sum = Obj.new()
+        cost.write(mut sum)
+        let r = Obj.new()
+        r.text("id", id)
+        r.text("at", at)
+        r.text("cell", ctx.cell)
+        r.text("step", step)
+        r.text("run", ctx.run_id)
+        r.set("deed", cleaned(deeds[i]))
+        r.set("trust", ctx.trust.value())
+        if approved is .Some(a) { r.set("approved", a.clone()) }
+        r.set("story", list(story))
+        r.set("cost", sum.done())
+        let file = "$dir/${at[0..10]}-$id.json"
+        // what was done is done, also when its paper cannot be written
+        if (try save_json(file, r.done())) is .Ok(_) { out.push(file) }
+    }
+    out
+}

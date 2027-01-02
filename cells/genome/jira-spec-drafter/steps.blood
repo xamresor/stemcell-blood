@@ -1,0 +1,16 @@
+/// jira-spec-drafter: an issue becomes four documents. The model writes them, and code looks at what is on the disk.
+/// The same checks and words as genome/jira-spec-drafter/steps/verify.ts of the release.
+namespace cells.jira_spec_drafter
+
+priv const DELIVERABLES: [str; 4] = ["description.md", "plan.md", "technical-plan.md", "reasoning.md"]
+
+pub fn verify(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let key = cells.trimmed(cells.said(ctx.input, "key", ""))
+    let seen = cells.ticket_triage.look(cells.path_in(ctx.paths.cell_out, key), DELIVERABLES, 200, key, "task")?
+    if !seen.problems.is_empty() { fail cells.Trouble.Person { message: "deliverables fail deterministic checks: ${std.text.join(seen.problems, "; ")}" } }
+    let o = cells.Obj.new()
+    o.set("verified", cells.texts(seen.files.names))
+    o.set("bytes", seen.files.done())
+    o.text("key", key)
+    cells.Done { output: o.done(), evidence: seen.paths }
+}

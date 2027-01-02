@@ -1,0 +1,310 @@
+/// human-inbox: what waits for a person. Runs that got stuck close by themselves; a question closes when somebody chooses. The
+/// same files and messages as genome/human-inbox/steps/pending.mjs and draw.mjs of the release.
+namespace cells.human_inbox
+
+// ── the store ──
+
+priv struct Opened { priv store: Vec<std.json.Value>, priv lost: Option<str> }
+
+/// A store that cannot be read is put aside and not overwritten, and the page says so as long as it lies there.
+priv fn open_store(folder: str, now: i64) -> Opened needs { std.sys.Fs } fails { cells.Trouble } {
+    let path = "$folder/decisions.json"
+    let store: Vec<std.json.Value> = []
+    if cells.exists(path) {
+        let v = cells.read_json(path) ?? std.json.Value.Null
+        if v.is_array() { let o = cells.Obj.new(); o.set("all", v); store = cells.list_in(o.done(), "all") }
+        else { try { std.sys.Fs.rename(path, "$path.corrupt-$now")? } catch { e => fail cells.io_trouble(e) } }
+    }
+    let aside: Vec<str> = []
+    if (try std.sys.Fs.list(folder)) is .Ok(all) { for e in all { if e.name.starts_with("decisions.json.corrupt-") { aside.push(e.name.clone()) } } }
+    let lost: Option<str> = if aside.is_empty() { .None } else { .Some("the decision store could not be read, so decisions hanging before that are NOT shown here. The old file was kept: ${std.text.join(aside, ", ")}. Repair it into decisions.json, or delete it to drop this warning") }
+    Opened { store, lost }
+}
+
+// ── the messages ──
+
+/// It goes on with the story of whoever asked, and not with that of the press or the note that woke us.
+priv fn in_story(d: std.json.Value, kind: str, payload: std.json.Value, key: str, after_ms: Option<f64>) -> std.json.Value {
+    let o = cells.Obj.new()
+    o.text("type", kind)
+    o.set("payload", payload.clone())
+    o.text("idempotency_key", key)
+    if after_ms is .Some(ms) { o.set("after_ms", cells.real(ms)) }
+    if cells.yes_in(d, "trace") { o.set("trace", cells.child(d, "trace")) }
+    o.done()
+}
+
+priv fn ask_there(d: std.json.Value, why: str, config: std.json.Value, mut emit: Vec<std.json.Value>) needs { std.sys.Fs } fails { cells.Trouble } {
+    if !cells.yes_in(config, "askAt") { return }
+    emit.push(in_story(d, "task.comms.send_requested", question(d, why, config)?, "$why:${field(d, "id")}", .None))
+}
+
+/// Two notes to itself: ask again after a day, and the deadline.
+priv fn notes_for(d: std.json.Value, now: i64, config: std.json.Value, mut emit: Vec<std.json.Value>) {
+    let remind = (cells.counted(config, "remindHours", 24.0) ?? 0.0) * 3_600_000.0
+    let due = std.f64.max(1000.0, (due_ms(d) - now).to_f64())
+    for n in [("remind", remind), ("due", due)] {
+        if n.0 == "remind" && !(remind > 0.0 && remind < due) { continue }
+        let p = cells.Obj.new()
+        p.set("id", cells.child(d, "id"))
+        p.text("why", n.0)
+        emit.push(in_story(d, "task.human.decision_waits", p.done(), "waits:${n.0}:${field(d, "id")}", .Some(n.1)))
+    }
+}
+
+/// A wire that will never carry anything, as a question. Only the answer `forge` of a person becomes work.
+priv fn from_verdict(input: std.json.Value) -> std.json.Value {
+    if !cells.yes_in(input, "cell") || !cells.yes_in(input, "type") { return .Null }
+    let cell = field(input, "cell")
+    let broken = field(input, "type")
+    let on = cells.Obj.new()
+    on.text("option", "forge")
+    on.text("type", "task.cell.build_requested")
+    let about = cells.Obj.new()
+    about.text("kind", "wiring")
+    about.set("cell", cells.child(input, "cell"))
+    about.set("type", cells.child(input, "type"))
+    about.set("emitOn", on.done())
+    let o = cells.Obj.new()
+    o.text("id", "wiring:$cell:$broken")
+    o.text("title", "«$cell» ждёт $broken, и это никто не отправляет")
+    o.text("detail", "Композиция — это produces[] ∩ consumes[]. Пока никакая клетка не объявляет $broken, «$cell» не запустится ни разу.\n\nforge — попросить cell-smith выковать недостающего отправителя (черновик всё равно читает человек перед принятием).\nretire — провод не нужен: снять его с «$cell» руками.\nleave — так и задумано, пока подождём.")
+    o.set("options", cells.texts(["forge", "retire", "leave"]))
+    o.text("askedBy", "nurse")
+    o.set("subject", about.done())
+    o.done()
+}
+
+priv fn decided_news(d: std.json.Value, mut emit: Vec<std.json.Value>, mut notes: Vec<str>) {
+    let id = field(d, "id")
+    let p = cells.Obj.new()
+    for name in ["id", "chose", "text", "decidedBy", "decidedAt", "title", "subject"] { if name != "text" && name != "subject" || cells.there(d, name) { p.set(name, cells.child(d, name)) } }
+    emit.push(in_story(d, "task.human.decided", p.done(), "decided:$id", .None))
+    // the visa: only the named option, chosen by a person, becomes work
+    let subject = cells.child(d, "subject")
+    let on = cells.child(subject, "emitOn")
+    if cells.yes_in(on, "type") && cells.str_in(on, "option") == cells.str_in(d, "chose") {
+        let kind = field(on, "type")
+        let w = cells.Obj.of(subject)
+        w.set("decidedBy", cells.child(d, "decidedBy"))
+        w.text("decision", id)
+        emit.push(in_story(d, kind, w.done(), "$kind:$id", .None))
+        notes.push("${field(d, "decidedBy")} authorised $kind for $id")
+    }
+}
+
+/// Keeps the questions true, and says what has changed.
+pub fn pending(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let now = stem.Now.ms()
+    let config = ctx.config.clone()
+    let input = ctx.input.clone()
+    let opened = open_store(ctx.paths.cell_out, now)?
+    let store = opened.store.clone()
+    let emit: Vec<std.json.Value> = []
+    let notes: Vec<str> = []
+    if opened.lost is .Some(why) { notes.push(why.clone()) }
+
+    // a new question
+    let asked = cells.child(input, "decisionRequest")
+    if asked.is_null() && ctx.kind == "task.ops.wiring_broken" { asked = from_verdict(input) }
+    if asked.is_null() && cells.yes_in(input, "options") { asked = input.clone() }
+    if cells.is_yes(asked) {
+        match decision_from(asked, now, config) {
+            .Err(problems) => notes.push("refused a decision request: ${std.text.join(problems, "; ")}")
+            .Ok(o) => {
+                if !ctx.trace.is_empty() { o.text("trace", ctx.trace) }
+                if !ctx.message_key.is_empty() { o.text("askedIn", ctx.message_key) }
+                let d = o.done()
+                let id = field(d, "id")
+                let before = find(store, id)
+                if before.is_none() { store.push(d.clone()) }
+                let kept = match before { .Some(b) => b.clone(), .None => d.clone() }
+                // the same message again: the card was written, and the process died before the question went out
+                if before.is_none() || cells.str_in(kept, "askedIn") == .Some(ctx.message_key.clone()) { ask_there(kept, "first", config, mut emit)?; notes_for(kept, now, config, mut emit) }
+                else { notes.push("$id was already waiting — a redelivery, not a second question") }
+            }
+        }
+    }
+
+    // it went differently from what was decided
+    let fix = cells.child(input, "correct")
+    if cells.yes_in(fix, "id") {
+        match correct(store, field(fix, "id"), field(fix, "didInstead"), either_of(fix, "who", config, "defaultOwner", "unknown"), now, field(fix, "why")) {
+            .Err(why) => notes.push(why.clone())
+            .Ok(d) => { store = replaced(store, field(d, "id"), d); notes.push("${field(d, "id")}: decided ${field(d, "chose")}, actually ${field(d, "didInstead")}") }
+        }
+    }
+
+    // a person answered, on the page or with a button
+    let press: Option<(std.json.Value, str)> = if ctx.kind == "task.comms.answered" { meant(store, field(input, "code")) } else { .None }
+    let answer = cells.child(input, "decide")
+    if press is .Some(p) {
+        let o = cells.Obj.new()
+        o.set("id", cells.child(p.0, "id"))
+        o.text("chose", p.1)
+        o.set("who", cells.child(input, "who"))
+        o.set("text", cells.child(input, "text"))
+        answer = o.done()
+    }
+    if cells.yes_in(answer, "id") {
+        match decide(store, field(answer, "id"), field(answer, "chose"), either_of(answer, "who", config, "defaultOwner", "unknown"), now, ctx.message_key, field(answer, "text")) {
+            .Err(why) => {
+                notes.push(why.clone())
+                // the page shows how it stands; a chat does not, and there the older copy still has its buttons
+                if press is .Some(p) && state_of(p.0) == "decided" && cells.yes_in(config, "askAt") { emit.push(in_story(.Null, "task.comms.send_requested", already(p.0, config), "already:${ctx.message_key}", .None)) }
+            }
+            .Ok(d) => { store = replaced(store, field(d, "id"), d); decided_news(d, mut emit, mut notes) }
+        }
+    }
+
+    // always: has anything run out of time
+    for i in 0..store.len() {
+        let d = store[i].clone()
+        if state_of(d) != "open" || due_ms(d) > now { continue }
+        let o = cells.Obj.of(d)
+        o.text("state", "overdue")
+        store[i] = o.done()
+        let p = cells.Obj.new()
+        for name in ["id", "title", "owner", "dueAt", "subject"] { if cells.there(d, name) { p.set(name, cells.child(d, name)) } }
+        emit.push(in_story(d, "task.human.decision_overdue", p.done(), "overdue:${field(d, "id")}", .None))
+    }
+
+    // the note about one that still waits. After a long sleep both notes come at once, and then the deadline is the news
+    if ctx.kind == "task.human.decision_waits" && find(store, field(input, "id")) is .Some(d) {
+        let why = if cells.str_in(input, "why") == .Some("due") { "due" } else { "remind" }
+        if state_of(d) != "decided" && (state_of(d) == "overdue") == (why == "due") { ask_there(d, why, config, mut emit)? }
+    }
+
+    let path = "${ctx.paths.cell_out}/decisions.json"
+    cells.write_text("$path.tmp", cells.pretty(cells.list(store)))?
+    try { std.sys.Fs.rename("$path.tmp", path)? } catch { e => fail cells.io_trouble(e) }
+    let open: i64 = 0
+    let over: i64 = 0
+    for d in store { if state_of(d) == "open" { open += 1 }; if state_of(d) == "overdue" { over += 1 } }
+    let o = cells.Obj.new()
+    o.set("decisions", cells.list(store))
+    if !emit.is_empty() { o.set("emit", cells.list(emit)) }
+    o.whole("open", open)
+    o.whole("overdue", over)
+    if !notes.is_empty() { o.set("notes", cells.texts(notes)) }
+    o.maybe("lost", opened.lost)
+    cells.Done { output: o.done(), evidence: [path] }
+}
+
+// ── the page ──
+
+priv fn esc(v: std.json.Value, name: str) -> str { cells.esc_in(v, name) }
+
+priv fn ago(ms: i64) -> str {
+    if ms < 0 { return "just now" }
+    let n = ms.to_f64()
+    if ms < 60_000 { "${cells.round(n / 1000.0)}s" } else if ms < 3_600_000 { "${cells.round(n / 60_000.0)}m" } else if ms < 86_400_000 { "${cells.round(n / 3_600_000.0)}h" } else { "${cells.round(n / 86_400_000.0)}d" }
+}
+
+priv fn left(ms: i64) -> str {
+    let size = if ms < 0 { -ms } else { ms }
+    let n = size.to_f64()
+    let t = if size < 3_600_000 { "${cells.round(n / 60_000.0)}m" } else if size < 86_400_000 { "${cells.round(n / 3_600_000.0)}h" } else { "${cells.round(n / 86_400_000.0)}d" }
+    if ms >= 0 { "осталось $t" } else { "просрочено на $t" }
+}
+
+priv fn card(i: std.json.Value, now: i64) -> str {
+    let when = match cells.ms_of(field(i, "ts")) { .Some(at) => ago(now - at), .None => "just now" }
+    "<div class=\"card item\">\n  <div><b>${esc(i, "cell")}</b> · ${esc(i, "taskKey")} <span class=\"muted\">step ${esc(i, "step")} · $when ago</span></div>\n  <div class=\"note\">${cells.esc(cells.said(i, "note", "(причина не записана — старое событие)"))}</div>\n  <form class=\"rf\" onsubmit=\"return sendReply(this)\">\n    <input type=\"hidden\" name=\"target\" value=\"${esc(i, "cell")}\">\n    <input type=\"hidden\" name=\"taskKey\" value=\"${esc(i, "taskKey")}\">\n    <input type=\"hidden\" name=\"runId\" value=\"${esc(i, "runId")}\">\n    <input name=\"text\" required maxlength=\"500\" placeholder=\"ответ человека — решение, «сделал, перезапускай»…\">\n    <button>ответить</button>\n  </form>\n  <div class=\"muted hint\">карточка закроется сама: устрани причину, и первый ok-прогон той же задачи её уберёт</div>\n</div>"
+}
+
+/// A question has what a stuck run has not: whose job it is, and by when.
+priv fn decision_card(d: std.json.Value, now: i64) -> str {
+    let late = state_of(d) == "overdue"
+    let asked_by = if cells.yes_in(d, "askedBy") { " · спросил ${esc(d, "askedBy")}" } else { "" }
+    let detail = if cells.yes_in(d, "detail") { "<div class=\"note\">${esc(d, "detail")}</div>" } else { "" }
+    let options = std.text.join(cells.strs_in(d, "options").map { o => "<option value=\"${cells.esc(o)}\">${cells.esc(label_of(d, o))}</option>" }, "")
+    let words = if cells.yes_in(d, "wordsFor") { "<textarea name=\"text\" rows=\"4\" aria-label=\"свои слова\">${esc(d, "wordsFrom")}</textarea><div class=\"muted hint\">текст уходит, если выбрано «${cells.esc(label_of(d, field(d, "wordsFor")))}»</div>" } else { "" }
+    let instead = if cells.yes_in(d, "didInstead") { "<div class=\"note\">решено <b>${esc(d, "chose")}</b>, а сделано <b>${esc(d, "didInstead")}</b>${if cells.yes_in(d, "correctedBy") { " · записал ${esc(d, "correctedBy")}" } else { "" }}${if cells.yes_in(d, "correctionNote") { " · ${esc(d, "correctionNote")}" } else { "" }}</div>" } else { "" }
+    let hint = if late { "<div class=\"muted hint\">срок прошёл, и это НЕ согласие: молчание ничего не разрешает</div>" } else { "<div class=\"muted hint\">пока не выбрано — ничто ниже по течению не двинется</div>" }
+    "<div class=\"card decision${if late { " late" } else { "" }}\">\n  <div><span class=\"pill\">решение</span> <b>${esc(d, "title")}</b></div>\n  <div class=\"who\">хозяин: <b>${esc(d, "owner")}</b> · срок ${cells.esc(cells.cut(field(d, "dueAt"), 16).replace("T", " "))} · ${left(due_ms(d) - now)}$asked_by</div>\n  $detail\n  <form class=\"rf\" onsubmit=\"return sendDecision(this)\">\n    <input type=\"hidden\" name=\"id\" value=\"${esc(d, "id")}\">\n    <select name=\"chose\">$options</select>\n    <input name=\"who\" maxlength=\"80\" placeholder=\"кто решает\" value=\"${esc(d, "owner")}\">\n    <button>решить</button>\n    $words\n  </form>\n  $instead\n  $hint\n</div>"
+}
+
+pub fn render(view: std.json.Value, now: i64, decisions: Vec<std.json.Value>, lost: str) -> str {
+    let open = cells.list_in(view, "open")
+    let waiting = hanging(decisions)
+    let over: u64 = 0
+    for d in waiting { if state_of(d) == "overdue" { over += 1 } }
+    let out = "$HEAD<h1>🖐 human-inbox <span class=\"muted\">${open.len()} застряло · ${waiting.len()} решений${if over > 0 { " ($over просрочено)" } else { "" }}</span></h1>\n"
+    out.push("${if lost.is_empty() { "" } else { "<div class=\"card decision late\"><b>${cells.esc(lost)}</b></div>" }}\n")
+    out.push("${if waiting.is_empty() { "" } else { "<h2>решения — у каждого хозяин и срок</h2>${std.text.join(waiting.map { d => decision_card(d, now) }, "")}" }}\n")
+    out.push("<h2>застряло — никто ничего не выбирает, надо чинить</h2>\n<div class=\"muted\">каждая карточка = прогон needs_human, который никакой более поздний ok той же задачи ещё не закрыл</div>\n")
+    out.push(if open.is_empty() { "<div class=\"card muted\">пусто — организм никого не ждёт 🎉</div>" } else { std.text.join(open.map { i => card(i, now) }, "") })
+    "$out$TAIL"
+}
+
+/// Draws, and carries on what the step before it wants to send: the engine reads that from the last step only.
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let view = ctx.gave("watch")
+    let pending = ctx.gave("pending")
+    let decisions = cells.list_in(pending, "decisions")
+    let page = "${ctx.paths.cell_out}/inbox.html"
+    let json = "${ctx.paths.cell_out}/inbox.json"
+    cells.write_text(page, render(view, stem.Now.ms(), decisions, field(pending, "lost")))?
+    let waiting = hanging(decisions)
+    let all = cells.Obj.of(view)
+    all.set("decisions", cells.list(waiting))
+    cells.write_text(json, cells.pretty(all.done()))?
+    let o = cells.Obj.new()
+    o.whole("waiting", cells.list_in(view, "open").len().to_i64())
+    o.set("cells", if cells.there(view, "cells") { cells.child(view, "cells") } else { cells.list([]) })
+    o.whole("decisions", waiting.len().to_i64())
+    if cells.yes_in(pending, "lost") { o.text("lost", field(pending, "lost")) }
+    if !cells.list_in(pending, "emit").is_empty() { o.set("emit", cells.child(pending, "emit")) }
+    cells.Done { output: o.done(), evidence: [page, json] }
+}
+
+priv const HEAD: str = r##"<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>human-inbox</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--warn:#d29922}
+@media (prefers-color-scheme: light){:root{--bg:#f6f8fa;--panel:#fff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76}}
+*{box-sizing:border-box}body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;max-width:900px}
+h1{font-size:18px;margin:0 0 4px}a{color:#58a6ff;text-decoration:none}a:hover{text-decoration:underline}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;overflow-x:auto}
+.item .note{color:var(--warn);margin:6px 0}
+.item .note,.decision .note{white-space:pre-wrap}
+.rf{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.rf textarea{flex:1 0 100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--fg);padding:6px 8px;font:inherit}
+.rf input[name=text]{flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--fg);padding:6px 8px;font:inherit}
+.rf button{background:#238636;color:#fff;border:0;border-radius:6px;padding:6px 12px;font:inherit;cursor:pointer}
+.hint{margin-top:6px;font-size:12px}.muted{color:var(--muted)}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:18px 0 8px;font-weight:600}
+.decision{border-left:3px solid #58a6ff}
+.decision.late{border-left-color:#f85149}
+.pill{background:#1f6feb;color:#fff;border-radius:999px;padding:1px 8px;font-size:11px}
+.decision.late .pill{background:#f85149}
+.who{color:var(--muted);font-size:12px;margin:4px 0}
+.rf select,.rf input[name=who]{background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--fg);padding:6px 8px;font:inherit}
+</style></head><body>"##
+priv const TAIL: str = r##"
+<script>
+// One key per submission, minted here: a double-clicked button is one message on the wire.
+function sendReply(f){
+  const d = Object.fromEntries(new FormData(f));
+  const key = "reply:" + (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()));
+  f.querySelector("button").disabled = true;
+  fetch("reply", {method:"POST", headers:{"content-type":"application/json","idempotency-key":key}, body: JSON.stringify(d)})
+    .then(r => { if(!r.ok) throw new Error(r.status); location.reload(); })
+    .catch(() => { f.querySelector("button").disabled = false; alert("не ушло — смотри лог окна"); });
+  return false;
+}
+// A decision goes through the queue like everything else — /decide is an invoke route, not a private
+// door (LAYERS R1). One key per submission, so a double-clicked button is one answer. The key is not made of the choice:
+// an answer that was refused for want of words would then block the one that has them.
+function sendDecision(f){
+  const d = Object.fromEntries(new FormData(f));
+  f.querySelector("button").disabled = true;
+  fetch("decide", {method:"POST", headers:{"content-type":"application/json","idempotency-key":"decide:" + (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()))}, body: JSON.stringify({decide:d})})
+    .then(r => { if(!r.ok) throw new Error(r.status); location.reload(); })
+    .catch(() => { f.querySelector("button").disabled = false; alert("не ушло — смотри лог окна"); });
+  return false;
+}
+// the journal stream: something changed, so what is on screen is already old
+new EventSource("events").onmessage = () => { document.title = "• human-inbox"; };
+</script></body></html>"##

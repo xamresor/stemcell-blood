@@ -1,0 +1,91 @@
+/// doc-search: how the collection of documents is, what matches a question, and the text of one document. It asks `qmd`, which
+/// has its index on this machine. The same rules and words as genome/doc-search/steps/*.ts of the release; the page is in page.blood.
+namespace cells.doc_search
+
+/// What `qmd collection list` says of this collection: blocks of `NAME (qmd://…)`, `  Files: N`, `  Updated: …`
+priv fn health(collection: str, root: str) -> std.json.Value needs { std.sys.Process } fails { cells.Trouble } {
+    let o = cells.Obj.new()
+    o.text("collection", collection)
+    let (ok, out) = cells.ask_program(["qmd", "collection", "list"], root, 8000.0)
+    if !ok { o.set("exists", cells.truth(false)); return o.done() }
+    let head = cells.rx("^$collection\\s*\\(")?
+    let other = cells.rx(r"^\S")?
+    let count = cells.rx(r"Files:\s*(\d+)")?
+    let fresh = cells.rx(r"Updated:\s*(.+)$")?
+    let mine = false
+    let files: Option<f64> = .None
+    let updated: Option<str> = .None
+    for line in out.split("\n") {
+        if head.is(cells.trimmed(line)) { mine = true } else if other.is(line) && line.contains("(qmd://") { mine = false }
+        if !mine { continue }
+        if count.at(line) is .Some(h) { files = try std.num.parse_f64(h.groups[1]) }
+        if fresh.at(line) is .Some(h) { updated = .Some(cells.trimmed(h.groups[1])) }
+    }
+    o.set("exists", cells.truth(files.is_some() || cells.rx("(^|\\n)$collection\\s*\\(")?.is(out)))
+    if files is .Some(n) { o.set("files", cells.real(n)) }
+    o.maybe("updated", updated)
+    o.done()
+}
+
+/// The list of hits: the answer itself, or its `results`, or its `hits`. None when it is no JSON.
+priv fn hits_in(raw: str) -> Option<Vec<std.json.Value>> {
+    let .Ok(v) = try std.json.Value.parse(raw) else { return .None }
+    if v.is_null() { return .None }
+    let o = cells.Obj.new()
+    o.set("all", cells.normal(v))
+    let all = o.done()
+    if cells.child(all, "all") is .List { .. } { return .Some(cells.list_in(all, "all")) }
+    let inner = cells.child(all, "all")
+    .Some(cells.list_in(inner, if cells.child(inner, "results").is_null() { "hits" } else { "results" }))
+}
+
+pub fn ask(ctx: cells.Ctx) -> cells.Done needs { std.sys.Process } fails { cells.Trouble } {
+    let query = cells.child(ctx.input, "query")
+    let root = cells.said(ctx.config, "kbRoot", "")
+    let collection = cells.said(ctx.config, "collection", "kb")
+    let q = cells.trimmed(cells.said(query, "q", cells.said(ctx.input, "q", "")))
+    let smart = cells.said(query, "mode", "fast") == "smart"
+    let file = cells.trimmed(cells.said(query, "file", cells.said(ctx.input, "file", "")))
+    let o = cells.Obj.new()
+    o.set("state", health(collection, root)?)
+    o.text("q", q)
+    o.text("mode", if smart { "smart" } else { "fast" })
+    let hits: Vec<std.json.Value> = []
+    let wrong: Option<str> = .None
+    if !q.is_empty() {
+        let (ok, out) = cells.ask_program(["qmd", if smart { "query" } else { "search" }, q, "-c", collection, "--format", "json", "-n", cells.said(ctx.config, "maxResults", "10")], root, cells.setting(ctx.config, "searchTimeoutMs", 60000.0))
+        // an answer that nobody can read is neither a crash nor an empty result: the page has to be able to show it
+        wrong = .Some(cells.cut(out, 500))
+        if ok && hits_in(out) is .Some(found) { hits = found; wrong = .None }
+    }
+    o.set("hits", cells.list(hits))
+    o.text("file", file)
+    let doc = ""
+    if !file.is_empty() {
+        let (ok, out) = cells.ask_program(["qmd", "get", file.clone()], root, cells.setting(ctx.config, "getTimeoutMs", 10000.0))
+        doc = if ok { out } else { "(не удалось прочитать $file)" }
+    }
+    o.text("doc", doc)
+    o.maybe("searchError", wrong)
+    cells.Done { output: o.done() }
+}
+
+/// All three files every time, also when they are empty: what was left by the last one would answer this one.
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let a = ctx.gave("ask")
+    let state = cells.child(a, "state")
+    let page = "${ctx.paths.cell_out}/docs.html"
+    let results = "${ctx.paths.cell_out}/search.json"
+    let doc = "${ctx.paths.cell_out}/doc.txt"
+    cells.write_text(page, "$HEAD${cells.said(ctx.config, "dashboardUrl", "/cell/dashboard/")}\">← organism</a><a href=\"${cells.said(ctx.config, "codeGraphUrl", "/cell/code-graph/")}$MIDDLE${cells.embedded(state)?}$TAIL")?
+    let r = cells.Obj.new()
+    for name in ["q", "mode", "hits"] { r.set(name, cells.child(a, name)) }
+    if cells.truthy(a, "searchError") { r.set("error", cells.child(a, "searchError")) }
+    cells.write_text(results, cells.pretty(r.done()))?
+    cells.write_text(doc, cells.word(a, "doc"))?
+    let o = cells.Obj.new()
+    o.whole("hits", cells.list_in(a, "hits").len().to_i64())
+    o.set("q", cells.child(a, "q"))
+    o.set("files", cells.child(state, "files"))
+    cells.Done { output: o.done(), evidence: [page, results, doc] }
+}

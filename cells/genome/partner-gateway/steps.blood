@@ -1,0 +1,339 @@
+/// partner-gateway: a parcel goes to a partner's machine, or something has come from there. The same files, letters and words as
+/// genome/partner-gateway/steps/bridge.ts of the release. A parcel is written down before it leaves, and its name is made of the
+/// message that asked for it: the second time the same bytes go, and the other side counts them once.
+namespace cells.partner_gateway
+
+const MINUTE: i64 = 60_000
+const HOUR: i64 = 3_600_000
+/// Older than this, the owner looks at it: somebody may be sending again what he once caught.
+const OLD_MS: i64 = 30 * 86_400_000
+
+struct Partner { name: str, firm: str, key: str, mail: Option<str>, url: Option<str>, takes: Vec<str> }
+
+priv fn is_one_mail(s: str) -> bool { let parts: Vec<str> = []; for p in s.split("@") { parts.push(p.clone()) }; parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() && !cells.has_space(s) }
+
+/// This machine, or one in the same house. Anywhere else the words would travel for everybody to read.
+priv fn in_the_house(host: str) -> bool { cells.is_near(host) && !host.starts_with("100.") && (!host.contains(":") || host.contains("::1")) }
+
+fn read_book(raw: std.json.Value) -> Vec<Partner> fails { ForPerson } {
+    let book: Vec<Partner> = []
+    if raw.is_null() { return book }
+    let .Object { keys, values } = raw else { fail no("partners must be a table: name → {key, mail or url, takes}") }
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        let p = values.get(i).clone()
+        let at = "partners.$name: "
+        let .Object { keys: fields, .. } = p else { fail no("${at}must be a table") }
+        for j in 0..fields.len() { let f = fields.get(j).clone(); if f != "key" && f != "firm" && f != "mail" && f != "url" && f != "takes" { fail no("${at}does not know \"$f\"") } }
+        let key = cells.str_in(p, "key") ?? ""
+        if !is_key(key) { fail no("${at}key is the public key of their machine, 43 characters: stem-cell partner add takes it from their card") }
+        for x in book { if x.key == key { fail no("${at}has the same key as ${x.name}") } }
+        let mail = cells.str_in(p, "mail")
+        if cells.there(p, "mail") && !is_one_mail(mail ?? "") { fail no("${at}mail is one address") }
+        let url = cells.str_in(p, "url")
+        if cells.there(p, "url") {
+            let ok = cells.read_address(url ?? "") is .Some(a) && (a.scheme == "http" || a.scheme == "https")
+            if !ok { fail no("${at}url is the web address of their door") }
+            if (url ?? "").starts_with("http:") && cells.read_address(url ?? "") is .Some(a) && !in_the_house(a.host) { fail no("${at}over http everybody on the way could read it. Use https") }
+        }
+        if mail.is_none() && url.is_none() { fail no("${at}needs a mail address or the url of their door, or nothing can go there") }
+        let takes: Vec<str> = []
+        if cells.there(p, "takes") {
+            let wrong = !(cells.child(p, "takes") is .List { .. })
+            for t in cells.list_in(p, "takes") { if t is .Str { value } && is_kind(value) { takes.push(value.clone()) } else { wrong = true } }
+            if wrong { fail no("${at}takes is a list of kinds, for example [\"order\"]") }
+        }
+        book.push(Partner { firm: cells.str_in(p, "firm") ?? name.clone(), name, key, mail, url, takes })
+    }
+    book
+}
+
+// ── the shelf ──
+
+priv fn shelf_file(ctx: cells.Ctx, id: str) -> str { "${ctx.paths.cell_out}/parcels/$id.json" }
+
+priv fn kept_at(ctx: cells.Ctx, id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { cells.Trouble } {
+    if is_id(id) && cells.exists(shelf_file(ctx, id)) { .Some(cells.read_json(shelf_file(ctx, id))?) } else { .None }
+}
+
+priv fn str_of(v: std.json.Value, name: str) -> str { (cells.str_in(v, name) ?? "").trim().clone() }
+
+/// The first eight signs are enough for a person to name it.
+priv fn short(id: str) -> str { cells.cut(id, 8) }
+
+priv fn quiet(note: str) -> cells.Done { let o = cells.Obj.new(); o.set("emit", cells.list([])); o.text("note", note); cells.Done { output: o.done() } }
+
+priv fn output(emit: Vec<std.json.Value>) -> cells.Obj { let o = cells.Obj.new(); o.set("emit", cells.list(emit)); o }
+
+priv fn emission(kind: str, payload: std.json.Value, key: str, after: Option<i64>, trace: str) -> std.json.Value {
+    let o = cells.Obj.of(cells.letter(kind, payload, key))
+    if after is .Some(ms) { o.whole("after_ms", ms) }
+    if !trace.is_empty() { o.text("trace", trace) }
+    o.done()
+}
+
+struct Desk { ctx: cells.Ctx, book: Vec<Partner>, secret: str, own: str, now: i64, at: str, key: str, hours: f64, ru: bool }
+
+priv fn Desk.partner(d: Desk, name: str) -> Partner fails { ForPerson } {
+    for p in d.book { if p.name == name { return p.clone() } }
+    let names = d.book.map { p => p.name.clone() }
+    fail no("\"$name\" is no partner of this machine, so nothing went there. It has ${if names.is_empty() { "none yet" } else { std.text.join(names, ", ") }}: stem-cell partner add ${if name.is_empty() { "<name>" } else { name.clone() }} <their card>")
+}
+
+priv fn nobody(id: str, kept: std.json.Value, why: str) -> ForPerson {
+    no("the ${str_of(kept, "kind")} ${short(id)} to ${str_of(kept, "partner")}: $why. It is kept, and goes once more with: stem-cell partner again ${short(id)}")
+}
+
+// ── out ──
+
+priv fn Desk.send(d: Desk) -> cells.Done needs { std.sys.Fs, std.sys.Random, cells.Keys, cells.Web } fails { ForPerson, cells.Trouble } {
+    let input = d.ctx.input.clone()
+    let p = d.partner(str_of(input, "partner"))?
+    let id = name_for("parcel:${d.key}")
+    let kind = str_of(input, "kind")
+    let kept = match kept_at(d.ctx, id)? { .Some(k) => k, .None => {
+        let answers: Option<str> = if cells.there(input, "answers") { .Some(str_of(input, "answers")) } else { .None }
+        let parcel = pack(id, p.key, d.at, kind, cells.child(input, "body"), answers, d.secret)?
+        let o = cells.Obj.new()
+        o.text("way", "out")
+        o.text("partner", p.name)
+        o.text("kind", kind)
+        o.text("at", d.at)
+        o.text("parcel", parcel)
+        let l = cells.Obj.new()
+        l.text("subject", str_of(input, "subject"))
+        let words = str_of(input, "text")
+        if words.is_empty() { let t = cells.Obj.new(); t.set(kind, cells.child(input, "body")); words = cells.in_words(t.done()) }
+        l.text("text", words)
+        o.set("letter", l.done())
+        if cells.there(input, "approved") { o.set("approved", cells.child(input, "approved")) }
+        if !d.ctx.trace.is_empty() { o.text("trace", d.ctx.trace) }
+        let k = o.done()
+        cells.save_json(shelf_file(d.ctx, id), k)?
+        k
+    } }
+    d.take(id, kept, p, d.now, 0, "")?
+}
+
+/// By hand, after whatever stood in the way has been repaired. The same parcel: if it did arrive, it counts once.
+priv fn Desk.again(d: Desk, id: str) -> cells.Done needs { std.sys.Fs, std.sys.Random, cells.Keys, cells.Web } fails { ForPerson, cells.Trouble } {
+    let kept = kept_at(d.ctx, id)? ?? std.json.Value.Null
+    if str_of(kept, "way") != "out" { fail no("this machine has sent no parcel $id") }
+    let p = d.partner(str_of(kept, "partner"))?
+    d.take(id, kept, p, d.now, 0, d.key)?
+}
+
+priv fn Desk.due(d: Desk) -> cells.Done needs { std.sys.Fs, std.sys.Random, cells.Keys, cells.Web } fails { ForPerson, cells.Trouble } {
+    let id = str_of(d.ctx.input, "id")
+    let since = str_of(d.ctx.input, "since")
+    let .Some(kept) = kept_at(d.ctx, id)? else { return quiet("it has been signed for") }
+    if cells.there(kept, "receipt") { return quiet("it has been signed for") }
+    let p = d.partner(str_of(kept, "partner"))?
+    if p.url.is_some() { return d.take(id, kept, p, cells.ms_of(since) ?? d.now, (cells.num_in(d.ctx.input, "tries") ?? 0.0).to_i64(), "")? }
+    fail nobody(id, kept, "sent by mail on ${cells.cut(since, 10)}, and in ${cells.js_number(d.hours)} hours their machine has not signed for it")
+}
+
+priv fn Desk.take(d: Desk, id: str, kept: std.json.Value, p: Partner, since: i64, tries: i64, once: str) -> cells.Done
+    needs { std.sys.Fs, std.sys.Random, cells.Keys, cells.Web } fails { ForPerson, cells.Trouble }
+{
+    if cells.there(kept, "receipt") { return quiet("it has been signed for") }
+    let .Some(url) = p.url else { return cells.Done { output: output(d.by_mail(id, kept, p, once)).done() } }
+    let parcel = str_of(kept, "parcel")
+    let hours = cells.js_number(d.hours)
+    let why = match carry(url, id, parcel) {
+        .Receipt { text } => {
+            let receipt = unpack(text)?
+            if receipt.from != p.key || receipt.to != d.own || !is_receipt_for(receipt, parcel)? { fail nobody(id, kept, "what answers at $url is not the machine of ${p.name}: the receipt is signed with another key or is for something else") }
+            let o = cells.Obj.of(kept)
+            o.text("receipt", text)
+            cells.save_json(shelf_file(d.ctx, id), o.done())?
+            let out = output([])
+            out.text("signed", id)
+            return cells.Done { output: out.done(), did: .Some([cells.deed("${str_of(kept, "kind")} to a partner's machine", "${p.name} ($url)", unpack(parcel)?.body)]) }
+        }
+        .Refused { why } => fail nobody(id, kept, "their machine did not take it, and said \"$why\"")
+        .Later { why } => why.clone()
+    }
+    if (d.now - since).to_f64() >= d.hours * HOUR.to_f64() { fail nobody(id, kept, "nobody has answered at $url for $hours hours ($why)") }
+    // in a minute, in four, in a quarter of an hour, and then once an hour
+    let wait = MINUTE
+    for _ in 0..std.num.min(tries, 4) { wait *= 4 }
+    wait = std.num.min(wait, HOUR)
+    let start = stem.stamp(since)
+    let b = cells.Obj.new()
+    b.text("id", id)
+    b.text("since", start)
+    b.whole("tries", tries + 1)
+    if cells.there(kept, "approved") { b.set("approved", cells.child(kept, "approved")) }
+    let out = output([emission("task.partner.receipt_due", b.done(), "due:$id:$start:${tries + 1}", .Some(wait), "")])
+    out.text("note", "nobody was there ($why), so it goes again in ${wait / MINUTE} min")
+    cells.Done { output: out.done() }
+}
+
+/// A letter that a person can read, with the parcel beside it for the machine.
+priv fn Desk.by_mail(d: Desk, id: str, kept: std.json.Value, p: Partner, once: str) -> Vec<std.json.Value> {
+    let key = "parcel:$id${if once.is_empty() { "" } else { ":$once" }}"
+    let l = cells.child(kept, "letter")
+    let kind = str_of(kept, "kind")
+    let subject = cells.str_in(l, "subject") ?? ""
+    if subject.is_empty() { subject = "$kind ${short(id)}" }
+    let b = cells.Obj.new()
+    b.text("id", id)
+    b.text("since", d.at)
+    b.whole("tries", 0)
+    [d.mail(p, subject, cells.str_in(l, "text") ?? "", "$kind-${short(id)}.jose", str_of(kept, "parcel"), cells.child(kept, "approved"), key),
+        emission("task.partner.receipt_due", b.done(), "due:$key", .Some((d.hours * HOUR.to_f64()).to_i64()), "")]
+}
+
+priv fn Desk.mail(d: Desk, p: Partner, subject: str, words: str, file: str, parcel: str, approved: std.json.Value, key: str) -> std.json.Value {
+    let me = str_of(cells.child(d.ctx.config, "me"), "name")
+    let a = cells.Obj.new()
+    a.text("name", file)
+    a.text("type", MEDIA_TYPE)
+    a.text("text", parcel)
+    let o = cells.Obj.new()
+    if p.mail is .Some(to) { o.text("to", to) }
+    o.text("subject", subject)
+    o.text("text", "$words\n\n--\nThe attachment is for the Stem Cell of ${p.firm}. It says the same, signed by the machine of ${if me.is_empty() { "the sender" } else { me }} (${fingerprint_of(d.own)}).")
+    o.set("attachments", cells.list([a.done()]))
+    if !approved.is_null() { o.set("approved", approved.clone()) }
+    emission("task.comms.mail_send_requested", o.done(), key, .None, "")
+}
+
+// ── in ──
+
+priv fn Desk.mail_came(d: Desk) -> cells.Done needs { std.sys.Fs, std.sys.Random, cells.Keys } fails { ForPerson, cells.Trouble } {
+    let parcels = cells.list_in(d.ctx.input, "attachments").filter { a => cells.str_in(a, "type") == .Some(MEDIA_TYPE) }
+    if parcels.is_empty() { return quiet("a mail for somebody else") }
+    let id = str_of(d.ctx.input, "message_id")
+    if parcels.len() > 1 { fail no("a mail from ${str_of(d.ctx.input, "from_email")} has ${parcels.len()} parcels in it, and a machine sends one with each: $id") }
+    d.came(str_of(parcels[0], "text"), "", .Some(id))?
+}
+
+priv fn Desk.came(d: Desk, text: str, receipt: str, mail: Option<str>) -> cells.Done needs { std.sys.Fs, std.sys.Random, cells.Keys } fails { ForPerson, cells.Trouble } {
+    let parcel = unpack(text)?
+    let kind = parcel.kind
+    let who: Option<Partner> = .None
+    for x in d.book { if x.key == parcel.from { who = .Some(x.clone()) } }
+    let .Some(p) = who else { fail no("a parcel \"$kind\" came, signed with a key that is not in the book (${fingerprint_of(parcel.from)}). Nothing was done with it. If you know them, ask for their card: stem-cell partner add <name> <card>") }
+    if kind == CARD { fail no("${p.name} sent a new card, so perhaps their address has changed. To take it: stem-cell partner add ${p.name} <the attached file>") }
+    if parcel.to != d.own { fail no("a parcel \"$kind\" from ${p.name} came here and is meant for another machine. Nothing was done with it") }
+    if kind != RECEIPT { return d.took(p, parcel, text, receipt, mail)? }
+    let id = parcel.answers ?? ""
+    let kept = kept_at(d.ctx, id)? ?? std.json.Value.Null
+    if str_of(kept, "way") != "out" || str_of(kept, "partner") != p.name || !is_receipt_for(parcel, str_of(kept, "parcel"))? { return quiet("a receipt for something that has not left from here") }
+    if !cells.there(kept, "receipt") { let o = cells.Obj.of(kept); o.text("receipt", text); cells.save_json(shelf_file(d.ctx, id), o.done())? }
+    let out = output([])
+    out.text("signed", id)
+    cells.Done { output: out.done() }
+}
+
+priv fn Desk.took(d: Desk, p: Partner, parcel: Parcel, text: str, receipt: str, mail: Option<str>) -> cells.Done needs { std.sys.Fs, std.sys.Random, cells.Keys } fails { ForPerson, cells.Trouble } {
+    let id = parcel.id
+    let kind = parcel.kind
+    let had = kept_at(d.ctx, id)?
+    if had is .Some(h) && cells.str_in(h, "parcel") != .Some(text.clone()) { fail no("${p.name} has sent two different parcels under one name (${short(id)}). The first one counts, and nothing was done with the second") }
+    let doubts: Vec<str> = []
+    if !p.takes.contains(kind) {
+        doubts.push(if d.ru { "Такое от ${p.name} сначала показывают вам. Чтобы дальше проходило само: stem-cell partner takes ${p.name} $kind" } else { "Such things from ${p.name} are shown to you first. To let them through from now on: stem-cell partner takes ${p.name} $kind" })
+    }
+    if d.now - (cells.ms_of(parcel.at) ?? d.now) > OLD_MS { let day = parcel.at[0..10].clone(); doubts.push(if d.ru { "Написано $day, могло устареть." } else { "It was written on $day, so it may be out of date." }) }
+    let kept = match had { .Some(h) => h.clone(), .None => {
+        let o = cells.Obj.new()
+        o.text("way", "in")
+        o.text("partner", p.name)
+        o.text("kind", kind)
+        o.text("at", parcel.at)
+        o.text("parcel", text)
+        o.text("receipt", if receipt.is_empty() { receipt_for(text, d.at, d.secret)? } else { receipt.clone() })
+        if !d.ctx.trace.is_empty() { o.text("trace", d.ctx.trace) }
+        o.text("state", if kind == HELLO { "left" } else if doubts.is_empty() { "given" } else { "asked" })
+        o.text("by", d.key)
+        let k = o.done()
+        cells.save_json(shelf_file(d.ctx, id), k)?
+        k
+    } }
+    let emit: Vec<std.json.Value> = []
+    if mail is .Some(m) && p.mail.is_some() {
+        let a = cells.Obj.new()
+        a.text("rule", "${p.name}: what comes from a partner is signed for")
+        emit.push(d.mail(p, "Received: $kind ${short(id)}", "We have received your $kind ${short(id)}.", "receipt-${short(id)}.jose", str_of(kept, "receipt"), a.done(), "receipt:$id:$m"))
+    }
+    // Come before with another message: it is signed for again, and that is all.
+    if str_of(kept, "by") == d.key && str_of(kept, "state") == "given" { emit.push(d.give(id, kept)?) }
+    if str_of(kept, "by") == d.key && str_of(kept, "state") == "asked" { emit.push(d.ask(p, parcel, doubts)) }
+    cells.Done { output: output(emit).done(), trust: .Some(cells.low("partner:${p.name}")) }
+}
+
+/// To whoever takes such things here. An answer goes on with the story in which was asked.
+priv fn Desk.give(d: Desk, id: str, kept: std.json.Value) -> std.json.Value needs { std.sys.Fs, cells.Keys } fails { ForPerson, cells.Trouble } {
+    let p = unpack(str_of(kept, "parcel"))?
+    let asked = kept_at(d.ctx, p.answers ?? "")? ?? std.json.Value.Null
+    let known = !asked.is_null() && str_of(asked, "partner") == str_of(kept, "partner")
+    let o = cells.Obj.new()
+    o.text("partner", str_of(kept, "partner"))
+    o.text("kind", p.kind)
+    o.set(p.kind, p.body.clone())
+    o.text("id", id)
+    o.text("at", p.at)
+    if known { o.text("answers", p.answers ?? "") }
+    emission("task.partner.came", o.done(), "parcel:$id", .None, if known { str_of(asked, "trace") } else { "" })
+}
+
+priv fn Desk.ask(d: Desk, p: Partner, parcel: Parcel, doubts: Vec<str>) -> std.json.Value {
+    let detail: Vec<str> = [cells.in_words(parcel.body), ""]
+    for x in doubts { detail.push(x.clone()) }
+    let o = cells.Obj.new()
+    o.text("id", "parcel:${parcel.id}")
+    o.text("title", if d.ru { "От ${p.name} пришло «${parcel.kind}». Отдать работникам?" } else { "${p.name} sent \"${parcel.kind}\". May the workers take it?" })
+    o.text("detail", std.text.join(detail, "\n"))
+    o.set("options", cells.texts(["give".clone(), "leave".clone()]))
+    let l = cells.Obj.new()
+    l.text("give", if d.ru { "отдать работникам" } else { "give it to the workers" })
+    l.text("leave", if d.ru { "оставить" } else { "leave it" })
+    o.set("labels", l.done())
+    o.text("askedBy", "partner-gateway")
+    let s = cells.Obj.new()
+    s.text("kind", "parcel")
+    s.text("parcel", parcel.id)
+    o.set("subject", s.done())
+    emission("task.human.decision_requested", o.done(), "ask:${parcel.id}", .None, "")
+}
+
+priv fn Desk.decided(d: Desk) -> cells.Done needs { std.sys.Fs, std.sys.Random, cells.Keys } fails { ForPerson, cells.Trouble } {
+    let subject = cells.child(d.ctx.input, "subject")
+    if cells.str_in(subject, "kind") != .Some("parcel") { return quiet("a decision about something else") }
+    let id = str_of(subject, "parcel")
+    let .Some(kept) = kept_at(d.ctx, id)? else { return quiet("there is no such parcel waiting") }
+    if str_of(kept, "state") != "asked" && str_of(kept, "by") != d.key { return quiet("there is no such parcel waiting") }
+    let give = cells.str_in(d.ctx.input, "chose") == .Some("give")
+    let o = cells.Obj.of(kept)
+    o.text("state", if give { "given" } else { "left" })
+    o.text("by", d.key)
+    let now = o.done()
+    cells.save_json(shelf_file(d.ctx, id), now)?
+    let emit: Vec<std.json.Value> = []
+    if give { emit.push(d.give(id, now)?) }
+    cells.Done { output: output(emit).done(), trust: .Some(cells.low("partner:${str_of(kept, "partner")}")) }
+}
+
+priv fn work(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random, std.sys.Env, stem.Now, cells.Keys, cells.Web } fails { ForPerson, cells.Trouble } {
+    let now = stem.Now.ms()
+    let book = read_book(cells.child(ctx.config, "partners"))?
+    let secret = std.sys.Env.var("STEM_CELL_KEY") ?? ""
+    if secret.is_empty() { fail no("this machine has no key yet, so nobody could know it: stem-cell partner card") }
+    let own = public_key_of(secret)?
+    let d = Desk { ctx: ctx.clone(), book, secret, own, now, at: stem.stamp(now), key: if ctx.message_key.is_empty() { ctx.run_id.clone() } else { ctx.message_key.clone() }, hours: cells.num_in(ctx.config, "confirmHours") ?? 24.0, ru: cells.str_in(ctx.config, "language") == .Some("ru") }
+    match ctx.kind {
+        "task.partner.send_requested" => if cells.there(ctx.input, "again") { d.again(str_of(ctx.input, "again"))? } else { d.send()? }
+        "task.partner.receipt_due" => d.due()?
+        "task.partner.parcel_came" => d.came(str_of(ctx.input, "parcel"), str_of(ctx.input, "receipt"), .None)?
+        "task.comms.mail_feed" => d.mail_came()?
+        "task.human.decided" => d.decided()?
+        k => fail no("this gateway does not know what to do with $k")
+    }
+}
+
+pub fn bridge(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random, std.sys.Env, stem.Now, cells.Keys, cells.Web } fails { cells.Trouble } {
+    try { work(ctx)? } catch { ForPerson { why } => cells.ask_person(why), _ => ? }
+}

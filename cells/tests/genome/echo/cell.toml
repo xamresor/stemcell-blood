@@ -1,0 +1,25 @@
+# A worker for the tests only: its step answers with what the message tells it to answer. Both engines run the same program.
+name = "echo"
+domain = "test"
+workflow = "test-chain"
+cell_contract_version = 1
+consumes = ["task.test.said"]
+produces = ["task.test.heard", "task.test.said"]
+max_runs_per_hour = 25
+needs = ["delivery", "journal", "clock"]
+effects = []
+
+[[codes]]
+code = "P1-known"
+
+[[steps]]
+name = "first"
+executor = "code"
+worker = "python3 steps/answer.py first"
+
+[[steps]]
+name = "second"
+executor = "code"
+worker = "python3 steps/answer.py second"
+when = "input.second > 1"
+record = "output"

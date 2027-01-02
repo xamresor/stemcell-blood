@@ -1,0 +1,60 @@
+/// What the courier says to the owner itself, in the owner's language (`language` in config/organism.json).
+namespace cells.courier
+
+struct Words { ru: bool }
+
+fn Words.say(w: Words, what: str) -> str {
+    match what { "send" => if w.ru { "отправить" } else { "send" }, "correct" => if w.ru { "исправить" } else { "correct" }, "no" => if w.ru { "нет" } else { "no" }, _ => if w.ru { "стоп" } else { "stop" } }
+}
+
+fn Words.ask(w: Words, to: str) -> str { if w.ru { "Отправить это? Кому: $to" } else { "Send this? To: $to" } }
+
+fn Words.late(w: Words, to: str, when_: str) -> str {
+    if w.ru { "Это должно было уйти $when_, но машина была выключена. Отправить сейчас? Кому: $to" } else { "This was to go at $when_, and the machine was off then. Send it now? To: $to" }
+}
+
+fn Words.from(w: Words, who: str) -> str { if w.ru { "Кто написал: $who" } else { "Written by: $who" } }
+
+fn Words.subject(w: Words, what: str) -> str { if w.ru { "Тема: $what" } else { "Subject: $what" } }
+
+fn Words.poisoned(w: Words) -> str {
+    if w.ru { "Осторожно: в том, из чего это сделано, похоже, спрятаны чужие команды." } else { "Careful: what this was made from looks like an attempt to give orders." }
+}
+
+fn Words.goes(w: Words, to: str, when_: str) -> str { if w.ru { "Уйдёт в $when_. Кому: $to" } else { "Goes at $when_. To: $to" } }
+
+fn Words.stopped(w: Words, to: str) -> str { if w.ru { "Остановлено, ничего не ушло. Кому было: $to" } else { "Stopped, nothing has left. It was for: $to" } }
+
+fn Words.gone(w: Words, to: str) -> str { if w.ru { "Уже поздно, письмо ушло. Кому: $to" } else { "Too late, it has left. To: $to" } }
+
+fn Words.answer_on(w: Words, page: str, options: str) -> str {
+    if w.ru { "Ответить ($options) можно ${if page.is_empty() { "в консоли, там, где ждут решения человека" } else { "здесь: $page" }}" }
+    else { "Answer ($options) ${if page.is_empty() { "on the console, among what waits for a person" } else { "here: $page" }}" }
+}
+
+/// The reasons are the codes of the trust label; a code that has no words here stands as it is.
+fn Words.unchecked(w: Words, reasons: Vec<str>) -> str {
+    let all: Vec<str> = []
+    for r in reasons {
+        let at: Option<u64> = try r.find(":")
+        let about = match at { .Some(i) => r[i + 1..r.len()].clone(), .None => "" }
+        all.push(w.reason(r[0..at ?? r.len()], about, r))
+    }
+    let list = if all.is_empty() { "" } else { ": ${std.text.join(all, "; ")}" }
+    if w.ru { "Содержание никто не проверял$list." } else { "Nobody has checked its content$list." }
+}
+
+priv fn Words.reason(w: Words, code: str, about: str, whole: str) -> str {
+    let first = about.split("/")[0].clone()
+    match code {
+        "unlabelled" => if w.ru { "в задании не сказано, откуда оно" } else { "the task behind it does not say where it comes from" }
+        "malformed-label" => if w.ru { "пометку о том, откуда оно, не прочесть" } else { "the note on where it comes from cannot be read" }
+        "not-carried" => if w.ru { "$about не говорит, можно ли на это положиться" } else { "$about does not say whether it can be relied on" }
+        "model-read-outside" => if w.ru { "модель писала это, прочитав чужой текст" } else { "a model wrote it after reading text from outside" }
+        "read-other-runs" => if w.ru { "это сделано из того, что осталось от прошлых прогонов" } else { "it was made from what earlier runs had left" }
+        "tool" => if w.ru { "здесь ответ службы $first" } else { "it holds an answer of $first" }
+        "partner" => if w.ru { "это пришло от $about" } else { "it comes from $about" }
+        "code-from" => if w.ru { "код, который это сделал, пришёл от $about" } else { "the code that made it comes from $about" }
+        _ => whole.clone()
+    }
+}

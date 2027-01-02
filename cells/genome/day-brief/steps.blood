@@ -1,0 +1,36 @@
+/// day-brief: a model writes the brief of the morning, and code looks whether the file is there and true.
+/// The same checks and words as genome/day-brief/steps/deliver.mjs of the release.
+namespace cells.day_brief
+
+/// Every way in which the brief says something that was not collected.
+pub fn inspect(text: str, collected: std.json.Value) -> Vec<str> fails { cells.Trouble } {
+    let problems: Vec<str> = []
+    if cells.js_len(cells.trimmed(text)) < 80 { problems.push("the brief is too short to be a brief") }
+    if cells.rx(r"\{\{[^}]+\}\}")?.is(text) { problems.push("an unfilled template placeholder survived into the file") }
+    if cells.num_in(cells.must(collected, "counts", "meetings")?, "meetings") == .Some(0.0) && cells.rx(r"\b([1-9]\d*)\s+(meeting|meetings|встреч)", "i")?.is(text) {
+        problems.push("the brief claims meetings the calendar did not return")
+    }
+    let missed = match cells.must(collected, "notCovered", "length")? { .List { items } => items.len() > 0, .Str { value } => !value.is_empty(), _ => false }
+    if missed && !cells.rx(r"not (in this brief|covered)|could not|unavailable", "i")?.is(text) { problems.push("something was unreadable and the brief does not say so") }
+    problems
+}
+
+pub fn deliver(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let file = cells.path_in(ctx.paths.cell_out, "briefs/${cells.word(ctx.input, "date")}.md")
+    let o = cells.Obj.new()
+    o.text("file", file)
+    let .Some(size) = cells.size_of(file) else {
+        o.set("written", cells.truth(false))
+        return cells.Done { output: o.done(), person: .Some("the brief was never written: $file") }
+    }
+    let problems = inspect(cells.read_loose(file)?, ctx.input)?
+    if !problems.is_empty() {
+        o.set("problems", cells.texts(problems))
+        return cells.Done { output: o.done(), person: .Some("the brief is not trustworthy: ${std.text.join(problems, "; ")}") }
+    }
+    let counts = cells.child(ctx.input, "counts")
+    o.whole("bytes", size.to_i64())
+    for name in ["meetings", "mail"] { if cells.there(counts, name) { o.set(name, cells.child(counts, name)) } }
+    if cells.there(ctx.input, "date") { o.set("date", cells.child(ctx.input, "date")) }
+    cells.Done { output: o.done(), evidence: [file] }
+}

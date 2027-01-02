@@ -1,0 +1,69 @@
+/// What a step took, in the words and the order of cell/src/spend.ts. An unknown price is not zero: it is counted apart.
+namespace cells
+
+@derive(Copy)
+pub struct Tokens { pub input: i64, pub cached: i64, pub output: i64, pub summed: bool = false }
+
+@derive(Copy)
+pub struct Spend {
+    pub cost_usd: Option<f64> = .None,
+    /// taken from the budget for a call whose price nobody knows
+    pub counted_usd: f64 = 0.0,
+    pub tokens: Option<Tokens> = .None,
+    /// no dollars to show, and not free either
+    pub on_plan: bool = false,
+}
+
+pub fn Spend.plus(a: Spend, b: Spend) -> Spend {
+    let cost: Option<f64> = if a.cost_usd.is_some() || b.cost_usd.is_some() { .Some((a.cost_usd ?? 0.0) + (b.cost_usd ?? 0.0)) } else { .None }
+    let tokens: Option<Tokens> = match (a.tokens, b.tokens) {
+        (.Some(x), .Some(y)) => .Some(Tokens { input: x.input + y.input, cached: x.cached + y.cached, output: x.output + y.output, summed: true })
+        (.Some(x), .None) => .Some(x)
+        (.None, y) => y
+    }
+    Spend { cost_usd: cost, counted_usd: a.counted_usd + b.counted_usd, tokens, on_plan: a.on_plan || b.on_plan }
+}
+
+pub fn Spend.write(s: Spend, mut o: Obj) {
+    if s.cost_usd is .Some(c) { o.set("costUsd", real(c)) }
+    if s.counted_usd != 0.0 { o.set("countedUsd", real(s.counted_usd)) }
+    if s.on_plan { o.set("onPlan", truth(true)) }
+    let .Some(t) = s.tokens else { return }
+    let n = Obj.new()
+    n.whole("input", t.input)
+    if !t.summed { n.whole("cachedInput", t.cached) }
+    n.whole("output", t.output)
+    if t.summed && t.cached != 0 { n.whole("cachedInput", t.cached) }
+    o.set("tokens", n.done())
+}
+
+pub fn read_spend(v: std.json.Value) -> Spend {
+    let t = child(v, "tokens")
+    Spend {
+        cost_usd: num_in(v, "costUsd"), counted_usd: num_in(v, "countedUsd") ?? 0.0,
+        on_plan: bool_in(v, "onPlan") ?? false,
+        tokens: if t.is_null() { .None } else { .Some(Tokens { input: (num_in(t, "input") ?? 0.0).to_i64(), cached: (num_in(t, "cachedInput") ?? 0.0).to_i64(), output: (num_in(t, "output") ?? 0.0).to_i64() }) },
+    }
+}
+
+pub fn dollars(n: str) -> str { "$$$n" }
+
+/// Cents, and more digits only where cents would say nothing (spend.ts).
+pub fn usd(n: f64) -> str {
+    if n == 0.0 || n >= 1.0 { return dollars(std.text.fmt_f64_fixed(n, 2)) }
+    if n >= 0.01 {
+        let t = std.text.fmt_f64_fixed(n, 3)
+        return dollars(if t.ends_with("0") { t[0..t.len() - 1].clone() } else { t })
+    }
+    // two digits that say something
+    let places: u64 = 1
+    let size = if n < 0.0 { -n } else { n }
+    while size < 1.0 && places < 20 { size *= 10.0; places += 1 }
+    dollars(js_number(std.num.parse_f64(std.text.fmt_f64_fixed(n, places)) ?? n))
+}
+
+/// The same in the words of the ledger (ledger.ts), which has a rule of its own.
+pub fn usd_in_ledger(n: f64) -> str {
+    if n == n.floor() { return dollars(js_number(n)) }
+    if n < 0.01 { dollars(js_number(std.num.parse_f64(std.text.fmt_f64_fixed(n, 4)) ?? n)) } else { dollars(std.text.fmt_f64_fixed(n, 2)) }
+}

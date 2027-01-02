@@ -1,0 +1,256 @@
+/// Texts as JavaScript treats them: its expressions, its white space, and the words it has for a value that is missing.
+namespace cells
+
+/// An expression of JavaScript. `\s`, `\b`, `.` and `$` mean in it what they mean there, and not what they mean in PCRE.
+pub struct Rx { m: regex.PcreMatcher }
+
+priv const SPACES: str = r"\x{9}-\x{d}\x{20}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}"
+priv const BREAKS: str = r"\n\r\x{2028}\x{2029}"
+
+priv fn translated(p: str, multi: bool) -> str {
+    let out = ""
+    let inside = false
+    let i: u64 = 0
+    while i < p.len() {
+        if p[i..p.len()].starts_with(r"[\s\S]") { out.push(r"(?s:.)"); i += 6; continue }
+        let c = p.byte(i)
+        if c == '\\' && i + 1 < p.len() {
+            let n = p.byte(i + 1)
+            i += 2
+            if n == 's' { out.push(if inside { SPACES } else { "[$SPACES]" }) }
+            else if n == 'S' { out.push("[^$SPACES]") }
+            else if n == 'w' { out.push(if inside { "A-Za-z0-9_" } else { "[A-Za-z0-9_]" }) }
+            else if n == 'd' { out.push(if inside { "0-9" } else { "[0-9]" }) }
+            else if n == 'b' { out.push("(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))") }
+            else if n == 'u' { out.push("\\x{${p[i..i + 4]}}"); i += 4 }
+            else { out.push("\\"); out.push_byte(n) }
+            continue
+        }
+        if inside { if c == ']' { inside = false } } else if c == '[' { inside = true }
+        else if c == '.' { out.push("[^$BREAKS]"); i += 1; continue }
+        else if c == '^' { out.push(if multi { "(?:\\A|(?<=[$BREAKS]))" } else { "\\A" }); i += 1; continue }
+        else if c == '$' { out.push(if multi { "(?:\\z|(?=[$BREAKS]))" } else { "\\z" }); i += 1; continue }
+        let wide = std.text.scalar_len(c)
+        out.push(p[i..i + wide])
+        i += wide
+    }
+    out
+}
+
+/// `new RegExp(pattern, flags)`
+pub fn rx(pattern: str, flags: str = "") -> Rx fails { Trouble } {
+    let p = translated(pattern, flags.contains("m"))
+    Rx { m: try { regex.compile_pcre_with(p, case_insensitive: flags.contains("i"))? } catch { regex.Refused { why, .. } => fail Trouble.Failed { message: "the expression $pattern: $why" } } }
+}
+
+pub fn Rx.is(r: Rx, s: str) -> bool { r.m.captures_at(s, 0).is_some() }
+
+/// One place that fits: where it is, and its groups, the whole first. A group that took no part is the empty text.
+pub struct Hit { pub lo: u64, pub hi: u64, pub groups: Vec<str> }
+
+pub fn Rx.at(r: Rx, s: str, from: u64 = 0) -> Option<Hit> {
+    let .Some(c) = r.m.captures_at(s, from) else { return .None }
+    let .Some(all) = c[0] else { return .None }
+    let groups: Vec<str> = []
+    for g in c { groups.push(if g is .Some(x) { s[x.lo..x.hi].clone() } else { "" }) }
+    .Some(Hit { lo: all.lo, hi: all.hi, groups })
+}
+
+/// `matchAll`
+pub fn Rx.all(r: Rx, s: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let from: u64 = 0
+    while from <= s.len() {
+        let .Some(h) = r.at(s, from) else { break }
+        from = if h.hi > h.lo { h.hi } else if h.hi < s.len() { h.hi + std.text.scalar_len(s.byte(h.hi)) } else { s.len() + 1 }
+        out.push(h)
+    }
+    out
+}
+
+/// `replace` with a function; `once` for an expression without the letter g
+pub fn Rx.swap(r: Rx, s: str, by: (Hit) -> str, once: bool = false) -> str {
+    let out = ""
+    let done: u64 = 0
+    for h in r.all(s) { out.push(s[done..h.lo]); out.push(by(h)); done = h.hi; if once { break } }
+    out.push(s[done..s.len()])
+    out
+}
+
+pub fn Rx.put(r: Rx, s: str, by: str, once: bool = false) -> str {
+    let out = ""
+    let done: u64 = 0
+    for h in r.all(s) { out.push(s[done..h.lo]); out.push(by); done = h.hi; if once { break } }
+    out.push(s[done..s.len()])
+    out
+}
+
+/// `split` with an expression that has no groups and never fits nothing
+pub fn Rx.cut_at(r: Rx, s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let done: u64 = 0
+    for h in r.all(s) { out.push(s[done..h.lo].clone()); done = h.hi }
+    out.push(s[done..s.len()].clone())
+    out
+}
+
+pub fn is_space(code: u32) -> bool {
+    (code >= 9 && code <= 13) || code == 0x20 || code == 0xa0 || code == 0x1680 || (code >= 0x2000 && code <= 0x200a) || code == 0x2028 || code == 0x2029 || code == 0x202f || code == 0x205f || code == 0x3000 || code == 0xfeff
+}
+
+/// `s.trim()`: also the spaces that are no ASCII
+pub fn trimmed(s: str) -> str {
+    let from: u64 = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let code: u32 = c
+        let next = at + std.text.scalar_len(s.byte(at))
+        if !is_space(code) { if from == s.len() { from = at }; to = next }
+        at = next
+    }
+    if to == 0 { "" } else { s[from..to].clone() }
+}
+
+/// `s.replace(/\s+/g, by)`
+pub fn squeezed(s: str, by: str) -> str {
+    let out = ""
+    let open = false
+    for c in s.chars() {
+        let code: u32 = c
+        if is_space(code) { if !open { out.push(by) }; open = true } else { out.push_char(c); open = false }
+    }
+    out
+}
+
+/// `String(v.name)`, and the word `undefined` when there is no such name
+pub fn word(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { shown(x) } else { "undefined" } }
+
+/// What JavaScript takes for true. A name that is missing is not.
+pub fn truthy(v: std.json.Value, name: str) -> bool {
+    match v.get_view(name) {
+        .None => false
+        .Some(x) => match x { .Null => false, .Bool { value } => value, .Str { value } => !value.is_empty(), .Number { .. } => (x.as_f64() ?? 0.0) != 0.0, _ => true }
+    }
+}
+
+/// `v.name.field`, where `v.name` may be missing: the error of JavaScript then
+pub fn must(v: std.json.Value, name: str, field: str) -> std.json.Value fails { Trouble } {
+    match v.get_view(name) {
+        .Some(x) if !x.is_null() => x.to_owned()
+        .Some(_) => fail Trouble.Failed { message: "Cannot read properties of null (reading '$field')" }
+        .None => fail Trouble.Failed { message: "Cannot read properties of undefined (reading '$field')" }
+    }
+}
+
+/// `join(a, b)` of Node
+pub fn path_in(folder: str, name: str) -> str { std.path.normalize("$folder/$name") }
+
+/// A file as Node reads it: a byte that is no text becomes the sign for that.
+pub fn read_loose(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, path: at } => fail Trouble.Failed { message: "$at: $kind" } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn size_of(path: str) -> Option<u64> needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(s) { .Some(s.len) } else { .None } }
+
+/// The text of a model's answer, as a step finds it in its state.
+pub fn answer_of(v: std.json.Value) -> str { v.as_str() ?? said(v, "text", "") }
+
+/// A person has to look, and the output is `null`. A step of the release that gives no output at all: `ask_person` (step.blood).
+pub fn hand_over(why: str) -> Done { Done { output: std.json.Value.Null, person: .Some(why.clone()) } }
+
+/// A number out of the settings: `Number(config.name ?? fallback)`. What is no number compares with nothing.
+pub fn setting(config: std.json.Value, name: str, fallback: f64) -> f64 { counted(config, name, fallback) ?? std.f64.NAN }
+
+/// `s.toLowerCase()`: a capital I with a dot becomes two signs, and a Greek S at the end of a word has its own small letter
+pub fn lower(s: str) -> str {
+    let low = std.text.lower(s)
+    if !s.contains("İ") && !s.contains("Σ") { return low }
+    let out = ""
+    let before = false
+    let at: u64 = 0
+    for c in s.chars() {
+        let one = std.text.from_scalar(c)
+        at += one.len()
+        let next = if at < s.len() { std.text.is_alphabetic(std.text.decode_char(s, at).c) } else { false }
+        if one == "İ" { out.push("i̇") } else if one == "Σ" { out.push(if before && !next { "ς" } else { "σ" }) } else { out.push_char(std.text.lower_char(c)) }
+        before = std.text.is_alphabetic(c)
+    }
+    out
+}
+
+priv fn digits(s: str, at: u64, many: u64) -> Option<i64> {
+    if at + many > s.len() { return .None }
+    let n: i64 = 0
+    for i in at..at + many { let b = s.byte(i); if b < '0' || b > '9' { return .None }; n = n * 10 + (b - '0').to_i64() }
+    .Some(n)
+}
+
+/// The days from 1970-01-01 to a day of the calendar. A 31 February goes on into March, as in JavaScript.
+pub fn days_to(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = std.i64.div_floor(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year + day - 1 - 719_468
+}
+
+/// `Date.parse(s)` for the forms of ISO 8601. A time that names no zone is taken as UTC.
+pub fn date_ms(s: str) -> Option<i64> {
+    let .Some(year) = digits(s, 0, 4) else { return .None }
+    let month: i64 = 1
+    let day: i64 = 1
+    let at: u64 = 4
+    if at < s.len() && s.byte(at) == '-' { let .Some(m) = digits(s, 5, 2) else { return .None }; month = m; at = 7 }
+    if at == 7 && at < s.len() && s.byte(at) == '-' { let .Some(d) = digits(s, 8, 2) else { return .None }; day = d; at = 10 }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let ms = days_to(year, month, day) * 86_400_000
+    if at == s.len() { return .Some(ms) }
+    if s.byte(at) != 'T' || at + 6 > s.len() || s.byte(at + 3) != ':' { return .None }
+    let .Some(hour) = digits(s, at + 1, 2) else { return .None }
+    let .Some(minute) = digits(s, at + 4, 2) else { return .None }
+    at += 6
+    let second: i64 = 0
+    if at < s.len() && s.byte(at) == ':' {
+        let .Some(x) = digits(s, at + 1, 2) else { return .None }
+        second = x
+        at += 3
+        if at < s.len() && s.byte(at) == '.' {
+            let weight: i64 = 100
+            at += 1
+            let from = at
+            while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { ms += (s.byte(at) - '0').to_i64() * weight; weight = weight / 10; at += 1 }
+            if at == from { return .None }
+        }
+    }
+    if hour > 24 || minute > 59 || second > 59 { return .None }
+    ms += ((hour * 60 + minute) * 60 + second) * 1000
+    if at == s.len() || (s.byte(at) == 'Z' && at + 1 == s.len()) { return .Some(ms) }
+    let sign: i64 = match s.byte(at) { '+' => 1, '-' => -1, _ => return .None }
+    if at + 6 != s.len() || s.byte(at + 3) != ':' { return .None }
+    let .Some(h) = digits(s, at + 1, 2) else { return .None }
+    let .Some(m) = digits(s, at + 4, 2) else { return .None }
+    .Some(ms - sign * (h * 60 + m) * 60_000)
+}
+
+/// A value inside a script element of a page: the end of a script is written another way (`with` and then its name).
+pub fn embedded(v: std.json.Value, with: str = "<\\/") -> str fails { Trouble } { rx("</(script)", "gi")?.swap(std.json.encode(v), { h => "$with${h.groups[1]}" }) }
+
+/// What a program has said: `execFile` of Node with a limit of time. Every word goes to it as its own argument and never through
+/// a shell. When it fails, the text is what it wrote, what it complained about and the command.
+pub fn ask_program(argv: Vec<str>, cwd: str, timeout_ms: f64) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
+    if timeout_ms > 0.0 { cmd.timeout_ns = (timeout_ms * 1_000_000.0).to_u64() }
+    // one program as a batch of one: `run_status` throws away what a program has written before its time was over
+    match try std.sys.run_batch([move cmd], 1) {
+        .Ok(all) => {
+            let r = all[0]
+            if r.status is .Code { code: 0 } && !r.timed_out { return (true, trimmed(r.stdout)) }
+            (false, trimmed("${r.stdout}\n${r.stderr}\nCommand failed: ${std.text.join(argv, " ")}\n${r.stderr}"))
+        }
+        .Err(_) => (false, "spawn ${argv[0]} ENOENT")
+    }
+}

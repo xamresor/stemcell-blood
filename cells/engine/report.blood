@@ -1,0 +1,254 @@
+/// The view `report`: what the workers that are on here have done since a day (cell/src/view-report.ts).
+namespace cells
+
+/// How far back a trouble is followed.
+priv const LOOK_BACK: i64 = 5000
+priv const HOUR: i64 = 3_600_000
+priv const WEEK: i64 = 604_800_000
+
+priv fn is_trouble(e: std.json.Value) -> bool { let s = str_in(e, "status") ?? ""; s == "failed" || s == "needs_human" }
+
+/// The same words about another task are the same thing to say.
+pub fn gist(note: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < note.len() {
+        if note.byte(i) < '0' || note.byte(i) > '9' { i += 1; continue }
+        out.push(note[from..i])
+        out.push("#")
+        while i < note.len() && note.byte(i) >= '0' && note.byte(i) <= '9' { i += 1 }
+        from = i
+    }
+    out.push(note[from..note.len()])
+    out
+}
+
+/// The bigger one first.
+pub fn bigger_first(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+priv struct Worker { priv cell: str, priv ids: std.Set<str>, priv gave: i64, priv took: Took }
+priv struct Trouble_ { priv cell: str, priv step: str, priv status: str, priv note: Option<str>, priv times: i64, priv since: str, priv until: Option<str> }
+
+priv fn trouble_over(bad: Vec<std.json.Value>, well: Option<str>, since: str, now: i64, mut out: Vec<Trouble_>) {
+    if bad.is_empty() { return }
+    let first = bad[0].clone()
+    let last = bad[bad.len() - 1].clone()
+    let last_ts = str_in(last, "ts") ?? ""
+    let first_ts = str_in(first, "ts") ?? ""
+    let words = gist(str_in(last, "note") ?? "")
+    let same: u64 = 0
+    for e in bad { if gist(str_in(e, "note") ?? "") == words { same += 1 } }
+    if last_ts < since { return }
+    let end = match well { .Some(w) => ms_of(w) ?? 0, .None => now }
+    let lasted = end - (ms_of(first_ts) ?? 0)
+    let status = str_in(last, "status") ?? ""
+    // what failed for less than an hour is weather: a network that was away for some minutes
+    if status == "failed" { if lasted < HOUR { return } } else if same < 2 || same * 2 < bad.len() { return }
+    if well.is_some() && (lasted < 24 * HOUR || bad.len() < 2) { return }
+    out.push(Trouble_ { cell: str_in(first, "cell") ?? "", step: str_in(first, "step") ?? "", status, note: str_in(last, "note"), times: bad.len().to_i64(), since: first_ts, until: well.clone() })
+}
+
+/// Since when to look: what the step says, or the last seven days.
+priv fn since_when(step: Step, ctx: Ctx, now: i64) -> str {
+    let said_ = str_in(child(step.raw, "args"), "since") ?? ""
+    let ignored: Vec<str> = []
+    match ms_of(fill(said_, ctx, mut ignored)) { .Some(ms) => stem.stamp(ms), .None => stem.stamp(now - WEEK) }
+}
+
+pub fn report_view(w: World, bus: stem.Spool, step: Step, ctx: Ctx) -> std.json.Value
+    needs { sql.Db, Purse, Diary, std.sys.Fs, std.sys.Env } fails { Trouble, sql.Error }
+{
+    let since = since_when(step, ctx, w.now)
+    let mine: Vec<std.json.Value> = []
+    for e in Diary.read(Look { since: since.clone() })? {
+        let cell = str_in(e, "cell") ?? ""
+        let s = str_in(e, "step") ?? ""
+        if cell == "model" || cell == "connection" || cell == "telemetry" { continue }
+        if s == "view" || s == "money" || s == "measure" || s == "emit" || s == "claim" || is_page_run(str_in(e, "runId") ?? "") { continue }
+        mine.push(e.clone())
+    }
+    let lines: Vec<std.json.Value> = []
+    for e in Diary.read(Look { since: since.clone(), step: "run", raw: true })? { if str_in(e, "kind") == .Some("run") { lines.push(e.clone()) } }
+
+    let workers: Vec<Worker> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    let asked: i64 = 0
+    for e in mine {
+        let cell = str_in(e, "cell") ?? ""
+        let i = match at.lookup(cell) { .Some(i) => i, .None => { at.insert(cell.clone(), workers.len()); workers.push(Worker { cell, ids: std.Set.new(), gave: 0, took: no_cost() }); workers.len() - 1 } }
+        let _ = workers[i].ids.insert(str_in(e, "runId") ?? "")
+        workers[i].took = workers[i].took.plus(took(e))
+        if asked_model(e) { asked += 1 }
+    }
+    for r in lines { if !list_in(r, "emitted").is_empty() && at.lookup(str_in(r, "cell") ?? "") is .Some(i) { workers[i].gave += 1 } }
+
+    // answers that code gave for nothing: nobody has asked the model, neither because it was not sure nor to check it
+    let saved: Vec<(str, str, i64)> = []
+    let ill: Vec<(str, str)> = []
+    for e in mine {
+        let cell = str_in(e, "cell") ?? ""
+        let s = str_in(e, "step") ?? ""
+        if is_trouble(e) && !ill.contains((cell.clone(), s.clone())) { ill.push((cell.clone(), s.clone())) }
+        if !is_fresh(e) || str_in(e, "executor") != .Some("code") || !yes_in(e, "learned") || asked_model(e) { continue }
+        let known = false
+        for i in 0..saved.len() { if saved[i].0 == cell && saved[i].1 == s { saved[i].2 += 1; known = true } }
+        if !known { saved.push((cell, s, 1)) }
+    }
+    let saved_out: Vec<std.json.Value> = []
+    for s in saved {
+        let o = Obj.new()
+        o.text("cell", s.0)
+        o.text("step", s.1)
+        o.whole("answers", s.2)
+        if price_of_answer(Diary.read(Look { cell: s.0.clone(), step: s.1.clone(), most: LOOK_BACK })?) is .Some(each) { o.set("usd", real(s.2.to_f64() * each)) }
+        saved_out.push(o.done())
+    }
+
+    let trouble: Vec<Trouble_> = []
+    for s in ill {
+        let bad: Vec<std.json.Value> = []
+        for e in Diary.read(Look { cell: s.0.clone(), step: s.1.clone(), most: LOOK_BACK })? {
+            if is_trouble(e) { bad.push(e.clone()) } else if went_well(e) { trouble_over(bad, .Some(str_in(e, "ts") ?? ""), since, w.now, mut trouble); bad = [] }
+        }
+        trouble_over(bad, .None, since, w.now, mut trouble)
+    }
+
+    // what was given to a person, one task at a time. Newest first, so the words are those of the last one
+    let handed: Vec<(str, Waiting, i64)> = []
+    for i in human_inbox(since)? {
+        let told = false
+        for t in trouble { if t.cell == i.cell && t.step == i.step && i.ts >= t.since && i.ts <= (t.until ?? i.ts) { told = true } }
+        if told { continue }
+        let key = "${i.cell}/${i.step} ${gist(i.note ?? "")}"
+        let known = false
+        for k in 0..handed.len() { if handed[k].0 == key { handed[k].2 += 1; handed[k].1.ts = i.ts.clone(); known = true } }
+        if !known { handed.push((key, Waiting { cell: i.cell.clone(), run_id: "", task: "", step: i.step.clone(), ts: i.ts.clone(), note: i.note.clone() }, 1)) }
+    }
+
+    let deeds: Vec<(str, f64, i64)> = []
+    for r in receipts_since(w.place.instance, since) {
+        let deed = child(r, "deed")
+        let what = said(deed, "what", "undefined")
+        let n = num_in(deed, "n") ?? 1.0
+        let allowed: i64 = if there(child(r, "approved"), "by") { 1 } else { 0 }
+        let known = false
+        for k in 0..deeds.len() { if deeds[k].0 == what { deeds[k].1 += n; deeds[k].2 += allowed; known = true } }
+        if !known { deeds.push((what, n, allowed)) }
+    }
+    deeds.sort_by({ a, b => bigger_first(a.1, b.1) })
+
+    let sum = no_cost()
+    for x in workers { sum = sum.plus(x.took) }
+    workers.sort_by({ a, b => match bigger_first(a.took.cost ?? 0.0, b.took.cost ?? 0.0) { .Equal => match b.gave.cmp(a.gave) { .Equal => b.ids.len().cmp(a.ids.len()), other => other }, other => other } })
+
+    let on: Vec<std.json.Value> = []
+    for e in (try { all_entries(w.place)? } catch { Wrong { message } => fail Trouble.Failed { message } }) {
+        if try { runs_here(w.place, str_in(e, "name") ?? "")? } catch { Wrong { message } => fail Trouble.Failed { message } } { on.push(e.clone()) }
+    }
+    let queue: Vec<std.json.Value> = []
+    let code: Vec<std.json.Value> = []
+    let since_ms = ms_of(since) ?? 0
+    for e in on {
+        let name = str_in(e, "name") ?? ""
+        let waits = bus.waiting(name)?.count
+        let dead = sql"SELECT COUNT(*) FROM messages WHERE to_cell = $name AND status = 'dead' AND created_at >= $since_ms".scalar<i64>()?
+        if waits != 0 || dead != 0 {
+            let o = Obj.new()
+            o.text("cell", name)
+            o.whole("waiting", waits)
+            o.whole("dead", dead)
+            queue.push(o.done())
+        }
+        for s in list_in(e, "steps") {
+            let who = str_in(s, "executor") ?? ""
+            if who != "ai" && who != "shadow" { continue }
+            let its = str_in(s, "name") ?? ""
+            if standing_of(w, name, its)? is .Some(c) && yes_in(c, "state") {
+                let o = Obj.new()
+                o.text("cell", name)
+                o.text("step", its)
+                let all = Obj.of(c)
+                for i in 0..all.names.len() { o.set(all.names[i], all.values[i].clone()) }
+                code.push(o.done())
+            }
+        }
+    }
+    let money = Purse.totals()?
+    let b = Obj.new()
+    b.set("spentUsd", real(money.spent))
+    b.set("limitUsd", real(money.limit))
+
+    let o = Obj.new()
+    o.text("since", since)
+    o.text("until", stem.stamp(w.now))
+    o.set("workers", list(workers.map { x => worker_value(x, !lines.is_empty()) }))
+    o.set("deeds", list(deeds.map { d => deed_value(d.0, d.1, d.2) }))
+    o.set("spend", sum.value())
+    o.text("price", sum.words())
+    o.whole("asked", asked)
+    o.set("budget", b.done())
+    o.set("saved", list(saved_out))
+    o.set("trouble", list(trouble.map { t => trouble_value(t) }))
+    o.set("handed", list(handed.map { h => handed_value(h.1, h.2) }))
+    o.set("queue", list(queue))
+    o.set("code", list(code))
+    let copied = "${w.place.out()}/copied.json"
+    if exists(copied) { let c = read_json(copied)?; if there(c, "at") { o.set("copied", child(c, "at")) } }
+    o.done()
+}
+
+priv fn worker_value(x: Worker, has_lines: bool) -> std.json.Value {
+    let o = Obj.new()
+    o.text("cell", x.cell)
+    o.whole("runs", x.ids.len().to_i64())
+    if has_lines { o.whole("gave", x.gave) }
+    o.set("spend", x.took.value())
+    o.text("price", x.took.words())
+    o.done()
+}
+
+priv fn deed_value(what: str, times: f64, allowed: i64) -> std.json.Value {
+    let o = Obj.new()
+    o.text("what", what)
+    o.set("times", real(times))
+    o.whole("allowed", allowed)
+    o.done()
+}
+
+priv fn trouble_value(t: Trouble_) -> std.json.Value {
+    let o = Obj.new()
+    o.text("cell", t.cell)
+    o.text("step", t.step)
+    o.text("status", t.status)
+    o.maybe("note", t.note)
+    o.whole("times", t.times)
+    o.text("since", t.since)
+    o.maybe("until", t.until)
+    o.done()
+}
+
+priv fn handed_value(h: Waiting, times: i64) -> std.json.Value {
+    let o = Obj.new()
+    o.text("cell", h.cell)
+    o.text("step", h.step)
+    o.maybe("note", h.note)
+    o.whole("times", times)
+    o.text("since", h.ts)
+    o.done()
+}
+
+/// What has left this machine since then, newest first.
+pub fn receipts_since(instance: str, since: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let folder = "$instance/out/receipts"
+    let out: Vec<std.json.Value> = []
+    for f in json_files(folder) {
+        let name = f[folder.len() + 1..f.len()].clone()
+        if cut(name, 10) < since[0..10] { continue }
+        let .Ok(r) = try read_json(f) else { continue }
+        if (str_in(r, "at") ?? "") >= since { out.push(r) }
+    }
+    out.reverse()
+    out.sort_by({ a, b => (str_in(b, "at") ?? "").cmp(str_in(a, "at") ?? "") })
+    out
+}

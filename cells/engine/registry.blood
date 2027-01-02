@@ -1,0 +1,37 @@
+/// Who listens to which type of message (cell/src/registry.ts, genomes.ts): the shipped table and the own workers of this machine.
+namespace cells
+
+pub struct Listener { pub name: str, pub consumes: Vec<str> }
+
+pub fn load_registry(p: Place) -> Vec<Listener> needs { std.sys.Fs } fails { Wrong } {
+    let out: Vec<Listener> = []
+    let table = "${p.root}/registry/cells.toml"
+    if exists(table) { for c in list_in(load_toml(table)?, "cell") { out.push(Listener { name: str_in(c, "name") ?? "", consumes: strs_in(c, "consumes") }) } }
+    for c in found_cells(p) {
+        if !c.own { continue }
+        // a worker that cannot be read is left out, as in the release; it must not stop the others
+        let .Ok(m) = try load_manifest("${c.root}/cell.toml") else { continue }
+        if m.name != c.name { continue }
+        out.push(Listener { name: m.name.clone(), consumes: m.consumes.clone() })
+    }
+    out
+}
+
+pub struct Found { pub name: str, pub root: str, pub own: bool }
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return [] }
+    let names: Vec<str> = []
+    for e in all { if exists("$folder/${e.name}/cell.toml") { names.push(e.name.clone()) } }
+    names.sort()
+    names
+}
+
+/// Every worker of this machine. A shipped name cannot be taken by an own one.
+pub fn found_cells(p: Place) -> Vec<Found> needs { std.sys.Fs } {
+    let out: Vec<Found> = []
+    let shipped = names_in("${p.root}/genome")
+    for n in shipped { out.push(Found { name: n.clone(), root: "${p.root}/genome/$n", own: false }) }
+    if p.root != p.instance { for n in names_in("${p.instance}/genome") { if !shipped.contains(n) { out.push(Found { name: n.clone(), root: "${p.instance}/genome/$n", own: true }) } } }
+    out
+}

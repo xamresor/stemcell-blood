@@ -1,0 +1,517 @@
+/// courier: a letter goes, lies for some minutes, or a person is asked. The same book, records and words as
+/// genome/courier/steps/*.ts of the release.
+namespace cells.courier
+
+const SEND: str = "send"
+const CORRECT: str = "correct"
+const NO: str = "no"
+const STOP: str = "stop:"
+/// A stop pressed in the last second is read with the next look into the chat, so a letter waits a little longer than it says.
+const GRACE_MS: i64 = 90_000
+/// Later than this it is something old, and a person says whether it still makes sense.
+const LATE_MS: i64 = 3_600_000
+const WORDS_MS: i64 = 7 * 86_400_000
+const MAX_CLOSED: u64 = 1000
+
+/// Something only a person can put right. Nothing is written down, and the same message may be run again after that.
+struct ForPerson { why: str }
+
+priv fn no(why: str) -> ForPerson { ForPerson { why: why.clone() } }
+
+// ── the address book ──
+
+enum Kind { Telegram { chat: f64 }, Mail { mail: str }, Partner { partner: str }, Tool { server: str, tool: str, args: std.json.Value } }
+
+struct Place { name: str, kind: Kind, own: bool, ask: Option<str>, hold: Option<f64>, mistake: Option<f64> }
+
+priv fn is_mail(s: str) -> bool { let at: Option<u64> = try s.rfind("@"); match at { .Some(i) => i > 0 && i + 1 < s.len() && !cells.has_space(s), .None => false } }
+
+fn read_places(raw: std.json.Value) -> Vec<Place> fails { ForPerson } {
+    let book: Vec<Place> = []
+    if raw.is_null() { return book }
+    let .Object { keys, values } = raw else { fail no("places must be a table: name → where") }
+    let takes = ["telegram", "mail", "partner", "server", "tool", "args", "own", "ask", "holdMinutes", "mistake"].to_vec()
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        let p = values.get(i).clone()
+        let at = "places.$name: "
+        let .Object { keys: fields, .. } = p else { fail no("${at}must be a table") }
+        for j in 0..fields.len() { if !takes.contains(fields.get(j)) { fail no("${at}does not know \"${fields.get(j)}\"") } }
+        let ask = cells.str_in(p, "ask")
+        if cells.there(p, "ask") && ask != .Some("unverified") && ask != .Some("always") && ask != .Some("never") { fail no("${at}ask is one of unverified, always, never") }
+        let hold = cells.num_in(p, "holdMinutes")
+        if cells.there(p, "holdMinutes") && !((hold ?? -1.0) >= 0.0) { fail no("${at}holdMinutes is a number, 0 for at once") }
+        let mistake = cells.num_in(p, "mistake")
+        if cells.there(p, "mistake") && !((mistake ?? 0.0) > 0.0) { fail no("${at}mistake is what a wrong letter costs, in dollars") }
+        let own = cells.bool_in(p, "own") == .Some(true)
+        let kinds = 0u64
+        for has in [cells.there(p, "telegram"), cells.there(p, "mail"), cells.there(p, "partner"), cells.there(p, "server") || cells.there(p, "tool")] { if has { kinds += 1 } }
+        if kinds != 1 { fail no("${at}needs one of the four: telegram, mail, partner, or server with tool") }
+        let kind: Kind = if cells.there(p, "telegram") {
+            let chat = cells.js_to_number(cells.child(p, "telegram"), true) ?? 0.0
+            if chat == 0.0 || chat != chat.floor() { fail no("${at}telegram is the number of a chat") }
+            .Telegram { chat }
+        } else if cells.there(p, "mail") {
+            let mail = cells.str_in(p, "mail") ?? ""
+            if mail != "*" && !is_mail(mail) { fail no("${at}mail is an address, or * when the letter names it") }
+            if mail == "*" && own { fail no("${at}the owner has one address, not every one") }
+            .Mail { mail }
+        } else if cells.there(p, "partner") {
+            let partner = cells.str_in(p, "partner") ?? ""
+            if partner.is_empty() { fail no("${at}partner is a name from stem-cell partner") }
+            if own { fail no("${at}a partner is somebody else, not the owner") }
+            .Partner { partner }
+        } else {
+            let (.Some(server), .Some(tool)) = (cells.str_in(p, "server"), cells.str_in(p, "tool")) else { fail no("${at}needs all of server, tool and args") }
+            if !cells.child(p, "args").is_object() { fail no("${at}needs all of server, tool and args") }
+            .Tool { server, tool, args: cells.child(p, "args") }
+        }
+        book.push(Place { name, kind, own, ask, hold, mistake })
+    }
+    book
+}
+
+/// `{{text}}` and the other blanks. One that stands alone keeps its type, and one that nobody filled is an error.
+fn fill(t: std.json.Value, values: std.json.Value) -> std.json.Value fails { ForPerson } {
+    if t is .List { .. } { let out: Vec<std.json.Value> = []; for x in cells.items_of(t) { out.push(fill(x, values)?) }; return cells.list(out) }
+    if t is .Object { keys, values: inside } { let o = cells.Obj.new(); for i in 0..keys.len() { o.set(keys.get(i), fill(inside.get(i).clone(), values)?) }; return o.done() }
+    let .Str { value } = t else { return t.clone() }
+    let out = ""
+    let rest = value.clone()
+    while (try rest.find("{{")) is .Ok(a) {
+        let end: Option<u64> = try rest.find_from("}}", a)
+        let name = match end { .Some(b) => rest[a + 2..b].clone(), .None => "" }
+        if name.is_empty() || !cells.is_name(name) || name.contains(".") { out.push(rest[0..a + 1]); rest = rest[a + 1..rest.len()].clone(); continue }
+        if !cells.there(values, name) { fail no("this place needs \"$name\", and the letter has none") }
+        let v = cells.child(values, name)
+        if a == 0 && out.is_empty() && name.len() + 4 == value.len() { return v }
+        out.push(rest[0..a])
+        out.push(cells.shown(v))
+        rest = rest[a + name.len() + 4..rest.len()].clone()
+    }
+    out.push(rest)
+    cells.text(out)
+}
+
+// ── the letters ──
+
+priv fn said(l: std.json.Value, name: str) -> str { cells.str_in(l, name) ?? "" }
+
+priv fn or_empty(v: std.json.Value) -> std.json.Value { if v.is_null() { cells.Obj.new().done() } else { v.clone() } }
+
+/// A letter's name is a hash of the message it came with, the address and every word: a yes to it is a yes to these words.
+pub fn name_of(l: std.json.Value) -> str {
+    let all: Vec<std.json.Value> = []
+    for k in ["key", "to", "address", "subject", "text"] { all.push(cells.text(said(l, k))) }
+    all.push(or_empty(cells.child(l, "fields")))
+    cells.sha(std.json.encode(cells.list(all)))[0..12].clone()
+}
+
+/// One letter in twenty is shown although nobody had to see it, or a writer that goes bad would never be found out.
+fn is_sample(id: str) -> bool {
+    let n: i64 = 0
+    for i in 0u64..8 { let b = id.byte(i); n = n * 16 + (if b <= '9' { b - '0' } else { b - 'a' + 10 }).to_i64() }
+    n % 20 == 0
+}
+
+fn tidy(letters: Vec<std.json.Value>, now: i64) -> Vec<std.json.Value> {
+    let slim: Vec<std.json.Value> = []
+    let closed: u64 = 0
+    for l in letters {
+        let open = said(l, "state") == "open"
+        if !open { closed += 1 }
+        let at = cells.ms_of(if cells.there(l, "closedAt") { said(l, "closedAt") } else { said(l, "at") }) ?? now
+        if open || now - at <= WORDS_MS || said(l, "text").is_empty() { slim.push(l.clone()); continue }
+        let o = cells.Obj.of(l)
+        o.drop_name("subject")
+        o.drop_name("fields")
+        o.text("text", "")
+        slim.push(o.done())
+    }
+    let drop = if closed > MAX_CLOSED { closed - MAX_CLOSED } else { 0 }
+    let out: Vec<std.json.Value> = []
+    for l in slim { if drop > 0 && said(l, "state") != "open" { drop -= 1 } else { out.push(l.clone()) } }
+    out
+}
+
+priv fn letters_file(ctx: cells.Ctx) -> str { "${ctx.paths.cell_out}/letters.json" }
+
+priv fn read_letters(ctx: cells.Ctx) -> Vec<std.json.Value> needs { std.sys.Fs } fails { cells.Trouble } {
+    if cells.exists(letters_file(ctx)) { cells.items_of(cells.read_json(letters_file(ctx))?) } else { [] }
+}
+
+priv fn put(mut all: Vec<std.json.Value>, l: std.json.Value) {
+    for i in 0..all.len() { if said(all[i], "id") == said(l, "id") { all[i] = l.clone(); return } }
+    all.push(l.clone())
+}
+
+priv fn find(all: Vec<std.json.Value>, id: str) -> Option<std.json.Value> { for l in all { if said(l, "id") == id { return .Some(l.clone()) } }; .None }
+
+// ── the desk ──
+
+struct Desk { ctx: cells.Ctx, now: i64, at: str, key: str, w: Words, book: Vec<Place>, letters: Vec<std.json.Value> }
+
+priv fn emission(kind: str, payload: std.json.Value, key: str, trace: str, after: Option<i64>) -> std.json.Value {
+    let o = cells.Obj.new()
+    o.text("type", kind)
+    o.set("payload", payload.clone())
+    o.text("idempotency_key", key)
+    if after is .Some(ms) { o.whole("after_ms", ms) }
+    if !trace.is_empty() { o.text("trace", trace) }
+    o.done()
+}
+
+priv fn next(emit: Vec<std.json.Value>, note: str = "") -> cells.Obj {
+    let o = cells.Obj.new()
+    o.set("emit", cells.list(emit))
+    if !note.is_empty() { o.text("note", note) }
+    o
+}
+
+priv fn addressee(l: std.json.Value) -> str { if said(l, "address").is_empty() { said(l, "to") } else { "${said(l, "address")} (${said(l, "to")})" } }
+
+priv fn Desk.place(d: Desk, to: str) -> Option<Place> { for p in d.book { if p.name == to { return .Some(p.clone()) } }; .None }
+
+priv fn Desk.chat(d: Desk) -> Option<f64> { for p in d.book { if p.own { if p.kind is .Telegram { chat } { return .Some(chat) } } }; .None }
+
+priv fn Desk.who(d: Desk, otherwise: str) -> str { if d.ctx.source.is_empty() { otherwise.clone() } else { d.ctx.source.clone() } }
+
+priv fn args_for(args: std.json.Value, l: std.json.Value) -> std.json.Value fails { ForPerson } {
+    let v = cells.Obj.of(or_empty(cells.child(l, "fields")))
+    v.text("text", said(l, "text"))
+    v.text("subject", said(l, "subject"))
+    if cells.there(l, "address") { v.text("address", said(l, "address")) } else { v.drop_name("address") }
+    fill(args, v.done())?
+}
+
+priv fn Desk.place_of(d: Desk, l: std.json.Value) -> Place fails { ForPerson } {
+    let to = said(l, "to")
+    let .Some(p) = d.place(to) else {
+        let names = d.book.map { p => p.name.clone() }
+        fail no("\"$to\" is not in the address book, so nothing went there. It has ${if names.is_empty() { "nobody yet" } else { std.text.join(names, ", ") }}: stem-cell place add ${if to.is_empty() { "<name>" } else { to }}")
+    }
+    if p.kind is .Mail { mail } {
+        let a = said(l, "address")
+        if mail == "*" && !is_mail(a) { fail no("a letter to \"$to\" names its address itself, and this one has ${if a.is_empty() { "none" } else { "\"$a\"" }}") }
+    }
+    // before a person is asked about a letter that could not leave
+    if p.kind is .Tool { args, .. } { let _ = args_for(args, l)? }
+    p
+}
+
+priv fn Desk.came(mut d: Desk) -> cells.Obj needs { std.sys.Fs, std.sys.Env } fails { ForPerson } {
+    let input = d.ctx.input.clone()
+    let fields = cells.Obj.of(or_empty(input))
+    for k in ["to", "text", "address", "subject", "buttons", "words_for"] { fields.drop_name(k) }
+    let rest = fields.done()
+    let to = (cells.str_in(input, "to") ?? "").trim().clone()
+    let words = (cells.str_in(input, "text") ?? "").trim().clone()
+    let partner = d.place(to) is .Some(p) && p.kind is .Partner { .. }
+    if partner {
+        let kind = (cells.str_in(rest, "kind") ?? "").trim().clone()
+        let table = cells.child(rest, kind)
+        if kind.is_empty() || !table.is_object() { fail no("\"$to\" is a partner's machine, and it takes {kind: \"order\", order: {…}}. ${d.who("Somebody")} sent ${if kind.is_empty() { "no kind" } else { "no table \"$kind\"" }}") }
+        let t = cells.Obj.new()
+        t.set(kind, table)
+        let shown = cells.in_words(t.done())
+        words = if words.is_empty() { shown } else { "$words\n\n$shown" }
+    }
+    let c = cells.Obj.new()
+    c.text("key", d.key)
+    c.text("to", to)
+    for k in ["address", "subject"] { let v = (cells.str_in(input, k) ?? "").trim().clone(); if !v.is_empty() { c.text(k, v) } }
+    c.text("text", words)
+    if !fields.names.is_empty() { c.set("fields", rest.clone()) }
+    let content = c.done()
+    if words.is_empty() { fail no("${d.who("somebody")} asked to send nothing to \"$to\"") }
+    let place = d.place_of(content)?
+    let l = match find(d.letters, name_of(content)) { .Some(x) => x, .None => d.routed(content, place) }
+    match said(l, "route") {
+        "ask" => d.ask(l, d.w.ask(addressee(l)))
+        "hold" => d.hold(l)
+        _ => d.take(l, place, cells.child(input, "buttons"), cells.child(input, "words_for"), cells.there(input, "words_for"))?
+    }
+}
+
+/// The one place where it is decided whether somebody has to look at a letter.
+priv fn Desk.routed(d: Desk, content: std.json.Value, place: Place) -> std.json.Value {
+    let id = name_of(content)
+    let from = d.who("?")
+    let why: Option<str> = if place.own { .Some("") } else { d.why_not_asked(place, id, from) }
+    let minutes = if why.is_none() || place.own || d.chat().is_none() { 0.0 } else { place.hold ?? cells.num_in(d.ctx.config, "holdMinutes") ?? 5.0 }
+    let l = cells.Obj.of(content)
+    l.text("id", id)
+    l.text("from", from)
+    l.set("trust", d.ctx.trust.value())
+    if !d.ctx.trace.is_empty() { l.text("trace", d.ctx.trace) }
+    l.text("route", if why.is_none() { "ask" } else if minutes > 0.0 { "hold" } else { "now" })
+    l.text("state", "open")
+    l.text("at", d.at)
+    if minutes > 0.0 { l.text("due", stem.stamp(d.now + (minutes * 60_000.0).to_i64())) }
+    if !place.own { if why is .Some(words) {
+        let a = cells.Obj.new()
+        a.text("rule", "${place.name}: $words${if minutes > 0.0 { "; it lay for ${cells.js_number(minutes)} min, and nobody stopped it" } else { "" }}")
+        l.set("approved", a.done())
+    } }
+    l.done()
+}
+
+/// Why a letter needs no person, for its receipt. Nothing: it needs one.
+priv fn Desk.why_not_asked(d: Desk, place: Place, id: str, from: str) -> Option<str> {
+    let level = cells.str_in(d.ctx.trust.value(), "level") ?? ""
+    let mode = place.ask ?? cells.str_in(d.ctx.config, "ask") ?? "unverified"
+    if level == "quarantined" || mode == "always" { return .None }
+    if mode == "never" { return .Some("nobody is asked (ask = never)") }
+    if level == "high" { return .Some("its content is vouched for") }
+    let .Some(mistake) = place.mistake else { return .None }
+    if is_sample(id) { return .None }
+    // the price of a mistake: a person is asked when that is cheaper than what a wrong letter may cost
+    let looked: i64 = 0
+    let wrong: i64 = 0
+    for l in d.letters {
+        let state = said(l, "state")
+        if said(l, "from") != from || said(l, "to") != place.name || state == "open" || (said(l, "route") != "ask" && state != "stopped") { continue }
+        looked += 1
+        if state != "gone" { wrong += 1 }
+    }
+    let loss = (wrong + 1).to_f64() / (looked + 2).to_f64() * mistake
+    let question = cells.num_in(cells.child(d.ctx.config, "prices"), "minute") ?? 0.5
+    if loss > question { return .None }
+    .Some("$wrong of the $looked letters by $from that a person has read were wrong, so this one may cost $$${std.text.fmt_f64_fixed(loss, 2)}, and a question costs $$${std.text.fmt_f64_fixed(question, 2)}")
+}
+
+priv fn Desk.due(mut d: Desk) -> cells.Obj needs { std.sys.Fs, std.sys.Env } fails { ForPerson } {
+    let .Some(l) = d.waiting(cells.str_in(d.ctx.input, "letter") ?? "") else { return next([], "it was stopped, or it has left") }
+    let due = cells.ms_of(if cells.there(l, "due") { said(l, "due") } else { said(l, "at") }) ?? 0
+    if d.now - due > LATE_MS + GRACE_MS {
+        let o = cells.Obj.of(l)
+        o.text("route", "ask")
+        return d.ask(o.done(), d.w.late(addressee(l), "${said(l, "due")[0..10]} ${d.clock(due)}"))
+    }
+    let place = d.place_of(l)?
+    d.take(l, place, .Null, .Null, false)?
+}
+
+priv fn Desk.decided(mut d: Desk) -> cells.Obj fails { ForPerson } {
+    let input = d.ctx.input.clone()
+    let subject = cells.child(input, "subject")
+    if cells.str_in(subject, "kind") != .Some("letter") { return next([], "a decision about something else") }
+    let .Some(l) = d.waiting(cells.str_in(subject, "letter") ?? "") else { return next([], "there is no such letter waiting") }
+    let by = (cells.str_in(input, "decidedBy") ?? "").trim().clone()
+    if by.is_empty() { by = "?" }
+    let chose = cells.str_in(input, "chose") ?? ""
+    let words = (cells.str_in(input, "text") ?? "").trim().clone()
+    if chose == SEND {
+        if name_of(l) != said(l, "id") { fail no("the letter to ${addressee(l)} is not the one that was shown: its words were changed in ${letters_file(d.ctx)}. It did not leave") }
+        let a = cells.Obj.new()
+        a.text("by", by)
+        let when = cells.child(input, "decidedAt")
+        if !when.is_null() && cells.shown(when) != "" && cells.shown(when) != "0" && cells.shown(when) != "false" { a.text("at", cells.shown(when)) }
+        a.maybe("run", d.ctx.cause)
+        let o = cells.Obj.of(l)
+        o.set("approved", a.done())
+        let ok = o.done()
+        let place = d.place_of(ok)?
+        return d.take(ok, place, .Null, .Null, false)?
+    }
+    if chose == CORRECT && !words.is_empty() {
+        d.close(l, "corrected")
+        // other words are another letter, so the yes to it is asked for again. They are the person's own
+        let c = cells.Obj.new()
+        c.text("key", d.key)
+        for k in ["to", "address", "subject"] { if k == "to" || !said(l, k).is_empty() { c.text(k, said(l, k)) } }
+        c.text("text", words)
+        if cells.there(l, "fields") { c.set("fields", cells.child(l, "fields")) }
+        let id = name_of(c.done())
+        let other = match find(d.letters, id) { .Some(x) => x, .None => {
+            c.text("id", id)
+            c.text("from", by)
+            if !said(l, "trace").is_empty() { c.text("trace", said(l, "trace")) }
+            c.text("route", "ask")
+            c.text("state", "open")
+            c.text("at", d.at)
+            c.done()
+        } }
+        return d.ask(other, d.w.ask(addressee(l)))
+    }
+    d.close(l, "refused")
+    next([])
+}
+
+priv fn Desk.pressed(mut d: Desk) -> cells.Obj {
+    let code = (cells.str_in(d.ctx.input, "code") ?? "").trim().clone()
+    let about = if code.starts_with(STOP) { code[STOP.len()..code.len()].clone() } else { "" }
+    let .Some(l) = find(d.letters, about) else { return next([], "an answer to somebody else") }
+    let id = said(l, "id")
+    if d.waiting(id).is_some() { d.close(l, "stopped") }
+    let stopped = find(d.letters, id) is .Some(x) && said(x, "state") == "stopped"
+    next(d.tell_owner(l, if stopped { d.w.stopped(addressee(l)) } else { d.w.gone(addressee(l)) }, "${if stopped { "stopped" } else { "late" }}:$id", ""))
+}
+
+/// Out it goes. Whoever takes it gets the letter's name as the key, so it goes once.
+priv fn Desk.take(mut d: Desk, l: std.json.Value, place: Place, buttons: std.json.Value, words_for: std.json.Value, has_words: bool) -> cells.Obj fails { ForPerson } {
+    let keys = cells.items_of(buttons)
+    let words = said(l, "text")
+    if !keys.is_empty() && !(place.kind is .Telegram { .. }) { words = "$words\n\n${d.w.answer_on(cells.str_in(d.ctx.config, "answerPage") ?? "", std.text.join(keys.map { b => cells.said(b, "text", "") }, " / "))}" }
+    let approved = cells.child(l, "approved")
+    if place.kind is .Tool { server, tool, args } {
+        put(mut d.letters, l)   // it has left when the service has said so: conclude
+        let o = next([])
+        let go = cells.Obj.new()
+        go.text("server", server)
+        go.text("tool", tool)
+        let with_ = cells.Obj.of(l)
+        with_.text("text", words)
+        go.set("args", args_for(args, with_.done())?)
+        o.set("go", go.done())
+        o.text("letter", said(l, "id"))
+        if !approved.is_null() { o.set("approved", approved.clone()) }
+        return o
+    }
+    d.close(l, "gone")
+    let p = cells.Obj.new()
+    let kind = match place.kind {
+        .Mail { mail } => {
+            p.text("to", if mail == "*" { said(l, "address") } else { mail.clone() })
+            p.text("subject", said(l, "subject"))
+            p.text("text", words)
+            "task.comms.mail_send_requested"
+        }
+        .Partner { partner } => {
+            let f = cells.child(l, "fields")
+            let of = said(f, "kind")
+            p.text("partner", partner)
+            p.text("kind", of)
+            p.set("body", cells.child(f, of))
+            p.text("text", said(l, "text"))
+            if !said(l, "subject").is_empty() { p.text("subject", said(l, "subject")) }
+            if cells.there(f, "answers") { p.set("answers", cells.child(f, "answers")) }
+            "task.partner.send_requested"
+        }
+        .Telegram { chat } => {
+            p.set("chat_id", cells.real(chat))
+            p.text("text", if said(l, "subject").is_empty() { words.clone() } else { "${said(l, "subject")}\n\n$words" })
+            if !keys.is_empty() { p.set("buttons", cells.list(keys)) }
+            if has_words { p.set("words_for", words_for.clone()) }
+            "task.comms.telegram_reply_requested"
+        }
+        .Tool { .. } => ""
+    }
+    if place.own { p.set("own", cells.truth(true)) }
+    if !approved.is_null() { p.set("approved", approved.clone()) }
+    next([emission(kind, p.done(), "letter:${said(l, "id")}", said(l, "trace"), .None)])
+}
+
+priv fn Desk.ask(mut d: Desk, l: std.json.Value, title: str) -> cells.Obj {
+    put(mut d.letters, l)
+    let trust = cells.child(l, "trust")
+    let doubt = match cells.str_in(trust, "level") ?? "" { "quarantined" => d.w.poisoned(), "low" => d.w.unchecked(cells.strs_in(trust, "reasons")), _ => "" }
+    // a table is not corrected by typing over it: whoever made it makes another one
+    let words = !(d.place(said(l, "to")) is .Some(p) && p.kind is .Partner { .. })
+    let detail: Vec<str> = [d.w.from(said(l, "from"))]
+    if !said(l, "subject").is_empty() { detail.push(d.w.subject(said(l, "subject"))) }
+    detail.push("")
+    detail.push(said(l, "text"))
+    if !doubt.is_empty() { detail.push(""); detail.push(doubt) }
+    let id = said(l, "id")
+    let p = cells.Obj.new()
+    p.text("id", "letter:$id")
+    p.text("title", title)
+    p.text("detail", std.text.join(detail, "\n"))
+    p.set("options", cells.texts(if words { [SEND, CORRECT, NO].to_vec() } else { [SEND, NO].to_vec() }))
+    let labels = cells.Obj.new()
+    labels.text(SEND, d.w.say("send"))
+    labels.text(CORRECT, d.w.say("correct"))
+    labels.text(NO, d.w.say("no"))
+    p.set("labels", labels.done())
+    if words { p.text("words_for", CORRECT); p.text("words_from", said(l, "text")) }
+    p.text("askedBy", said(l, "from"))
+    let s = cells.Obj.new()
+    s.text("kind", "letter")
+    s.text("letter", id)
+    p.set("subject", s.done())
+    next([emission("task.human.decision_requested", p.done(), "ask:$id", said(l, "trace"), .None)])
+}
+
+priv fn Desk.hold(mut d: Desk, l: std.json.Value) -> cells.Obj needs { std.sys.Fs, std.sys.Env } {
+    put(mut d.letters, l)
+    let id = said(l, "id")
+    let due = cells.ms_of(said(l, "due")) ?? d.now
+    let lines: Vec<str> = [d.w.goes(addressee(l), d.clock(due)), ""]
+    if !said(l, "subject").is_empty() { lines.push(d.w.subject(said(l, "subject"))); lines.push("") }
+    lines.push(said(l, "text"))
+    let out = d.tell_owner(l, std.text.join(lines, "\n"), "hold:$id", "$STOP$id")
+    let p = cells.Obj.new()
+    p.text("letter", id)
+    out.push(emission("task.comms.letter_due", p.done(), "due:$id", "", .Some(std.num.max(1000, due + GRACE_MS - d.now))))
+    next(out)
+}
+
+priv fn Desk.tell_owner(d: Desk, l: std.json.Value, words: str, key: str, stop: str) -> Vec<std.json.Value> {
+    let .Some(chat) = d.chat() else { return [] }
+    let p = cells.Obj.new()
+    p.set("chat_id", cells.real(chat))
+    p.text("text", words)
+    p.set("own", cells.truth(true))
+    if !stop.is_empty() { let b = cells.Obj.new(); b.text("text", d.w.say("stop")); b.text("code", stop); p.set("buttons", cells.list([b.done()])) }
+    [emission("task.comms.telegram_reply_requested", p.done(), key, said(l, "trace"), .None)]
+}
+
+/// One that is still here, or that this very message has closed before the process died.
+priv fn Desk.waiting(d: Desk, id: str) -> Option<std.json.Value> {
+    match find(d.letters, id) { .Some(l) => if said(l, "state") == "open" || said(l, "closedBy") == d.key { .Some(l) } else { .None }, .None => .None }
+}
+
+priv fn Desk.close(mut d: Desk, l: std.json.Value, state: str) {
+    let o = cells.Obj.of(l)
+    o.text("state", state)
+    o.text("closedBy", d.key)
+    o.text("closedAt", d.at)
+    put(mut d.letters, o.done())
+}
+
+/// The time on the owner's clock.
+priv fn Desk.clock(d: Desk, ms: i64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let zone = cells.str_in(d.ctx.config, "timezone") ?? "UTC"
+    let here = cells.clock_in(ms, .Some(zone)) ?? ms
+    stem.stamp(here)[11..16].clone()
+}
+
+pub fn letter(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random, std.sys.Env, stem.Now } fails { cells.Trouble } {
+    let now = stem.Now.ms()
+    let w = Words { ru: cells.str_in(ctx.config, "language") == .Some("ru") }
+    let book = read_places(cells.child(ctx.config, "places")) catch { ForPerson { why } => return cells.ask_person(why) }
+    let d = Desk { ctx: ctx.clone(), now, at: stem.stamp(now), key: if ctx.message_key.is_empty() { ctx.run_id.clone() } else { ctx.message_key.clone() }, w, book, letters: read_letters(ctx)? }
+    let out = try {
+        match ctx.kind {
+            "task.comms.send_requested" => d.came()?
+            "task.comms.letter_due" => d.due()?
+            "task.human.decided" => d.decided()?
+            "task.comms.answered" => d.pressed()
+            k => fail no("the courier does not know what to do with $k")
+        }
+    } catch { ForPerson { why } => return cells.ask_person(why) }
+    cells.save_json(letters_file(ctx), cells.list(tidy(d.letters, now)))?
+    cells.Done { output: out.done() }
+}
+
+/// What the run announces, and the end of a letter that an outside service took: it has left only now.
+pub fn conclude(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random, stem.Now } fails { cells.Trouble } {
+    let n = ctx.gave("letter")
+    if cells.there(n, "go") {
+        let now = stem.Now.ms()
+        let all = read_letters(ctx)?
+        for i in 0..all.len() {
+            if said(all[i], "id") != said(n, "letter") { continue }
+            let o = cells.Obj.of(all[i])
+            o.text("state", "gone")
+            o.text("closedBy", if ctx.message_key.is_empty() { ctx.run_id } else { ctx.message_key })
+            o.text("closedAt", stem.stamp(now))
+            all[i] = o.done()
+        }
+        cells.save_json(letters_file(ctx), cells.list(tidy(all, now)))?
+    }
+    let o = cells.Obj.new()
+    if cells.there(n, "emit") { o.set("emit", cells.child(n, "emit")) }
+    cells.Done { output: o.done() }
+}

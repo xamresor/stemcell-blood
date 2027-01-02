@@ -1,0 +1,37 @@
+/// Files: read whole, written so that a crash leaves the old one or the new one and never a half.
+namespace cells
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+
+pub fn parent_of(path: str) -> str { if (try path.rfind("/")) is .Ok(i) { path[0..i].clone() } else { "." } }
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { kind, path } => fail Trouble.Failed { message: "$path: $kind" }, std.Malformed { .. } => fail Trouble.Failed { message: "$path is no text" } }
+}
+
+pub fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { Trouble } {
+    let raw = read_text(path)?
+    try { normal(std.json.Value.parse(raw)?) } catch { std.json.Bad { at, .. } => fail Trouble.Failed { message: "$path is no JSON, from byte $at on" } }
+}
+
+/// The names that end in .json, in the order of their names.
+pub fn json_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return [] }
+    let names: Vec<str> = []
+    for e in all { if e.name.ends_with(".json") { names.push("$folder/${e.name}") } }
+    names.sort()
+    names
+}
+
+pub fn write_text(path: str, body: str) needs { std.sys.Fs } fails { Trouble } {
+    try { std.sys.Fs.make_dir_all(parent_of(path))?; std.sys.write_text(path, body)? } catch { std.sys.IoError { kind, path: at } => fail Trouble.Failed { message: "$at: $kind" } }
+}
+
+/// Written beside its place and then put there: `saveJson` of the release, two spaces and all.
+pub fn save_json(path: str, v: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let folder = parent_of(path)
+    let .Ok(salt) = try std.sys.Random.bytes(6) else { fail Trouble.Failed { message: "no random numbers" } }
+    let aside = "$folder/.${std.enc.hex_str(salt)}.tmp"
+    write_text(aside, pretty(v))?
+    try { std.sys.Fs.rename(aside, path)? } catch { std.sys.IoError { kind, .. } => fail Trouble.Failed { message: "$path: $kind" } }
+}

@@ -1,0 +1,206 @@
+/// cell-page: one worker from close by. What it is made of, how it is set up, what it has done and what it waits for. The same
+/// page, letter by letter, as genome/cell-page/steps/draw.mjs of the release.
+namespace cells.cell_page
+
+priv fn esc(s: str) -> str { cells.esc(s) }
+priv fn field(v: std.json.Value, name: str) -> str { cells.esc_in(v, name) }
+priv fn n(v: std.json.Value, name: str) -> f64 { cells.num_in(v, name) ?? 0.0 }
+priv fn shown(v: std.json.Value, name: str) -> str { cells.said(v, name, "") }
+
+priv fn ago(now: i64, iso: str) -> str {
+    if iso.is_empty() { return "never" }
+    let s = cells.ago(now, iso)
+    if s.ends_with(" ago") { s[0..s.len() - 4].clone() } else { s }
+}
+
+priv fn money(v: std.json.Value) -> str { match v.as_f64() { .Some(x) => cells.dollars(std.text.fmt_f64_fixed(x, if x >= 1.0 { 2 } else { 3 })), .None => "—" } }
+
+priv fn codes(all: Vec<str>) -> str { if all.is_empty() { "<span class=\"muted\">—</span>" } else { std.text.join(all.map { x => "<code>${cells.esc(x)}</code>" }, " ") } }
+priv fn codes_in(v: std.json.Value, name: str) -> str { codes(cells.strs_in(v, name)) }
+
+/// `a`, `b` and `c` with a mark between them, without the empty ones
+priv fn joined(all: Vec<str>, by: str) -> str { let out: Vec<str> = []; for x in all { if !x.is_empty() { out.push(x.clone()) } }; std.text.join(out, by) }
+
+priv fn percent(x: f64) -> str { "${cells.round(x * 100.0)}" }
+
+/// So many tries in a row have brought nothing, and nobody tries any more: how much of this step code can really give.
+priv fn given_up(c: std.json.Value) -> str {
+    if !cells.yes_in(c, "givenUp") || cells.str_in(c, "state") == .Some("off") { return "" }
+    let tries = "попыток подряд без пользы ${shown(c, "misses")}"
+    "<div class=\"warnc\">${match cells.num_in(c, "now") { .None => "кодом этот шаг не становится: $tries", .Some(x) => "дальше код не идёт: $tries, он даёт ${percent(x)}% ответов модели" }}</div>"
+}
+
+/// Who answers here: the model, or code that was written out of its answers. Silent while there is no code.
+priv fn who_answers(c: std.json.Value) -> str {
+    if c.is_null() { return "" }
+    let version = n(c, "version")
+    let code = if version != 0.0 { "код версии ${shown(c, "version")}" } else { "черновик кода" }
+    let checked = cells.child(c, "checked")
+    let goal = cells.child(c, "goal")
+    let exam = if cells.yes_in(checked, "exam") { ", с экзамена из них ${shown(checked, "exam")}" } else { "" }
+    let did = ": ${if n(checked, "judged") != 0.0 { "верно ${shown(checked, "matched")} из ${shown(checked, "judged")}$exam" } else { "сравнений ещё нет" }}, цель ${shown(goal, "goal")}% из ${shown(goal, "sample")}"
+    let own = "$did${match cells.num_in(c, "now") { .Some(x) => "; в последних прогонах он дал ${percent(x)}% ответов", .None => "" }}"
+    if cells.yes_in(c, "back") {
+        let why = match shown(c, "back") { "differs" => "он начал расходиться с ней", "question" => "её теперь спрашивают иначе", _ => "владелец поднял цель" }
+        return "<div class=\"warnc\">снова отвечает модель, $code доказывает себя заново ($why)$did</div>"
+    }
+    match cells.str_in(c, "state") ?? "" {
+        "on" => "<div class=\"okc\">отвечает $code$own; где он не уверен, спрашивают модель</div>"
+        "off" => "<div class=\"muted\">код здесь не отвечает: так решил владелец</div>"
+        _ => if version != 0.0 || cells.there(c, "now") { "<div class=\"muted\">отвечает модель, $code идёт рядом$own</div>" } else { "" }
+    }
+}
+
+priv fn step_row(st: std.json.Value, prompt_chars: f64, learning: std.json.Value) -> str {
+    let how = if cells.yes_in(st, "module") { "module <code>${field(st, "module")}</code>" } else if cells.yes_in(st, "worker") { "worker <code>${field(st, "worker")}</code>" } else if cells.yes_in(st, "view") { "view <code>${field(st, "view")}</code>" } else if cells.yes_in(st, "action") { "action <code>${field(st, "action")}</code>" } else if cells.str_in(st, "executor") == .Some("ai") { "the model" } else { "" }
+    let flags = joined([if cells.yes_in(st, "when") { "when <code>${field(st, "when")}</code>" } else { "" }, if cells.yes_in(st, "record") { "record → ${field(st, "record")}" } else { "" }, if cells.yes_in(st, "shapeOnly") { "shape-only" } else { "" }], " · ")
+    let words = shown(st, "prompt")
+    let long = cells.js_len(words)
+    let prompt = if words.is_empty() { "" } else if long.to_f64() <= prompt_chars { "<pre>${esc(words)}</pre>" } else { "<pre>${esc(cells.cut(words, prompt_chars.to_u64()))}…</pre><details class=\"prompt\"><summary>prompt · $long chars</summary><pre>${esc(words)}</pre></details>" }
+    "<tr><td><b>${field(st, "name")}</b></td><td><span class=\"ex ex-${field(st, "executor")}\">${field(st, "executor")}</span></td><td>$how${who_answers(learning)}${given_up(learning)}${if flags.is_empty() { "" } else { "<div class=\"muted\">$flags</div>" }}$prompt</td></tr>"
+}
+
+priv fn price_of(m: std.json.Value) -> str {
+    let s = joined([if cells.yes_in(m, "free") { "даром" } else { "" }, if cells.yes_in(m, "usdEach") { money(cells.child(m, "usdEach")) } else { "" }, if cells.yes_in(m, "countedEach") { "цена неизвестна, учтено ${money(cells.child(m, "countedEach"))}" } else { "" }, if cells.yes_in(m, "onPlan") && !cells.yes_in(m, "usdEach") { "по подписке" } else { "" }], " + ")
+    if s.is_empty() { "—" } else { s }
+}
+
+priv fn measured_row(name: str, x: std.json.Value, price: str, time_: str, note: str) -> str {
+    "<tr><td><b>${esc(name)}</b></td><td>${if n(x, "compared") != 0.0 { "${shown(x, "agreed")} из ${shown(x, "compared")}" } else { "—" }}</td><td>$price</td><td class=\"muted\">$time_</td><td class=\"muted\">$note</td></tr>"
+}
+
+/// Other models on this worker's own questions: who gives the same answer, for how much, how fast.
+priv fn measured_table(t: std.json.Value, now: i64) -> str {
+    let rows = ""
+    for m in cells.list_in(t, "models") {
+        let note = joined([if cells.yes_in(m, "self") { if shown(m, "name") == shown(t, "reference") { "с ней сравнивали" } else { "сравнивали с её же ответами" } } else { "" }, if cells.yes_in(m, "failed") { "не ответила: ${shown(m, "failed")}" } else { "" }, if cells.yes_in(m, "out") { field(m, "out") } else { "" }], " · ")
+        rows.push(measured_row(shown(m, "name"), m, esc(price_of(m)), match cells.num_in(m, "ms") { .Some(ms) => "${std.text.fmt_f64_fixed(ms / 1000.0, 1)} с", .None => "—" }, note))
+    }
+    if cells.yes_in(t, "code") { rows.push(measured_row("код", cells.child(t, "code"), "даром", "сразу", "")) }
+    "<div class=\"card\"><div class=\"muted\">шаг <code>${field(t, "step")}</code> · вопросов ${shown(t, "cases")} · ${esc(ago(now, shown(t, "at")))} назад · мерили по: ${field(t, "reference")}</div>\n<table><thead><tr><th>модель</th><th>согласна</th><th>один ответ</th><th>время</th><th></th></tr></thead><tbody>$rows</tbody></table>${if cells.yes_in(t, "stopped") { "<div class=\"warnc\">остановлен раньше: ${field(t, "stopped")}</div>" } else { "" }}</div>"
+}
+
+priv fn run_row(r: std.json.Value, now: i64) -> str {
+    let look = match shown(r, "outcome") { "ok" => "okc", "needs_human" => "warnc", _ => "badc" }
+    let wrong = cells.strs_in(r, "mistakes")
+    let price = shown(r, "price")
+    "<tr><td class=\"muted\" title=\"${field(r, "ts")}\">${esc(ago(now, shown(r, "ts")))}</td><td><span class=\"$look\">${field(r, "outcome")}</span></td><td><code>${field(r, "task")}</code>${if cells.yes_in(r, "steps") { "<div class=\"muted\">${field(r, "steps")}</div>" } else { "" }}${if wrong.is_empty() { "" } else { "<div class=\"badc\">${esc(std.text.join(wrong, "; "))}</div>" }}</td><td class=\"muted\">${shown(r, "evidence")}</td><td class=\"muted\">${esc(if price.is_empty() { "—" } else { price })}</td><td class=\"muted\">${if cells.there(r, "durationMs") { "${shown(r, "durationMs")}ms" } else { "—" }}</td></tr>"
+}
+
+priv fn event_row(e: std.json.Value, now: i64) -> str {
+    let look = match shown(e, "status") { "ok" => "okc", "needs_human" => "warnc", "skipped" => "muted", _ => "badc" }
+    "<tr><td class=\"muted\">${esc(ago(now, shown(e, "ts")))}</td><td><code>${field(e, "step")}</code></td><td class=\"muted\">${field(e, "executor")}</td><td><span class=\"$look\">${field(e, "status")}</span></td><td class=\"muted\">${shown(e, "ms")}ms${if cells.yes_in(e, "price") { " · ${field(e, "price")}" } else { "" }}${if cells.yes_in(e, "note") { " · ${field(e, "note")}" } else { "" }}</td></tr>"
+}
+
+/// The first card: who it is and what it may do
+priv fn who_it_is(a: std.json.Value) -> str {
+    if a.is_null() { return "<div class=\"muted\">манифест недоступен этой установке — показаны только события журнала</div>" }
+    let out = "<div class=\"kv\">\n<div>домен</div><div>${field(a, "domain")}${if cells.yes_in(a, "version") { " · v${field(a, "version")}" } else { "" }}</div>\n"
+    if cells.yes_in(a, "workflow") { out.push("<div>цепочка</div><div>${field(a, "workflow")}</div>") }
+    out.push("\n<div>в этой установке</div><div>${if cells.yes_in(a, "enabled") { "<span class=\"okc\">включена</span>" } else { "<span class=\"warnc\">выключена</span>" }}</div>\n<div>берёт</div><div>${codes_in(a, "consumes")}</div>\n<div>отдаёт</div><div>${codes_in(a, "produces")}</div>\n")
+    out.push("<div>эффекты</div><div>${if cells.strs_in(a, "effects").is_empty() { "<span class=\"muted\">никаких — ничего не покидает машину</span>" } else { codes_in(a, "effects") }}</div>\n<div>нужно от среды</div><div>${codes_in(a, "needs")}</div>\n")
+    if cells.yes_in(a, "budget") { out.push("<div>бюджет</div><div>до ${money(cells.child(cells.child(a, "budget"), "maxUsdPerRun"))} за прогон</div>") }
+    out.push("\n")
+    if cells.yes_in(a, "health") {
+        let h = cells.child(a, "health")
+        let parts: Vec<str> = []
+        for name in ["env", "config", "paths", "commands"] { if cells.yes_in(h, name) { parts.push("$name ${codes_in(h, name)}") } }
+        out.push("<div>готовность</div><div>${std.text.join(parts, "<br>")}</div>")
+    }
+    out.push("\n")
+    if cells.yes_in(a, "serve") { out.push("<div>страницы</div><div>${std.text.join(cells.list_in(a, "serve").map { r => "<code>${field(r, "kind")} ${field(r, "path")}</code>" }, " ")}</div>") }
+    out.push("\n</div>")
+    out
+}
+
+priv fn pill(look: str, words: str) -> str { "<span class=\"pill $look\">$words</span>" }
+
+priv fn counters(s: std.json.Value, now: i64) -> str {
+    if s.is_null() { return "" }
+    let hourly = if cells.yes_in(s, "maxRunsPerHour") { "<span class=\"pill\">${shown(s, "runsLastHour")}/${shown(s, "maxRunsPerHour")} прогонов в час</span>" } else { "" }
+    "<div class=\"card\"><span class=\"pill\">очередь ${shown(s, "backlog")}</span>${pill(if cells.yes_in(s, "dead") { "badc" } else { "" }, "мёртвых ${shown(s, "dead")}")}${pill(if cells.yes_in(s, "waitingForAPerson") { "warnc" } else { "" }, "ждёт человека ${shown(s, "waitingForAPerson")}")}$hourly<span class=\"pill\">последнее событие ${esc(ago(now, shown(s, "lastEventTs")))}</span></div>"
+}
+
+priv fn steps_card(a: std.json.Value, learning: Vec<std.json.Value>, prompt_chars: f64) -> str {
+    let rows = ""
+    for st in cells.list_in(a, "steps") {
+        let its = std.json.Value.Null
+        for l in learning { if its.is_null() && cells.str_in(l, "step") == cells.str_in(st, "name") { its = l.clone() } }
+        rows.push(step_row(st, prompt_chars, its))
+    }
+    let files = cells.strs_in(a, "files")
+    "<div class=\"card\"><table><thead><tr><th>шаг</th><th>кто делает</th><th>чем · когда · что остаётся</th></tr></thead><tbody>$rows</tbody></table>\n<div class=\"muted\" style=\"margin-top:8px\">файлы в <code>steps/</code>: ${if files.is_empty() { "нет — клетка целиком из объявлений" } else { codes(files) }}</div></div>"
+}
+
+pub fn render(view: std.json.Value, now: i64, prompt_chars: f64, recent_runs: f64) -> str {
+    let name = shown(view, "name")
+    let a = cells.child(view, "anatomy")
+    let head = "$HEAD${esc(if name.is_empty() { "клетка" } else { name })}$STYLE"
+    let nav = "<a class=\"nav\" href=\"/cell/dashboard/\">← обзор</a><a class=\"nav\" href=\"/cell/human-inbox/\">✋ входящие</a>"
+    if name.is_empty() { return "$head<h1>клетка $nav</h1><div class=\"card muted\">какая клетка? — откройте страницу как <code>?cell=&lt;имя&gt;</code>, или перейдите по строке из обзора</div></body></html>" }
+    if !cells.yes_in(view, "found") { return "$head<h1>${esc(name)} $nav</h1><div class=\"card muted\">такой клетки нет ни в реестре, ни в журнале этой установки</div></body></html>" }
+
+    let made = ""
+    if !a.is_null() {
+        made.push("<h2>из чего состоит</h2>${steps_card(a, cells.list_in(view, "learning"), prompt_chars)}")
+        let words = cells.strs_in(a, "corrections")
+        if !words.is_empty() { made.push("<h2>что сказал владелец</h2><div class=\"card\"><ul>${std.text.join(words.map { c => "<li>${esc(c)}</li>" }, "")}</ul><div class=\"muted\">модель читает это перед каждым ответом · изменить: <code>stem-cell correct ${esc(name)}</code></div></div>") }
+        let trials = cells.list_in(a, "measured")
+        if !trials.is_empty() { made.push("<h2>замер на разных моделях</h2>${std.text.join(trials.map { t => measured_table(t, now) }, "")}<div class=\"muted\">повторить: <code>stem-cell measure ${esc(name)}/&lt;шаг&gt;</code> · выбрать: <code>stem-cell models use &lt;модель&gt; --for ${esc(name)}</code></div>") }
+        let layers = cells.child(a, "layers")
+        let pills = ""
+        for k in ["organism", "cell", "localOrganism", "localCell"] { pills.push(pill(if cells.yes_in(layers, k) { "okc" } else { "muted" }, k)) }
+        made.push("<h2>как настроена</h2><div class=\"card\"><pre class=\"cfg\">${esc(cells.pretty(cells.child(a, "config")))}</pre><div class=\"muted\" style=\"margin-top:8px\">слои: $pills · значения под ключами, похожими на секрет, скрыты</div></div>")
+    }
+
+    let all_runs = cells.list_in(view, "runs")
+    let runs = ""
+    for i in 0..all_runs.len() { if i.to_f64() < recent_runs { runs.push(run_row(all_runs[i], now)) } }
+    let runs_card = if runs.is_empty() { "<div class=\"card muted\">записей о прогонах в этой установке пока нет</div>" } else { "<div class=\"card\"><table><thead><tr><th>когда</th><th>исход</th><th>задача · шаги</th><th>файлов</th><th>цена</th><th>время</th></tr></thead><tbody>$runs</tbody></table></div>" }
+
+    let events = cells.list_in(view, "recent")
+    events.reverse()
+    let events_card = if events.is_empty() { "<div class=\"card muted\">журнал по этой клетке пуст</div>" } else { "<div class=\"card\"><table><thead><tr><th>когда</th><th>шаг</th><th>кто</th><th>статус</th><th></th></tr></thead><tbody>${std.text.join(events.map { e => event_row(e, now) }, "")}</tbody></table></div>" }
+
+    let steady: Vec<str> = []
+    for x in cells.list_in(view, "stability") { if cells.num_in(x, "measured") is .Some(m) { steady.push("<code>${field(x, "step")} ${percent(m)}%</code>") } }
+    let stab = if steady.is_empty() { "" } else { "<div class=\"muted\" style=\"margin:-4px 0 10px\">стабильность по шагам: ${std.text.join(steady, " ")}</div>" }
+
+    let open = cells.list_in(view, "waiting")
+    let waiting = if open.is_empty() { "" } else { "<h2>ждёт человека</h2><div class=\"card\"><ul>${std.text.join(open.map { w => "<li><code>${field(w, "runId")}</code> ${field(w, "note")} <span class=\"muted\">${esc(ago(now, shown(w, "ts")))}</span></li>" }, "")}</ul></div>" }
+
+    "$head\n<h1>🧬 ${esc(name)} $nav</h1>\n${counters(cells.child(view, "summary"), now)}\n<h2>кто это</h2><div class=\"card\">${who_it_is(a)}</div>\n$made\n<h2>прогоны</h2>$runs_card\n<h2>журнал</h2>$stab$events_card\n$waiting\n</body></html>"
+}
+
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let view = ctx.gave("look")
+    let page = "${ctx.paths.cell_out}/cell.html"
+    cells.write_text(page, render(view, stem.Now.ms(), cells.num_in(ctx.config, "promptChars") ?? 600.0, cells.num_in(ctx.config, "recentRuns") ?? 30.0))?
+    let o = cells.Obj.new()
+    o.text("cell", shown(view, "name"))
+    o.set("found", cells.truth(cells.yes_in(view, "found")))
+    o.whole("steps", cells.list_in(cells.child(view, "anatomy"), "steps").len().to_i64())
+    o.whole("runs", cells.list_in(view, "runs").len().to_i64())
+    cells.Done { output: o.done(), evidence: [page] }
+}
+
+priv const HEAD: str = r##"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stem-cell · "##
+priv const STYLE: str = r##"</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--warn:#d29922;--bad:#f85149;--ok:#3fb950;--accent:#58a6ff}
+@media (prefers-color-scheme: light){:root{--bg:#f6f8fa;--panel:#fff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76}}
+*{box-sizing:border-box}body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;max-width:1100px}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:13px;margin:22px 0 8px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}.nav{font-size:12px;margin-left:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;overflow-x:auto}
+.muted{color:var(--muted)}.okc{color:var(--ok)}.warnc{color:var(--warn)}.badc{color:var(--bad)}
+code{background:rgba(110,118,129,.2);padding:1px 5px;border-radius:4px;font-size:12.5px}
+table{border-collapse:collapse;width:100%}th{color:var(--muted);text-align:left;font-weight:normal;font-size:12px}
+th,td{padding:6px 8px;border-top:1px solid var(--border);vertical-align:top}thead th{border-top:0}
+.kv{display:grid;grid-template-columns:150px 1fr;gap:4px 12px}.kv div:nth-child(odd){color:var(--muted)}
+.ex{padding:1px 7px;border-radius:10px;font-size:12px;border:1px solid var(--border)}.ex-ai{color:#d2a8ff;border-color:#d2a8ff}.ex-code{color:var(--ok);border-color:var(--ok)}.ex-observe{color:var(--accent);border-color:var(--accent)}
+details.prompt{margin-top:6px}details.prompt summary{cursor:pointer;color:var(--muted);font-size:12px}details.prompt pre{white-space:pre-wrap;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px;font-size:12px;max-height:480px;overflow:auto}
+pre.cfg{white-space:pre-wrap;margin:0;font-size:12px}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;border:1px solid var(--border);margin-right:6px}
+</style></head><body>"##

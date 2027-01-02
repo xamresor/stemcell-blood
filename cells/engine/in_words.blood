@@ -1,0 +1,44 @@
+/// A table as a person reads it, in a question and in a mail (in-words.ts of the courier and of the partner-gateway). Nothing is
+/// left out: a person says yes to what is signed, so a sign that no screen shows is written as its number.
+namespace cells
+
+/// Control and format signs, the two line ends of Unicode, private ones and ones that do not exist: `[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]`.
+priv fn hidden_signs() -> Option<regex.PcreMatcher> { let r: Option<regex.PcreMatcher> = try regex.compile_pcre(r#"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]"#); r }
+
+priv fn plain(v: std.json.Value) -> str {
+    let .Str { value } = v else { return std.json.encode(v) }
+    let .Some(re) = hidden_signs() else { return std.json.encode(v) }
+    if !value.is_empty() && value == value.trim() && re.captures_at(value, 0).is_none() { return value.clone() }
+    let out = ""
+    for c in std.json.encode(v).chars() {
+        let n: u32 = c
+        let one = ""
+        one.push_char(c)
+        if re.captures_at(one, 0).is_some() { out.push("\\u{${hex_of(n)}}") } else { out.push(one) }
+    }
+    out
+}
+
+pub fn hex_of(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let x = n
+    while x > 0 || out.is_empty() { let d = (x % 16).to_u64(); out = "${digits[d..d + 1]}$out"; x = x / 16 }
+    out
+}
+
+pub fn is_table(v: std.json.Value) -> bool { v is .Object { keys, .. } && keys.len() > 0 || v is .List { items } && items.len() > 0 }
+
+pub fn in_words(v: std.json.Value, deep: u64 = 0) -> str {
+    let pad = "  ".repeat(deep)
+    if !is_table(v) { return "$pad${plain(v)}" }
+    let lines: Vec<str> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let x = values.get(i).clone()
+            let k = plain(text(keys.get(i)))
+            lines.push(if is_table(x) { "$pad$k:\n${in_words(x, deep + 1)}" } else { "$pad$k: ${plain(x)}" })
+        }
+    } else { for x in items_of(v) { lines.push("$pad- ${in_words(x, deep + 1).trim_start()}") } }
+    std.text.join(lines, "\n")
+}

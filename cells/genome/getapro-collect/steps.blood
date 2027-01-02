@@ -1,0 +1,215 @@
+/// getapro-collect: what is new among the jobs of a marketplace. The same cards, files and words as
+/// genome/getapro-collect/steps/*.ts of the release.
+namespace cells.getapro_collect
+
+priv fn part(pattern: str, s: str, any_case: bool = false) -> str { match cells.find_in(pattern, s, any_case) { .Some(f) => f.parts[1].clone(), .None => "" } }
+
+priv fn attr(tag: str, name: str) -> str { part("$name=\"([^\"]*)\"", tag).trim().clone() }
+
+/// The listing of a category as cards, or why it is none: a category lists its old jobs too, so an empty page is no "nothing new".
+fn parse_listing(category: str, html: str, origin: str) -> Result<Vec<std.json.Value>, str> {
+    let starts = cells.all_in(r#"<div class="job-list-item[^"]*"[^>]*>"#, html)
+    if starts.is_empty() { return .Err("$category: ${cells.js_len(html)} bytes and no .job-list-item — the layout changed, or this is not the listing") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..starts.len() {
+        let tag = starts[i].parts[0].clone()
+        let body = html[starts[i].hi..if i + 1 < starts.len() { starts[i + 1].lo } else { html.len() }].clone()
+        let id = attr(tag, "data-id")
+        if cells.find_in(r#"^\d+$"#, id).is_none() { return .Err("$category: a card without a numeric data-id — the listing layout changed") }
+        let raw: Option<Vec<u8>> = try std.enc.base64_decode_vec_with(attr(tag, "data-href"), .Standard, .Lenient)
+        let path = match raw { .Some(b) => std.text.from_utf8_lossy(b), .None => "" }
+        if path.is_empty() { path = "/job/details/$id" }
+        let day = attr(tag, "data-variant")
+        let o = cells.Obj.new()
+        o.text("id", id)
+        o.text("url", "$origin${if path.starts_with("/") { "" } else { "/" }}$path")
+        o.text("title", cells.text_of(attr(tag, "data-name"), false))
+        o.text("snippet", cells.text_of(part(r#"<div class="job-list__content">\s*<p>([\s\S]*?)</p>"#, body), false))
+        o.text("service", cells.text_of(part(r#"class="bg-icon">([\s\S]*?)</i>"#, body), false))
+        o.text("city", cells.text_of(attr(tag, "data-brand"), false))
+        o.text("price", cells.text_of(part(r#"<li class="price"><i>([\s\S]*?)</i>"#, body), false))
+        o.text("publishedIso", match cells.find_in(r#"^(\d{2})\.(\d{2})\.(\d{4})$"#, day) { .Some(f) => "${f.parts[3]}-${f.parts[2]}-${f.parts[1]}T00:00:00.000Z", .None => "" })
+        o.text("status", part(r#"cat-badge (\w+)"#, body))
+        o.text("category", category)
+        out.push(o.done())
+    }
+    .Ok(out)
+}
+
+priv fn fact(html: str, name: str) -> str { cells.text_of(part("<dt>\\s*$name[^<]*</dt>\\s*<dd[^>]*>([\\s\\S]*?)</dd>", html, true), false) }
+
+fn read_job(html: str) -> Result<std.json.Value, str> {
+    if cells.js_len(html) < 500 { return .Err("page too short (${cells.js_len(html)} bytes)") }
+    let .Some(intro) = cells.inside_of(html, r#"<div[^>]*class="tab-intro"[^>]*>"#) else { return .Err("no .tab-intro on the page — the job layout changed or the job is gone") }
+    let text = cells.text_of(intro, false)
+    if cells.js_len(text) < 20 { return .Err(".tab-intro held ${cells.js_len(text)} characters of text") }
+    // the form's sub-type is printed as the last line of the description
+    let lines: Vec<str> = []
+    for l in text.split("\n") { if !l.trim().is_empty() { lines.push(l.trim().clone()) } }
+    let last = if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }
+    let o = cells.Obj.new()
+    o.text("title", cells.text_of(part(r#"od-title-service">([\s\S]*?)</span>"#, html, true), false))
+    o.text("text", text)
+    o.text("service", fact(html, "Pakalpojums"))
+    o.text("startDate", fact(html, "Uzsākt"))
+    o.text("city", fact(html, "Darba vieta"))
+    let views = part(r#"Skatījumi:\s*(\d+)"#, html)
+    if !views.is_empty() { o.set("views", cells.real(std.num.parse_f64(views) ?? 0.0)) }
+    o.text("status", part(r#"cat-badge (\w+)"#, html))
+    o.text("subtype", if lines.len() > 1 && cells.js_len(last) < 80 && !last.ends_with(".") && !last.ends_with("!") && !last.ends_with("?") { last } else { "" })
+    .Ok(o.done())
+}
+
+priv fn page(ctx: cells.Ctx, url: str, file: str) -> Result<str, str> needs { std.sys.Fs, cells.Web } fails { cells.Trouble } {
+    let folder = cells.pages_folder(ctx)
+    if !folder.is_empty() { return if cells.exists("$folder/$file") { .Ok(cells.read_text("$folder/$file")?) } else { .Err("fixture missing: $file") } }
+    cells.read_page(url, [("user-agent", cells.str_in(ctx.config, "userAgent") ?? "stem-cell/leads (+contact: the machine owner)")])
+}
+
+priv fn gap(name: str, of: str, why: str) -> std.json.Value { let o = cells.Obj.new(); o.text(name, of); o.text("why", why); o.done() }
+
+priv fn pause(ctx: cells.Ctx) needs { std.sys.Clock } {
+    let ms = (cells.num_in(ctx.config, "minIntervalMs") ?? 1500.0).to_i64()
+    if ms > 0 && cells.pages_folder(ctx).is_empty() { std.time.sleep(std.time.millis(ms)) }   // one request at a time: we are a guest here
+}
+
+pub fn fetch(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Clock, stem.Now, cells.Web } fails { cells.Trouble } {
+    let categories = cells.strs_in(ctx.config, "categories")
+    let at = stem.stamp(stem.Now.ms())
+    let origin = cells.str_in(ctx.config, "origin") ?? "https://getapro.lv"
+    if origin.ends_with("/") { origin = origin[0..origin.len() - 1].clone() }
+    let cards: Vec<std.json.Value> = []
+    let unreachable: Vec<std.json.Value> = []
+    let per: Vec<std.json.Value> = []
+    let unread: Vec<str> = []
+    for i in 0..categories.len() {
+        let c = categories[i].clone()
+        let start = stem.Now.ms()
+        if i > 0 { pause(ctx) }
+        let n = 0u64
+        let bytes = 0u64
+        match page(ctx, "$origin/job/index/$c", "listing-$c.html")? {
+            .Err(why) => unreachable.push(gap("category", c, why))
+            .Ok(html) => {
+                bytes = cells.js_len(html)
+                match parse_listing(c, html, origin) { .Ok(l) => { n = l.len(); for x in l { cards.push(x.clone()) } }, .Err(why) => unread.push(why.clone()) }
+            }
+        }
+        let o = cells.Obj.new()
+        o.text("category", c)
+        o.whole("cards", n.to_i64())
+        o.whole("ms", stem.Now.ms() - start)
+        o.whole("bytes", bytes.to_i64())
+        per.push(o.done())
+    }
+    let o = cells.Obj.new()
+    o.set("cards", cells.list(cards))
+    o.set("unreachable", cells.list(unreachable))
+    o.set("perCategory", cells.list(per))
+    o.text("readAtIso", at)
+    let person: Option<str> = if categories.is_empty() { .Some("config.categories is empty — this instance has no GetaPro categories to watch") }
+        else if !unread.is_empty() { .Some("P1-GETAPRO-PARSE-EMPTY: GetaPro answered but the parser understood nothing: ${std.text.join(unread, "; ")}") }
+        else if unreachable.len() == categories.len() { .Some("every GetaPro category was unreachable: ${std.text.join(unreachable.map { u => "${cells.said(u, "category", "")} (${cells.said(u, "why", "")})" }, "; ")}") }
+        else { .None }
+    cells.Done { output: o.done(), person }
+}
+
+pub fn pick(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let f = ctx.gave("fetch")
+    if f.is_null() { return cells.Done { output: .Null, person: .Some("the fetch step produced nothing — nothing to pick from") } }
+    let file = cells.seen_file(ctx)
+    let seen = cells.read_seen(file)?
+    // one job may stand in two categories: the place of the first, the words of the last
+    let unique: Vec<std.json.Value> = []
+    for c in cells.list_in(f, "cards") {
+        let known = false
+        for i in 0..unique.len() { if cells.str_in(unique[i], "id") == cells.str_in(c, "id") { unique[i] = c.clone(); known = true } }
+        if !known { unique.push(c.clone()) }
+    }
+    let open = unique.filter { c => cells.str_in(c, "status") == .Some("Approved") }
+    let fresh = open.filter { c => !seen.contains(cells.said(c, "id", "")) }
+    let o = cells.Obj.new()
+    o.set("fresh", cells.list(fresh))
+    o.whole("read", unique.len().to_i64())
+    o.whole("alreadySeen", (open.len() - fresh.len()).to_i64())
+    o.whole("closed", (unique.len() - open.len()).to_i64())
+    o.text("seenFile", file)
+    for k in ["perCategory", "unreachable", "readAtIso"] { o.set(k, cells.child(f, k)) }
+    cells.Done { output: o.done() }
+}
+
+/// A page that cannot be read does not drop the job: its card goes on, and the failure is counted.
+pub fn enrich(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Clock, stem.Now, cells.Web } fails { cells.Trouble } {
+    let p = ctx.gave("pick")
+    if p.is_null() { return cells.Done { output: .Null, person: .Some("the pick step produced nothing — nothing to enrich") } }
+    let pages = cells.Obj.new()
+    let failed: Vec<std.json.Value> = []
+    let start = stem.Now.ms()
+    if cells.bool_in(ctx.config, "readPages") != .Some(false) {
+        let most = (cells.num_in(ctx.config, "maxPagesPerRun") ?? 25.0).to_i64()
+        let fresh = cells.list_in(p, "fresh")
+        for i in 0..fresh.len() {
+            if i.to_i64() >= most { break }
+            if i > 0 { pause(ctx) }
+            let id = cells.said(fresh[i], "id", "")
+            let job: Result<std.json.Value, str> = match page(ctx, cells.said(fresh[i], "url", ""), "job-$id.html")? { .Ok(h) => read_job(h), .Err(why) => .Err(why.clone()) }
+            match job { .Ok(j) => pages.set(id, j.clone()), .Err(why) => failed.push(gap("id", id, why)) }
+        }
+    }
+    let o = cells.Obj.of(p)
+    o.set("pages", pages.done())
+    o.set("pagesFailed", cells.list(failed))
+    o.whole("pageMs", stem.Now.ms() - start)
+    cells.Done { output: o.done() }
+}
+
+/// What the page says, else what the card says.
+priv fn first_said(page: std.json.Value, card: std.json.Value, name: str) -> str { let v = cells.str_in(page, name) ?? ""; if v.is_empty() { cells.said(card, name, "") } else { v } }
+
+/// The single writer: remembers the jobs, and hands them on in the shape that the workers after it know.
+pub fn commit(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random } fails { cells.Trouble } {
+    let e = ctx.gave("enrich")
+    if e.is_null() { return cells.Done { output: .Null, person: .Some("the enrich step produced nothing — nothing to commit") } }
+    let pages = cells.child(e, "pages")
+    let fresh: Vec<std.json.Value> = []
+    for c in cells.list_in(e, "fresh") {
+        let p = cells.child(pages, cells.said(c, "id", ""))
+        let start = cells.str_in(p, "startDate") ?? ""
+        let o = cells.Obj.new()
+        o.set("id", cells.child(c, "id"))
+        o.text("source", "getapro")
+        o.set("url", cells.child(c, "url"))
+        o.text("title", first_said(p, c, "title"))
+        o.set("body", cells.child(c, "snippet"))
+        if !p.is_null() { o.set("fullText", cells.child(p, "text")) }
+        o.text("bodyKind", if p.is_null() { "metadata-only" } else { "text" })
+        o.set("publishedIso", cells.child(c, "publishedIso"))
+        o.text("company", "")
+        o.text("schedule", if start.is_empty() { "" } else { "Uzsākt: $start" })
+        o.text("category", first_said(p, c, "service"))
+        o.text("city", first_said(p, c, "city"))
+        o.text("startDate", start)
+        o.text("subtype", cells.str_in(p, "subtype") ?? "")
+        o.set("price", cells.child(c, "price"))
+        if cells.there(p, "views") { o.set("views", cells.child(p, "views")) }
+        fresh.push(o.done())
+    }
+    let file = cells.said(e, "seenFile", "")
+    cells.save_seen(file, fresh, (cells.num_in(ctx.config, "seenKeep") ?? 4000.0).to_i64())?
+    let c = cells.Obj.new()
+    c.set("read", cells.child(e, "read"))
+    c.whole("fresh", fresh.len().to_i64())
+    c.set("alreadySeen", cells.child(e, "alreadySeen"))
+    c.whole("enriched", if pages is .Object { keys, .. } { keys.len().to_i64() } else { 0 })
+    c.whole("pagesFailed", cells.list_in(e, "pagesFailed").len().to_i64())
+    let t = cells.Obj.new()
+    t.set("pageMs", cells.child(e, "pageMs"))
+    let o = cells.Obj.new()
+    o.text("source", "getapro")
+    o.set("fresh", cells.list(fresh))
+    o.set("counts", c.done())
+    o.set("pagesFailed", cells.child(e, "pagesFailed"))
+    o.set("timing", t.done())
+    o.set("readAtIso", cells.child(e, "readAtIso"))
+    cells.Done { output: o.done(), evidence: [file] }
+}

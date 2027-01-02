@@ -1,0 +1,54 @@
+/// Takes a parcel to the partner's door and brings back what was said there, as a message of A2A over HTTP. Whatever answers
+/// there is a stranger until its receipt is checked: its words are cut short, and it cannot send us on to another address.
+namespace cells.partner_gateway
+
+enum Said {
+    /// a parcel that says "we have it"; the caller checks whose it is
+    Receipt { text: str }
+    /// they have it not, and will not have it when it comes again
+    Refused { why: str }
+    /// nobody was there, or it was too much at the moment
+    Later { why: str }
+}
+
+/// What a screen shows, in one line and not too long.
+priv fn shown(text: str) -> str {
+    let re: Option<regex.PcreMatcher> = try regex.compile_pcre(r#"[^\p{L}\p{M}\p{N}\p{P}\p{S}]+"#)
+    let .Some(signs) = re else { return "" }
+    let out = ""
+    let from = 0u64
+    while signs.captures_at(text, from) is .Some(c) {
+        let .Some(s) = c[0] else { break }
+        out.push(text[from..s.lo])
+        out.push(" ")
+        from = s.hi
+    }
+    out.push(text[from..text.len()])
+    cells.cut(out.trim(), 300)
+}
+
+fn carry(url: str, id: str, parcel: str) -> Said needs { cells.Web } {
+    let base = url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let part = cells.Obj.new()
+    part.text("text", parcel)
+    part.text("mediaType", MEDIA_TYPE)
+    let m = cells.Obj.new()
+    m.text("messageId", id)
+    m.text("role", "ROLE_USER")
+    m.set("parts", cells.list([part.done()]))
+    let o = cells.Obj.new()
+    o.set("message", m.done())
+    let q = cells.WebAsk { method: "POST", url: "$base/message:send", timeout_ms: 20_000, most: 20_000, body: .Some(std.json.encode(o.done())), headers: [("content-type", "application/a2a+json"), ("accept", "application/a2a+json"), ("a2a-version", "1.0")] }
+    let a = cells.Web.ask(q) catch { e => return .Later { why: shown(if e.late { "The operation was aborted due to timeout" } else if e.why.starts_with("the answer is longer") { "the answer is far too long for a receipt" } else { "fetch failed: ${e.why}" }) } }
+    if a.status == 301 || a.status == 302 || a.status == 303 || a.status == 307 || a.status == 308 { return .Later { why: "fetch failed: unexpected redirect" } }
+    let said = a.json()
+    if a.status >= 500 || a.status == 408 || a.status == 425 || a.status == 429 { return .Later { why: "it answered ${a.status}" } }
+    if a.status >= 400 { return .Refused { why: match cells.str_in(cells.child(said, "error"), "message") { .Some(w) => shown(w), .None => "it answered ${a.status}" } } }
+    for p in cells.list_in(cells.child(said, "message"), "parts") {
+        if cells.str_in(p, "mediaType") != .Some(MEDIA_TYPE) { continue }
+        if cells.str_in(p, "text") is .Some(t) { return .Receipt { text: t } }
+        break
+    }
+    .Refused { why: "what answers there gives no receipt, so it is no door of Stem Cell" }
+}

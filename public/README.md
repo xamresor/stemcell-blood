@@ -3,12 +3,12 @@
 One program that shows a running Stem Cell in the browser: what waits for each worker, what gave up, which steps failed, what was
 spent. You can send a message again that gave up, and stop the workers for a while. It keeps a journal of who pressed what.
 
-It is the first part of Stem Cell in Blood that you can run. The workers themselves are still those of the release on Node, so
+It is the first part of Stem Cell in Blood that you can run. The archive holds the panel only, the workers are still those of the release, so
 you need an [installed Stem Cell](https://stemcell.sereda.lv/#install), 3.36 or 3.37.
 
 ## You need
 
-Linux on x86-64 with glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39 and later. No Node for the panel itself.
+Linux on x86-64 with glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39 and later. Nothing else is needed for the panel itself.
 
 ## Start
 

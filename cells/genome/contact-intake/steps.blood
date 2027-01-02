@@ -1,0 +1,358 @@
+/// contact-intake: a note of the owner becomes cards, or a question back to him. A model reads the note, code writes the cards.
+/// The same rules and words as genome/contact-intake/steps/*.ts of the release.
+namespace cells.contact_intake
+
+priv const ACTIVITIES: [str; 5] = ["call", "email", "meeting", "note", "stage_move"]
+
+/// A list of words from the settings, or the usual ones when it is empty or holds something else.
+pub fn words_of(config: std.json.Value, name: str, usual: [str]) -> Vec<str> {
+    let all = cells.list_in(config, name)
+    let out: Vec<str> = []
+    for x in all { if x.as_str() is .Some(s) && !cells.trimmed(s).is_empty() { out.push(cells.trimmed(s)) } }
+    if out.is_empty() || out.len() != all.len() { usual.to_vec() } else { out }
+}
+
+pub fn vocabulary(config: std.json.Value) -> std.json.Value {
+    let o = cells.Obj.new()
+    o.set("stages", cells.texts(words_of(config, "stages", ["Sourced", "Contacted", "Screening", "Submitted to Client", "Interview", "Offer", "Placed"])))
+    o.set("engagementTypes", cells.texts(words_of(config, "engagementTypes", ["retained", "contingent"])))
+    o.set("relationshipLevels", cells.texts(words_of(config, "relationshipLevels", [])))
+    o.done()
+}
+
+/// `list.slice(-limit)`: a limit of 0 or one that is no number keeps all
+priv fn from_end(many: u64, limit: f64) -> u64 {
+    let n = if limit != limit { 0.0 } else { std.f64.trunc(limit) }
+    if n == 0.0 || n >= many.to_f64() { 0 } else if n > 0.0 { many - n.to_u64() } else { std.num.min((-n).to_u64(), many) }
+}
+
+pub fn brief(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let .Some(dir) = cells.book_folder(ctx) else { return cells.hand_over("this instance has not said where the картотека lives: set `dataDir` in out/config/cells/contact-intake.json — the cartridge deliberately ships without it") }
+    let note = cells.trimmed(cells.said(ctx.input, "text", ""))
+    let v = vocabulary(ctx.config)
+    let book = cells.read_book(dir)?
+    let limit = cells.setting(ctx.config, "knownLimit", 200.0)
+    let firms = cells.by_id(book.companies) { c => cells.word(c, "name") }
+    let people: Vec<str> = []
+    let lines: Vec<str> = []
+    for i in from_end(book.people.len(), limit)..book.people.len() {
+        let p = book.people[i]
+        people.push(cells.full_name(p))
+        let title = if cells.truthy(p, "current_title") { ", ${cells.word(p, "current_title")}" } else { "" }
+        let firm = if cells.truthy(p, "current_company_id") { let id = cells.word(p, "current_company_id"); " @ ${firms.get(id) ?? id}" } else { "" }
+        lines.push("- ${cells.word(p, "first_name")} ${cells.word(p, "last_name")}$title$firm")
+    }
+    let all: Vec<str> = []
+    for c in book.companies { let n = cells.word(c, "name"); if !all.contains(n) { all.push(n) } }
+    let known = all.slice(from_end(all.len(), limit), all.len())
+    let levels = cells.strs_in(v, "relationshipLevels")
+    let o = cells.Obj.new()
+    o.whole("sent", if note.is_empty() { 0 } else { 1 })
+    o.text("today", cells.pipeline_tracker.local_day(ctx.config)?)
+    o.text("from", cells.said(ctx.input, "from", "owner"))
+    o.text("text", note)
+    o.text("vocabularyText", "stages (in order; the last is terminal): ${std.text.join(cells.strs_in(v, "stages"), " → ")}\nengagementTypes: ${std.text.join(cells.strs_in(v, "engagementTypes"), " | ")}\n${if levels.is_empty() { "relationshipLevels: (none — always null)" } else { "relationshipLevels (in order): ${std.text.join(levels, " → ")}" }}\nactivityTypes: ${std.text.join(ACTIVITIES.to_vec(), " | ")}")
+    o.text("knownText", "${if lines.is_empty() { "people: (the book is empty)" } else { "people:\n${std.text.join(lines, "\n")}" }}\n${if known.is_empty() { "organisations: (none yet)" } else { "organisations:\n- ${std.text.join(known, "\n- ")}" }}")
+    o.set("vocabulary", v)
+    o.text("dataDir", dir)
+    o.set("knownPeople", cells.texts(people))
+    o.set("knownOrganisations", cells.texts(known))
+    cells.Done { output: o.done() }
+}
+
+// ── what the model says ──
+
+/// A field as text. A model may answer with a number; a list or an object is no value.
+priv fn field(v: std.json.Value, name: str) -> Option<str> {
+    let x = cells.child(v, name)
+    let s = match x { .Str { .. } | .Number { .. } => cells.trimmed(cells.shown(x)), _ => "" }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv struct Named { name: str, title: Option<str>, organisation: Option<str>, email: Option<str>, relationship: Option<str> }
+
+priv fn people_in(claim: std.json.Value) -> Vec<Named> {
+    let out: Vec<Named> = []
+    for p in cells.list_in(claim, "people") {
+        let .Some(name) = field(p, "name") else { continue }
+        let email = field(p, "email")
+        if email is .Some(e) && !e.contains("@") { email = .None }
+        out.push(Named { name, title: field(p, "title"), organisation: field(p, "organisation"), email, relationship: field(p, "relationship") })
+    }
+    out
+}
+
+/// An object under this name, or nothing
+priv fn part(claim: std.json.Value, name: str) -> Option<std.json.Value> { let x = cells.child(claim, name); if x.is_object() { .Some(x) } else { .None } }
+
+/// A field that holds a day, `YYYY-MM-DD`
+priv fn day_in(v: std.json.Value, name: str) -> Option<str> { let s = field(v, name) ?? ""; if cells.is_day(s) { .Some(s) } else { .None } }
+
+// ── the cards ──
+
+priv struct Changes { people: Vec<u64>, companies: Vec<u64>, assignments: Vec<u64>, candidacies: bool, activities: bool, created: Vec<str>, updated: Vec<str> }
+
+priv fn touch(mut list: Vec<u64>, at: u64) { if !list.contains(at) { list.push(at) } }
+
+/// Everything in the claim that the words of this deployment do not allow
+priv fn misfits(claim: std.json.Value, people: Vec<Named>, v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let stages = cells.strs_in(v, "stages")
+    let types = cells.strs_in(v, "engagementTypes")
+    let levels = cells.strs_in(v, "relationshipLevels")
+    let work = part(claim, "opportunity")
+    let act = part(claim, "activity")
+    if work is .Some(w) {
+        let stage = field(w, "stage") ?? ""
+        let kind = field(w, "type") ?? ""
+        if !stages.contains(stage) { out.push("stage \"$stage\" is not one of: ${std.text.join(stages, " | ")}") }
+        if !types.contains(kind) { out.push("opportunity type \"$kind\" is not one of: ${std.text.join(types, " | ")}") }
+        if field(w, "title").is_none() { out.push("the opportunity has no title") }
+    }
+    if act is .Some(a) {
+        let kind = field(a, "type") ?? ""
+        if !ACTIVITIES.to_vec().contains(kind) { out.push("activity type \"$kind\" is not one of: ${std.text.join(ACTIVITIES.to_vec(), " | ")}") }
+        if field(a, "body").is_none() { out.push("the activity has no body") }
+    }
+    for p in people { if p.relationship is .Some(r) && !levels.is_empty() && !levels.contains(r) { out.push("relationship \"$r\" for ${p.name} is not one of: ${std.text.join(levels, " | ")}") } }
+    if people.is_empty() && work.is_none() && act.is_none() { out.push("the claim names no person, no opportunity and no activity — nothing to record") }
+    out
+}
+
+priv fn company_for(name: str, mut book: cells.Book, mut ch: Changes, mut taken: std.Set<str>, l: cells.Letters, now: str) -> u64 {
+    let want = l.plain(name)
+    for i in 0..book.companies.len() { if l.plain(cells.word(book.companies[i], "name")) == want { return i } }
+    let at = book.companies.len()
+    book.companies.push(cells.company_card(cells.fresh_id("co", name, l, mut taken), name, now))
+    ch.companies.push(at)
+    ch.created.push("organisation ${cells.trimmed(name)}")
+    at
+}
+
+priv fn person_name(p: std.json.Value) -> str { "${cells.word(p, "first_name")} ${cells.word(p, "last_name")}" }
+
+priv fn big(s: str, most: u64) -> str { std.text.upper(cells.cut(s, most)).replace("ß", "SS") }
+
+pub fn record(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random } fails { cells.Trouble } {
+    let b = ctx.gave("brief")
+    if b.is_null() { return cells.hand_over("the brief step produced nothing — there is nothing to record against") }
+    let source = cells.said(ctx.input, "source", cells.said(ctx.input, "update_id", ctx.run_id))
+    if cells.num_in(b, "sent") == .Some(0.0) { return cells.Done { output: told(false, [], [], [], "", .None, []) } }
+    let claim = cells.weekly_digest.object_in(cells.answer_of(ctx.gave("interpret")))?
+    let .Some(understood) = cells.bool_in(claim, "understood") else { return cells.hand_over("interpret returned no usable claim — the answer was not a JSON object with `understood`") }
+    let subject = "Re: ${cells.cut(cells.said(ctx.input, "subject", "your note"), 80)}"
+    let question = field(claim, "question")
+    let answer = field(claim, "reply")
+    if !understood || question.is_some() {
+        let reply = question ?? answer ?? "I could not tell who or what this note is about — who was it, and what happened?"
+        return cells.Done { output: told(false, [], [], [], reply, question, cells.replies(ctx.input, reply, subject, source)) }
+    }
+
+    let dir = cells.word(b, "dataDir")
+    let today = cells.word(b, "today")
+    let author = cells.word(b, "from")
+    let now = "${today}T12:00:00.000Z"
+    let origin = cells.said(ctx.config, "defaultSource", "owner_note")
+    let book = cells.read_book(dir)?
+    let people = people_in(claim)
+    let problems = misfits(claim, people, cells.child(b, "vocabulary"))
+    let work = part(claim, "opportunity")
+    let act = part(claim, "activity")
+    // what happened needs somebody it happened with; a piece of work alone has nobody
+    if problems.is_empty() && act.is_some() && people.is_empty() { problems.push("an activity was described but nobody it happened with was named") }
+    if !problems.is_empty() {
+        let why = std.text.join(problems, "; ")
+        let reply = "Not recorded: $why"
+        let emit = cells.replies(ctx.input, reply, subject, source)
+        let person: Option<str> = if emit.is_empty() { .Some("the claim did not fit this deployment's vocabulary: $why") } else { .None }
+        return cells.Done { output: told(false, [], [], [], reply, .None, emit), person }
+    }
+
+    let l = cells.letters()?
+    let ch = Changes { people: [], companies: [], assignments: [], candidacies: false, activities: false, created: [], updated: [] }
+    let taken: std.Set<str> = std.Set.new()
+    for p in book.people { taken.insert(cells.word(p, "id")) }
+    for p in book.companies { taken.insert(cells.word(p, "id")) }
+    for p in book.assignments { taken.insert(cells.word(p, "id")) }
+    for p in book.candidacies { taken.insert(cells.word(p, "id")) }
+    for p in book.activities { taken.insert(cells.word(p, "id")) }
+
+    let resolved: Vec<u64> = []
+    for n in people {
+        let found: Option<u64> = .None
+        if n.email is .Some(e) { for i in 0..book.people.len() { if cells.has_address(book.people[i], [cells.lower(e)])? { found = .Some(i); break } } }
+        let want = l.plain(n.name)
+        if found.is_none() { for i in 0..book.people.len() { if l.plain(person_name(book.people[i])) == want { found = .Some(i); break } } }
+        let company: Option<str> = .None
+        if n.organisation is .Some(firm) { let i = company_for(firm, mut book, mut ch, mut taken, l, now); company = .Some(cells.word(book.companies[i], "id")) }
+        let at = found ?? book.people.len()
+        if found.is_none() {
+            let parts = cells.rx(r"\s+")?.cut_at(n.name)
+            let many = parts.len()
+            let c = cells.Obj.new()
+            c.text("id", cells.fresh_id("p", n.name, l, mut taken))
+            c.text("first_name", if many == 1 { parts[0].clone() } else { std.text.join(parts.slice(0, many - 1), " ") })
+            c.text("last_name", if many == 1 { "" } else { parts[many - 1].clone() })
+            c.set("emails", if n.email is .Some(e) { cells.texts([e.clone()]) } else { cells.texts([]) })
+            c.set("phones", cells.texts([]))
+            c.set("skills", cells.texts([]))
+            c.set("tags", cells.texts([]))
+            c.text("status", "active")
+            c.set("gdpr", cells.gdpr_card(cells.said(ctx.config, "defaultLegalBasis", "legitimate_interest"), origin, today, cells.setting(ctx.config, "retentionDays", 1095.0))?)
+            c.text("created", now)
+            c.text("updated", now)
+            book.people.push(c.done())
+            ch.created.push("person ${n.name}")
+        } else { ch.updated.push(cells.trimmed("person ${person_name(book.people[at])}")) }
+        let p = cells.Obj.of(book.people[at])
+        p.maybe("current_title", n.title)
+        p.maybe("current_company_id", company)
+        if n.email is .Some(e) && !cells.has_address(p.done(), [cells.lower(e)])? { p = cells.Obj.of(cells.with_text(p.done(), "emails", e)) }
+        p.maybe("relationship", n.relationship)
+        p.set("gdpr", cells.with(cells.child(p.done(), "gdpr"), "last_contact_date", cells.text(today)))
+        p.text("updated", now)
+        book.people[at] = p.done()
+        touch(mut ch.people, at)
+        resolved.push(at)
+    }
+
+    // the piece of work, and the card between it and the person, which carries its stage
+    let parent: Option<(str, str)> = .None
+    let follow: Option<str> = if act is .Some(a) { day_in(a, "follow_up_date") } else { .None }
+    if work is .Some(w) {
+        let title = field(w, "title") ?? ""
+        let stage = field(w, "stage") ?? ""
+        let who: Option<u64> = if resolved.is_empty() { .None } else { .Some(resolved[0]) }
+        if field(w, "person") is .Some(name) { let want = l.plain(name); for i in resolved { if l.plain(person_name(book.people[i])) == want { who = .Some(i); break } } }
+        let firm: Option<u64> = .None
+        if who is .Some(i) && cells.truthy(book.people[i], "current_company_id") { let id = cells.word(book.people[i], "current_company_id"); for k in 0..book.companies.len() { if cells.word(book.companies[k], "id") == id { firm = .Some(k); break } } }
+        let client = match firm { .Some(k) => k, .None => company_for("Independent", mut book, mut ch, mut taken, l, now) }
+        let client_id = cells.word(book.companies[client], "id")
+        let who_id = if who is .Some(i) { cells.word(book.people[i], "id") } else { "" }
+        let want = l.plain(title)
+        let at: Option<u64> = .None
+        for i in 0..book.assignments.len() { let a = book.assignments[i]; if l.plain(cells.word(a, "role_title")) == want && cells.word(a, "client_company_id") == client_id { at = .Some(i); break } }
+        if at is .Some(i) {
+            let a = book.assignments[i].clone()
+            if who.is_some() {
+                let _ = cells.must(a, "client_contact_ids", "includes")?
+                if !cells.strs_in(a, "client_contact_ids").contains(who_id) { book.assignments[i] = cells.with_text(a, "client_contact_ids", who_id) }
+            }
+            ch.updated.push("opportunity ${cells.word(a, "role_title")}")
+        } else {
+            let a = cells.Obj.new()
+            a.text("id", cells.fresh_id("as", title, l, mut taken))
+            a.text("ref", "${big(l.slug(cells.word(book.companies[client], "name")), 6)}-${big(l.slug(title), 12)}")
+            a.text("role_title", title)
+            a.text("client_company_id", client_id)
+            a.set("client_contact_ids", if who.is_some() { cells.texts([who_id.clone()]) } else { cells.texts([]) })
+            a.text("engagement_type", field(w, "type") ?? "")
+            a.text("status", "open")
+            a.set("target_company_ids", cells.texts([]))
+            a.text("opened", today)
+            at = .Some(book.assignments.len())
+            book.assignments.push(a.done())
+            ch.created.push("opportunity $title")
+        }
+        let place = at ?? 0
+        touch(mut ch.assignments, place)
+        if who.is_some() {
+            let work_id = cells.word(book.assignments[place], "id")
+            let old: Option<u64> = .None
+            for i in 0..book.candidacies.len() { if cells.word(book.candidacies[i], "person_id") == who_id && cells.word(book.candidacies[i], "assignment_id") == work_id { old = .Some(i); break } }
+            if old is .Some(i) {
+                let c = cells.Obj.of(book.candidacies[i])
+                let id = cells.word(book.candidacies[i], "id")
+                let was = cells.word(book.candidacies[i], "stage")
+                if was != stage {
+                    let m = cells.Obj.new()
+                    m.text("id", cells.fresh_id("act", "${id}_${today}_move", l, mut taken))
+                    m.text("type", "stage_move")
+                    m.text("body", "$was → $stage")
+                    m.text("date", now)
+                    m.text("parent_type", "candidacy")
+                    m.text("parent_id", id)
+                    if !author.is_empty() { m.text("author", author) }
+                    book.activities.push(m.done())
+                    ch.activities = true
+                    c.text("stage", stage)
+                }
+                c.text("last_activity_at", today)
+                c.text("updated", now)
+                c.maybe("next_action_date", follow)
+                book.candidacies[i] = c.done()
+                parent = .Some(("candidacy", id))
+            } else {
+                let id = cells.fresh_id("cd", "${who_id}_$work_id", l, mut taken)
+                let c = cells.Obj.new()
+                c.text("id", id)
+                c.text("person_id", who_id)
+                c.text("assignment_id", work_id)
+                c.text("role_on_mandate", "candidate")
+                c.text("stage", stage)
+                c.text("source", origin)
+                c.text("last_activity_at", today)
+                c.text("created", now)
+                c.text("updated", now)
+                c.maybe("next_action_date", follow)
+                book.candidacies.push(c.done())
+                parent = .Some(("candidacy", id))
+            }
+            ch.candidacies = true
+        }
+    }
+    if act is .Some(a) {
+        let on = parent ?? ("person", cells.word(book.people[resolved[0]], "id"))
+        let kind = field(a, "type") ?? ""
+        let m = cells.Obj.new()
+        m.text("id", cells.fresh_id("act", "${on.1}_${today}_$kind", l, mut taken))
+        m.text("type", kind)
+        m.text("body", field(a, "body") ?? "")
+        m.text("date", if day_in(a, "date") is .Some(d) { "${d}T12:00:00.000Z" } else { now })
+        m.text("parent_type", on.0)
+        m.text("parent_id", on.1)
+        if follow is .Some(f) { m.text("follow_up_date", f); m.set("done", cells.truth(false)) }
+        if !author.is_empty() { m.text("author", author) }
+        book.activities.push(m.done())
+        ch.activities = true
+    }
+
+    let files: Vec<str> = []
+    for i in ch.people { files.push(save(dir, "person", book.people[i])?) }
+    for i in ch.companies { files.push(save(dir, "company", book.companies[i])?) }
+    for i in ch.assignments { files.push(save(dir, "assignment", book.assignments[i])?) }
+    if ch.candidacies { let f = cells.path_in(dir, "candidacies.json"); cells.save_json(f, cells.list(book.candidacies))?; files.push(f) }
+    if ch.activities { let f = cells.path_in(dir, "activities.json"); cells.save_json(f, cells.list(book.activities))?; files.push(f) }
+
+    let all = ch.created.clone()
+    for u in ch.updated { all.push(u.clone()) }
+    let reply = answer ?? "Recorded: ${std.text.join(all, ", ")}"
+    let p = cells.Obj.new()
+    p.set("created", cells.texts(ch.created))
+    p.set("updated", cells.texts(ch.updated))
+    p.set("files", cells.texts(files))
+    p.text("from", author)
+    let q = cells.Obj.new()
+    q.text("why", "a card was just written")
+    let emit: Vec<std.json.Value> = [cells.letter("task.crm.recorded", p.done(), "crm-recorded:$source"), cells.letter("task.crm.refresh_due", q.done(), "crm-refresh:$source")]
+    for e in cells.replies(ctx.input, reply, subject, source) { emit.push(e.clone()) }
+    cells.Done { output: told(true, ch.created, ch.updated, files, reply, .None, emit), evidence: files }
+}
+
+priv fn save(dir: str, kind: str, card: std.json.Value) -> str needs { std.sys.Fs, std.sys.Random } fails { cells.Trouble } {
+    let f = cells.path_in(dir, "$kind/${cells.word(card, "id")}.json")
+    cells.save_json(f, card)?
+    f
+}
+
+priv fn told(recorded: bool, created: Vec<str>, updated: Vec<str>, files: Vec<str>, reply: str, question: Option<str>, emit: Vec<std.json.Value>) -> std.json.Value {
+    let o = cells.Obj.new()
+    o.set("recorded", cells.truth(recorded))
+    o.set("created", cells.texts(created))
+    o.set("updated", cells.texts(updated))
+    o.set("files", cells.texts(files))
+    o.text("reply", reply)
+    o.maybe("question", question)
+    o.set("emit", cells.list(emit))
+    o.done()
+}

@@ -1,0 +1,121 @@
+/// A parcel: a message from one firm's machine to another's, signed by the one and meant for the other. A JWS in its short
+/// form (RFC 7515, Ed25519), the same bytes as genome/partner-gateway/steps/parcel.ts of the release makes.
+namespace cells.partner_gateway
+
+const MEDIA_TYPE: str = "application/jose"
+const MAX_PARCEL: u64 = 60_000
+const CARD: str = "card"
+const RECEIPT: str = "receipt"
+const HELLO: str = "hello"
+
+struct Parcel { id: str, from: str, to: str, at: str, kind: str, body: std.json.Value, answers: Option<str> }
+
+/// Something only a person can put right.
+struct ForPerson { why: str }
+
+fn no(why: str) -> ForPerson { ForPerson { why: why.clone() } }
+
+priv fn made_of(s: str, signs: str) -> bool { for c in s.chars() { let one = ""; one.push_char(c); if !signs.contains(one) { return false } }; true }
+
+const SMALL: str = "abcdefghijklmnopqrstuvwxyz"
+
+fn is_key(s: str) -> bool { s.len() == 43 && made_of(s, "${SMALL}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") }
+fn is_id(s: str) -> bool { s.len() == 32 && made_of(s, "0123456789abcdef") }
+
+/// The body travels inside the organism under the name of its kind, next to the words that are left out here.
+fn is_kind(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 || !made_of(s[0..1], SMALL) || !made_of(s, "${SMALL}0123456789_") { return false }
+    for taken in ["to", "text", "subject", "address", "partner", "kind", "id", "at", "answers"] { if s == taken { return false } }
+    true
+}
+
+/// 2026-12-23T10:00:00(.123)Z
+priv fn is_time(s: str) -> bool {
+    let shape = "0000-00-00T00:00:00"
+    if s.len() < 20 || !s.ends_with("Z") || !s.is_char_boundary(19) { return false }
+    for i in 0..shape.len() { let b = s.byte(i); if shape.byte(i) == '0' { if b < '0' || b > '9' { return false } } else if b != shape.byte(i) { return false } }
+    let rest = s[19..s.len() - 1].clone()
+    rest.is_empty() || (rest.starts_with(".") && rest.len() >= 2 && rest.len() <= 10 && made_of(rest[1..rest.len()], "0123456789"))
+}
+
+priv fn in_letters(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// One way to write it, so that the same parcel is always the same text.
+priv fn bytes_of(part: str) -> Option<Vec<u8>> {
+    let b: Option<Vec<u8>> = try std.enc.base64_decode_vec(part, .UrlNoPad)
+    match move b { .Some(v) => if in_letters(v) == part { .Some(v) } else { .None }, .None => .None }
+}
+
+priv fn header() -> str { in_letters("{\"alg\":\"EdDSA\",\"typ\":\"stem-cell-parcel\"}") }
+
+priv fn bad_key() -> ForPerson { no("STEM_CELL_KEY is not a key of this kind") }
+
+/// The bytes of a key or a signature, or nothing when it is none.
+priv fn raw_of(text: str) -> Vec<u8> { let b: Option<Vec<u8>> = try std.enc.base64_decode_vec_with(text, .UrlNoPad, .Lenient); match move b { .Some(v) => v, .None => [] } }
+
+fn public_key_of(secret: str) -> str needs { cells.Keys } fails { ForPerson } {
+    if !is_key(secret) { fail bad_key() }
+    let .Some(k) = cells.Keys.public_of(raw_of(secret)) else { fail bad_key() }
+    in_letters(k)
+}
+
+/// Four groups that two people compare on the telephone.
+fn fingerprint_of(key: str) -> str {
+    let raw = raw_of(key)
+    let h = std.enc.hex_str(std.crypto.sha256(raw))
+    "${h[0..4]}-${h[4..8]}-${h[8..12]}-${h[12..16]}"
+}
+
+/// The same cause gives the same name, so that a run that is repeated sends the same parcel.
+fn name_for(cause: str) -> str { cells.sha(cause)[0..32].clone() }
+
+fn pack(id: str, to: str, at: str, kind: str, body: std.json.Value, answers: Option<str>, secret: str) -> str needs { cells.Keys } fails { ForPerson } {
+    if !is_kind(kind) { fail no("\"$kind\" is no name for a kind of message: one word of small letters") }
+    let o = cells.Obj.new()
+    o.whole("v", 1)
+    o.text("id", id)
+    o.text("to", to)
+    o.text("at", at)
+    o.text("kind", kind)
+    if !body.is_null() { o.set("body", body.clone()) }
+    if answers is .Some(a) { o.text("answers", a) }
+    o.text("from", public_key_of(secret)?)
+    let said = "${header()}.${in_letters(std.json.encode(o.done()))}"
+    let .Some(signature) = cells.Keys.sign(raw_of(secret), said) else { fail bad_key() }
+    let parcel = "$said.${in_letters(signature)}"
+    if parcel.len() > MAX_PARCEL { fail no("this $kind is too large for a parcel: ${parcel.len()} characters, and $MAX_PARCEL is the most") }
+    let _ = unpack(parcel)?   // what the other side could not read does not leave
+    parcel
+}
+
+/// Reads it and checks the signature. Whose key that is, and whether it is for us, the caller has to know.
+fn unpack(text: str) -> Parcel needs { cells.Keys } fails { ForPerson } {
+    let parts: Vec<str> = []
+    for p in text.trim().split(".") { parts.push(p.clone()) }
+    if text.len() > MAX_PARCEL || parts.len() != 3 || parts[0] != header() { fail no("this is no parcel of Stem Cell") }
+    let (.Some(raw), .Some(signature)) = (bytes_of(parts[1]), bytes_of(parts[2])) else { fail no("this is no parcel of Stem Cell") }
+    let p = cells.normal(std.json.Value.parse(std.text.from_utf8_lossy(raw)) ?? std.json.Value.Null)
+    if (cells.num_in(p, "v") ?? 0.0) > 1.0 { fail no("this is a newer kind of parcel than this version of Stem Cell knows") }
+    let id = cells.str_in(p, "id") ?? ""
+    let from = cells.str_in(p, "from") ?? ""
+    let to = cells.str_in(p, "to") ?? ""
+    let at = cells.str_in(p, "at") ?? ""
+    let kind = cells.str_in(p, "kind") ?? ""
+    let answers = cells.str_in(p, "answers")
+    let sound = p.is_object() && is_id(id) && is_key(from) && (to == "*" || is_key(to)) && is_time(at) && is_kind(kind) && cells.child(p, "body").is_object() && (!cells.there(p, "answers") || is_id(answers ?? ""))
+    if !sound { fail no("something is missing in this parcel") }
+    if !cells.Keys.is_signed(raw_of(from), "${parts[0]}.${parts[1]}", signature) { fail no("the signature is not of the key that this parcel names") }
+    Parcel { id, from, to, at, kind, body: cells.child(p, "body"), answers }
+}
+
+/// "We have it", signed: over the very text of the parcel, so that no other one can be meant.
+fn receipt_for(text: str, at: str, secret: str) -> str needs { cells.Keys } fails { ForPerson } {
+    let p = unpack(text)?
+    let body = cells.Obj.new()
+    body.text("sha256", cells.sha(text.trim()))
+    pack(name_for("receipt:${p.id}"), p.from, at, RECEIPT, body.done(), .Some(p.id.clone()), secret)?
+}
+
+fn is_receipt_for(receipt: Parcel, sent: str) -> bool needs { cells.Keys } fails { ForPerson } {
+    receipt.kind == RECEIPT && cells.str_in(receipt.body, "sha256") == .Some(cells.sha(sent.trim())) && receipt.answers == .Some(unpack(sent)?.id)
+}

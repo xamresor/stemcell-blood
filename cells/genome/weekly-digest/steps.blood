@@ -1,0 +1,239 @@
+/// weekly-digest: once a week, what happened in the contact book. Code counts, a model writes, code checks what it wrote.
+/// The same facts and words as genome/weekly-digest/steps/*.ts of the release.
+namespace cells.weekly_digest
+
+priv fn block(title: str, items: Vec<str>) -> str {
+    if items.is_empty() { return "$title:\n- none" }
+    let out = "$title:"
+    for i in items { out.push("\n- $i") }
+    out
+}
+
+priv fn name_in(names: std.Map<str, str>, id: str, other: str) -> str { if names.get_view(id) is .Some(n) { n.to_owned() } else { other.clone() } }
+
+priv fn day(v: std.json.Value, name: str) -> Option<i64> { if cells.truthy(v, name) { cells.day_of(cells.word(v, name)) } else { .None } }
+
+priv fn in_week(v: std.json.Value, name: str, since: f64, today: i64) -> bool { if day(v, name) is .Some(d) { d.to_f64() > since && d <= today } else { false } }
+
+pub fn week_facts(s: cells.Book, today_iso: str, window: f64, quiet_days: f64, last_stage: str) -> std.json.Value fails { cells.Trouble } {
+    let today = cells.day_of(today_iso) ?? 0
+    let since = today.to_f64() - window
+    if since != since || std.f64.abs(since) > 100_000_000.0 { fail cells.Trouble.Failed { message: "Invalid time value" } }
+    let people = cells.by_id(s.people) { p => cells.full_name(p) }
+    let companies = cells.by_id(s.companies) { c => cells.word(c, "name") }
+    let new_people: Vec<str> = []
+    let quiet: Vec<str> = []
+    for p in s.people {
+        let who = name_in(people, cells.word(p, "id"), "")
+        if in_week(p, "created", since, today) {
+            let title = if cells.truthy(p, "current_title") { ", ${cells.word(p, "current_title")}" } else { "" }
+            let firm = if cells.truthy(p, "current_company_id") { " (${name_in(companies, cells.word(p, "current_company_id"), "")})" } else { "" }
+            new_people.push("$who$title$firm")
+        }
+        let g = cells.child(p, "gdpr")
+        if cells.str_in(p, "status") == .Some("active") && !cells.truthy(g, "do_not_contact") && day(g, "last_contact_date") is .Some(d) && (today - d).to_f64() >= quiet_days {
+            quiet.push("$who — last contact ${cells.word(g, "last_contact_date")}")
+        }
+    }
+    let new_companies: Vec<str> = []
+    for c in s.companies { if in_week(c, "created", since, today) { new_companies.push(cells.word(c, "name")) } }
+    let new_work: Vec<str> = []
+    for a in s.assignments { if in_week(a, "opened", since, today) { new_work.push("${cells.word(a, "role_title")} — ${name_in(companies, cells.word(a, "client_company_id"), "?")} (${cells.word(a, "engagement_type")})") } }
+    let moves: Vec<str> = []
+    let others: i64 = 0
+    let late: Vec<(i64, str)> = []
+    for a in s.activities {
+        let parent = cells.word(a, "parent_id")
+        let moved = cells.str_in(a, "type") == .Some("stage_move")
+        if in_week(a, "date", since, today) {
+            if moved {
+                let c = cells.card_of(s.candidacies, parent)
+                let who = if c.is_null() { "?" } else { name_in(people, cells.word(c, "person_id"), "undefined") }
+                let what = if c.is_null() { "" } else { cells.said(cells.card_of(s.assignments, cells.word(c, "assignment_id")), "role_title", "") }
+                moves.push("$who — $what: ${cells.word(a, "body")}")
+            } else { others += 1 }
+        }
+        if cells.truthy(a, "done") || !cells.truthy(a, "follow_up_date") { continue }
+        let .Some(due) = day(a, "follow_up_date") else { continue }
+        if due >= today { continue }
+        let who = match cells.word(a, "parent_type") {
+            "person" => name_in(people, parent, parent)
+            "candidacy" => name_in(people, cells.said(cells.card_of(s.candidacies, parent), "person_id", ""), parent)
+            "company" => name_in(companies, parent, parent)
+            _ => cells.said(cells.card_of(s.assignments, parent), "role_title", parent)
+        }
+        late.push((due, "$who — \"${cells.word(a, "body")}\", due ${cells.word(a, "follow_up_date")} (${today - due}d overdue)"))
+    }
+    late.sort_by({ a, b => a.0.cmp(b.0) })
+    let overdue: Vec<str> = []
+    for l in late { overdue.push(l.1.clone()) }
+    let open: i64 = 0
+    for c in s.candidacies { if cells.word(c, "stage") != last_stage && !cells.truthy(c, "disqualify_reason") { open += 1 } }
+
+    let n = cells.Obj.new()
+    n.whole("newPeople", new_people.len().to_i64())
+    n.whole("newOpportunities", new_work.len().to_i64())
+    n.whole("moves", moves.len().to_i64())
+    n.whole("overdue", overdue.len().to_i64())
+    n.whole("quiet", quiet.len().to_i64())
+    let headline = "new people: ${new_people.len()}\nnew opportunities: ${new_work.len()}\nstage moves: ${moves.len()}\noverdue promises: ${overdue.len()}\ngone quiet: ${quiet.len()}\nopen opportunities: $open · people in the book: ${s.people.len()}"
+    let facts = std.text.join([block("new people", new_people), block("new organisations", new_companies), block("new opportunities", new_work), block("stage moves", moves), "other activities logged this week: $others", block("overdue promises", overdue), block("gone quiet", quiet)], "\n\n")
+    let names: Vec<str> = []
+    people.for_each({ _, name => if !name.is_empty() { names.push(name.clone()) } })
+    companies.for_each({ _, name => if !name.is_empty() { names.push(name.clone()) } })
+    let low: Vec<str> = []
+    for x in names { low.push(cells.lower(x)) }
+
+    let o = cells.Obj.new()
+    o.text("since", cells.day_text(std.f64.floor(since).to_i64()))
+    o.text("today", today_iso)
+    o.set("newPeople", cells.texts(new_people))
+    o.set("newOrganisations", cells.texts(new_companies))
+    o.set("newOpportunities", cells.texts(new_work))
+    o.set("moves", cells.texts(moves))
+    o.whole("activities", others)
+    o.set("overdue", cells.texts(overdue))
+    o.set("quiet", cells.texts(quiet))
+    o.whole("open", open)
+    o.whole("people", s.people.len().to_i64())
+    o.text("headline", headline)
+    o.text("factsText", facts)
+    o.text("namesText", if names.is_empty() { "- (the book is empty)" } else { "- ${std.text.join(names, "\n- ")}" })
+    o.set("allowedNames", cells.texts(low))
+    o.set("counts", n.done())
+    o.whole("hasAny", (new_people.len() + new_work.len() + moves.len() + overdue.len() + quiet.len()).to_i64() + others)
+    o.done()
+}
+
+pub fn collect(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let .Some(dir) = cells.book_folder(ctx) else { return cells.hand_over("this instance has not said where the картотека lives: set `dataDir` in out/config/cells/weekly-digest.json") }
+    let stages = cells.list_in(ctx.config, "stages")
+    let last_stage = if stages.is_empty() { "Placed" } else { cells.shown(stages[stages.len() - 1]) }
+    // the occasion may name its day; otherwise the clock does
+    let asked = cells.said(ctx.input, "today", "")
+    let today = if cells.is_day(asked) { asked } else { cells.pipeline_tracker.local_day(ctx.config)? }
+    cells.Done { output: week_facts(cells.read_book(dir)?, today, cells.setting(ctx.config, "windowDays", 7.0), cells.setting(ctx.config, "quietDays", 90.0), last_stage)? }
+}
+
+/// The object in an answer, with or without a fence or words around it.
+pub fn object_in(answer: str) -> std.json.Value fails { cells.Trouble } {
+    let t = cells.rx(r"^\s*```(?:json)?\s*", "i")?.put(answer, "", true)
+    t = cells.trimmed(cells.rx(r"\s*```\s*$", "i")?.put(t, "", true))
+    if !t.starts_with("{") {
+        let from: Option<u64> = try t.find("{")
+        let to: Option<u64> = try t.rfind("}")
+        let .Some(a) = from else { return .Null }
+        let .Some(b) = to else { return .Null }
+        if b < a { return .Null }
+        t = t[a..b + 1].clone()
+    }
+    let v: Option<std.json.Value> = try std.json.Value.parse(t)
+    if v is .Some(x) { cells.normal(x) } else { .Null }
+}
+
+/// Words that a digest writes with a capital and that name nobody.
+priv const NOT_NAMES: str = "new this week moved needs you three things to do not covered nothing outside the cards none monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december"
+
+priv fn is_known(known: Vec<str>, word: str) -> bool {
+    let w = cells.lower(word)
+    if known.contains(w) { return true }
+    let long = cells.js_len(w)
+    if long < 4 { return false }
+    let start = cells.cut(w, if long > 5 { long - 2 } else { 3 })
+    for k in known { if k.starts_with(start) { return true } }
+    false
+}
+
+/// Two words with a capital side by side that the facts of the week do not explain. A reason to look, and not to refuse. A
+/// word is known without its last two letters, because a name changes its ending in Latvian and Russian.
+pub fn strangers_in(digest: str, facts: std.json.Value) -> Vec<str> fails { cells.Trouble } {
+    let all = "${cells.word(facts, "factsText")} ${cells.word(facts, "namesText")} ${cells.word(facts, "headline")} ${std.text.join(cells.strs_in(facts, "allowedNames"), " ")} $NOT_NAMES"
+    let known: Vec<str> = []
+    for h in cells.rx(r"\p{L}[\p{L}\p{N}'’-]*")?.all(cells.lower(all)) { if !known.contains(h.groups[0]) { known.push(h.groups[0].clone()) } }
+    let opens = cells.rx(r#"(?:^|[.!?:;•\n—–-]|\d\))\s*["“«(]*$"#)?
+    let found: Vec<str> = []
+    for h in cells.rx(r"\p{Lu}[\p{L}'’-]+(?=[ \u00a0](\p{Lu}[\p{L}'’-]+))")?.all(digest) {
+        let first = h.groups[0]
+        let second = h.groups[1]
+        if is_known(known, second) && (opens.is(digest[0..h.lo]) || is_known(known, first)) { continue }
+        let pair = "$first $second"
+        if !found.contains(pair) { found.push(pair) }
+    }
+    found
+}
+
+/// Every way in which the digest can be wrong, by name.
+priv fn inspect(digest: str, mentions: Vec<str>, facts: std.json.Value, least: f64) -> Vec<str> fails { cells.Trouble } {
+    let problems: Vec<str> = []
+    let long = cells.js_len(digest)
+    if long.to_f64() < least { problems.push("the digest is too short to be a digest ($long chars)") }
+    if cells.rx(r"\{\{[^}]+\}\}")?.is(digest) { problems.push("an unfilled template placeholder survived") }
+    if cells.rx(r"\b(TODO|TBD|lorem ipsum)\b", "i")?.is(digest) { problems.push("a stub survived into the digest") }
+    let counts = cells.child(facts, "counts")
+    for l in [("new people", "newPeople"), ("overdue", "overdue"), ("quiet", "quiet")] {
+        let n = cells.word(counts, l.1)
+        if !cells.rx("\\b$n\\b")?.is(digest) { problems.push("the headline figure for ${l.0} ($n) is not in the digest") }
+    }
+    let allowed = cells.strs_in(facts, "allowedNames")
+    for m in mentions { if !allowed.contains(cells.lower(m)) { problems.push("names somebody not in the book: $m") } }
+    problems
+}
+
+pub fn verify(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let facts = ctx.gave("collect")
+    if facts.is_null() { return cells.hand_over("collect produced nothing — nothing to verify against") }
+    let claim = object_in(cells.answer_of(ctx.gave("reflect")))?
+    let .Some(raw) = cells.str_in(claim, "digest") else { return cells.hand_over("reflect returned no usable digest — the answer was not a JSON object with `digest`") }
+    let digest = cells.trimmed(raw.replace("\\n", "\n"))
+    let mentions: Vec<str> = []
+    for m in cells.list_in(claim, "mentions") { mentions.push(cells.shown(m)) }
+    let problems = inspect(digest, mentions, facts, cells.setting(ctx.config, "minChars", 200.0))?
+    if !problems.is_empty() {
+        let o = cells.Obj.new()
+        o.set("problems", cells.texts(problems))
+        o.text("digest", digest)
+        return cells.Done { output: o.done(), person: .Some("the digest is not trustworthy: ${std.text.join(problems, "; ")}") }
+    }
+    let strangers = strangers_in(digest, facts)?
+    if !strangers.is_empty() { digest = "$digest\n\nNot found in your cards, check before you act on it: ${std.text.join(strangers, ", ")}." }
+
+    let since = cells.word(facts, "since")
+    let today = cells.word(facts, "today")
+    let file = cells.path_in(ctx.paths.cell_out, "digests/$today.md")
+    cells.write_text(file, "---\nweek: $since → $today\ngenerated_by: weekly-digest\n---\n\n$digest\n")?
+
+    let emit: Vec<std.json.Value> = []
+    let chat = cells.setting(ctx.config, "ownerChatId", 0.0)
+    let mail = cells.trimmed(cells.said(ctx.config, "ownerEmail", ""))
+    let place = cells.trimmed(cells.said(ctx.config, "place", ""))
+    let subject = "Your week in the contact book · $since → $today"
+    let p = cells.Obj.new()
+    if !place.is_empty() {
+        p.text("to", place)
+        p.text("subject", subject)
+        p.text("text", digest)
+        emit.push(cells.letter("task.comms.send_requested", p.done(), "crm-digest:$today"))
+    } else {
+        if chat == chat && chat != 0.0 {
+            p.set("chat_id", cells.real(chat))
+            p.text("text", digest)
+            emit.push(cells.letter("task.comms.telegram_reply_requested", p.done(), "crm-digest:tg:$today"))
+        }
+        if !mail.is_empty() {
+            let q = cells.Obj.new()
+            q.text("to", mail)
+            q.text("subject", subject)
+            q.text("text", digest)
+            emit.push(cells.letter("task.comms.mail_send_requested", q.done(), "crm-digest:mail:$today"))
+        }
+    }
+    let o = cells.Obj.new()
+    o.text("file", file)
+    o.whole("chars", cells.js_len(digest).to_i64())
+    o.set("counts", cells.child(facts, "counts"))
+    o.whole("told", emit.len().to_i64())
+    o.set("strangers", cells.texts(strangers))
+    o.text("digest", digest)
+    o.set("emit", cells.list(emit))
+    cells.Done { output: o.done(), evidence: [file] }
+}

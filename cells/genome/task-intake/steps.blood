@@ -1,0 +1,95 @@
+/// task-intake: free text from a chat, a letter or a person's reply becomes a task. A model says what it is about, and
+/// this step looks at it again and says what is sent. The same rules and words as genome/task-intake/steps/route.mjs.
+namespace cells.task_intake
+
+/// The answer of the model, out of its fence or out of the prose around it; nothing when it is no object with an intent.
+pub fn read_verdict(said: str) -> Option<std.json.Value> fails { cells.Trouble } {
+    let open = cells.rx(r"^\s*```(?:json)?\s*", "i")?.put(said, "", true)
+    let bare = cells.trimmed(cells.rx(r"\s*```\s*$", "i")?.put(open, "", true))
+    let body = if bare.starts_with("{") { bare } else if cells.rx(r"\{[\s\S]*\}")?.at(bare) is .Some(h) { h.groups[0].clone() } else { return .None }
+    let .Ok(v) = try std.json.decode<std.json.Value>(body) else { return .None }
+    if cells.str_in(v, "intent").is_some() { .Some(v) } else { .None }
+}
+
+/// The first issue key in a text, like PROJ-1234.
+pub fn key_in(text: str) -> Option<str> fails { cells.Trouble } {
+    if cells.rx(r"\b([A-Z][A-Z0-9]{1,9}-\d{1,6})\b")?.at(std.text.upper(text)) is .Some(h) { .Some(h.groups[1].clone()) } else { .None }
+}
+
+/// The first of the names that holds something.
+priv fn first_of(v: std.json.Value, names: [str], fallback: str) -> str {
+    for n in names { if v.get_view(n) is .Some(x) && !x.is_null() { return cells.shown(x) } }
+    fallback.clone()
+}
+
+priv fn or_words(v: std.json.Value, name: str, words: str) -> std.json.Value { if cells.truthy(v, name) { cells.child(v, name) } else { cells.text(words) } }
+
+pub fn route(ctx: cells.Ctx) -> cells.Done fails { cells.Trouble } {
+    let input = ctx.input
+    let .Some(v) = read_verdict(cells.answer_of(ctx.gave("classify")))? else { fail cells.Trouble.Person { message: "classify returned no usable verdict — the reply was not a JSON object" } }
+    let again = ctx.kind == "task.human.reply"
+    let text = cells.said(input, "text", "")
+    if again && cells.truthy(input, "taskKey") && cells.said(input, "taskKey", "") != "note" {
+        let about = "(re: ${cells.said(input, "target", "")} ${cells.said(input, "taskKey", "")})"
+        text = if text.is_empty() { about } else { "$text $about" }
+    }
+    // no chat is no number; a chat that is null is 0, as in JavaScript
+    let chat: Option<f64> = match input.get_view("chat_id") { .None => .None, .Some(x) => if x.is_null() { .Some(0.0) } else { cells.counted(input, "chat_id", 0.0) } }
+    if chat is .Some(n) && cells.js_number(n) == "null" { chat = .None }
+    let mail = ctx.kind == "task.comms.mail_message"
+    let reply_to = if mail { cells.trimmed(first_of(input, ["from_email", "reply_to"], "")) } else { "" }
+    let subject = cells.said(input, "subject", "")
+    let source = first_of(input, ["update_id", "message_id"], ctx.run_id)
+    let from = first_of(input, ["from", "from_name"], reply_to)
+
+    let claimed = match v.get_view("key") {
+        .Some(x) if !x.is_null() => match x { .Str { value } => value.clone(), _ => fail cells.Trouble.Failed { message: "(v.key ?? \"\").toUpperCase is not a function" } }
+        _ => ""
+    }
+    let key = key_in(claimed)?
+    if key.is_none() { key = key_in(text)? }
+    let intent = cells.str_in(v, "intent") ?? ""
+    let emit: Vec<std.json.Value> = []
+    let reply: Option<std.json.Value> = .None
+    if intent == "spec_draft" {
+        if key is .Some(k) {
+            let p = cells.Obj.new()
+            p.text("key", k)
+            p.set("summary", or_words(v, "summary", text))
+            // one spec for an issue, whoever asks; a person who answers asks for it once more
+            emit.push(cells.letter("task.uat.spec_requested", p.done(), if again { "spec-draft:$k:$source" } else { "spec-draft:$k" }))
+            reply = .Some(or_words(v, "reply", "Принято: $k в очереди на спеку."))
+        } else { reply = .Some(or_words(v, "reply", "Нужен ключ задачи (например PROJ-1234) — по какой таске делать спеку?")) }
+    } else if intent == "crm_record" || intent == "crm_query" {
+        let p = cells.Obj.new()
+        p.text("text", text)
+        p.text("from", from)
+        p.text("source", source)
+        if chat is .Some(n) && n != 0.0 { p.set("chat_id", cells.real(n)) }
+        if !reply_to.is_empty() { p.text("reply_to", reply_to); p.text("subject", subject) }
+        let record = intent == "crm_record"
+        emit.push(cells.letter(if record { "task.crm.record_requested" } else { "task.crm.query_requested" }, p.done(), if record { "crm-record:$source" } else { "crm-query:$source" }))
+    } else { reply = .Some(or_words(v, "reply", "Не понял задачу. Могу: сделать спеку по Jira-таске (пришли ключ, например PROJ-1234).")) }
+
+    if reply is .Some(r) {
+        if chat is .Some(n) && !mail {
+            let p = cells.Obj.new()
+            p.set("chat_id", cells.real(n))
+            p.set("text", r.clone())
+            emit.push(cells.letter("task.comms.telegram_reply_requested", p.done(), "reply:tg:$source"))
+        }
+        if !reply_to.is_empty() {
+            let p = cells.Obj.new()
+            p.text("to", reply_to)
+            p.text("subject", "Re: ${cells.cut(subject, 80)}")
+            p.set("text", r.clone())
+            emit.push(cells.letter("task.comms.mail_send_requested", p.done(), "reply:mail:$source"))
+        }
+    }
+    let o = cells.Obj.new()
+    o.set("emit", cells.list(emit))
+    o.set("reply", if reply is .Some(r) { r.clone() } else { std.json.Value.Null })
+    o.set("key", if key is .Some(k) { cells.text(k) } else { std.json.Value.Null })
+    o.text("intent", intent)
+    cells.Done { output: o.done() }
+}

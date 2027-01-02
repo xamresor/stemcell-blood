@@ -1,0 +1,104 @@
+/// The settings of a worker: four files, each over the one before (cell/src/config.ts).
+namespace cells
+
+/// Where things are. `root` is the release or a folder built like it, `instance` holds what this machine owns.
+pub struct Place { pub root: str, pub instance: str }
+
+pub fn Place.out(p: Place) -> str { "${p.instance}/out" }
+
+pub fn Place.cell_root(p: Place, name: str) -> str needs { std.sys.Fs } {
+    let shipped = "${p.root}/genome/$name"
+    let own = "${p.instance}/genome/$name"
+    if !exists("$shipped/cell.toml") && exists("$own/cell.toml") { own } else { shipped }
+}
+
+pub fn load(path: str) -> std.json.Value needs { std.sys.Fs } fails { Wrong } {
+    if !exists(path) { return .Null }
+    try { read_json(path)? } catch { e => fail Wrong { message: e.message() } }
+}
+
+pub fn merge(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    if !base.is_object() || !over.is_object() { return over.clone() }
+    let o = Obj.of(base)
+    if over is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            o.set(name, if base.get_view(name) is .Some(old) { merge(old, values.get(i)) } else { values.get(i).clone() })
+        }
+    }
+    o.done()
+}
+
+/// `apiKey`, `api-key` and `API_KEY` are one name: `api_key`.
+priv fn plain_name(key: str) -> str {
+    let out = ""
+    let before: u8 = 0
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let big = b >= 'A' && b <= 'Z'
+        if big && ((before >= 'a' && before <= 'z') || (before >= '0' && before <= '9')) { out.push("_") }
+        if b >= 0x80 { out.push("?") } else if b == '.' || b == '-' { out.push("_") } else { out.push_byte(if big { b + 32 } else { b }) }
+        before = b
+    }
+    out
+}
+
+priv const SECRET_WORDS: [str; 12] = ["token", "secret", "password", "passwd", "apikey", "api_key", "access_key", "signing_key", "secret_key", "private_key", "credential", "credentials"]
+priv const POINTS_AT: [str; 17] = ["url", "uri", "id", "name", "path", "file", "dir", "directory", "folder", "location", "policy", "hint", "env", "var", "count", "limit", "enabled"]
+
+pub fn looks_secret(key: str) -> bool {
+    let k = "_${plain_name(key)}_"
+    let found = false
+    for w in SECRET_WORDS { if k.contains("_${w}_") || k.contains("_${w}s_") { found = true } }
+    for w in POINTS_AT { if k.ends_with("_${w}_") { found = false } }
+    found && !k.ends_with("_required_")
+}
+
+priv fn secrets_in(v: std.json.Value, trail: str, mut out: Vec<str>) {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let at = if trail.is_empty() { keys.get(i).clone() } else { "$trail.${keys.get(i)}" }
+            if looks_secret(keys.get(i)) && !(values.get(i).as_str() ?? "").trim().is_empty() { out.push(at.clone()) }
+            secrets_in(values.get(i), at, mut out)
+        }
+    }
+}
+
+pub fn load_config(p: Place, cell_root: str, name: str) -> std.json.Value needs { std.sys.Fs } fails { Wrong } {
+    let all = Obj.new().done()
+    for path in ["${p.root}/config/organism.json", "$cell_root/config.json", "${p.out()}/config/organism.json", "${p.out()}/config/cells/$name.json"] {
+        let one = load(path)?
+        if one.is_null() { continue }
+        let bad: Vec<str> = []
+        secrets_in(one, "", mut bad)
+        if !bad.is_empty() { fail Wrong { message: "$path: secrets do not belong in configuration — move ${std.text.join(bad, ", ")} to .env and read it from process.env (invariant 8)" } }
+        all = merge(all, one)
+    }
+    all
+}
+
+/// What the two files of the whole installation allow the workers to do outside. A worker cannot allow itself anything.
+pub fn load_grants(p: Place) -> Vec<str> needs { std.sys.Fs } fails { Wrong } {
+    let out = strs_in(load("${p.root}/config/organism.json")?, "effects_allow")
+    for e in strs_in(load("${p.out()}/config/organism.json")?, "effects_allow") { if !out.contains(e) { out.push(e.clone()) } }
+    out
+}
+
+/// `budget_usd_per_day`: this machine's word wins, null is no limit.
+pub fn day_limit(p: Place) -> Option<f64> needs { std.sys.Fs } fails { Wrong } {
+    let limit: Option<f64> = .None
+    for path in ["${p.root}/config/organism.json", "${p.out()}/config/organism.json"] {
+        let v = load(path)?
+        if !there(v, "budget_usd_per_day") { continue }
+        let said_ = child(v, "budget_usd_per_day")
+        if !said_.is_null() && !((said_.as_f64() ?? -1.0) >= 0.0) { fail Wrong { message: "$path: budget_usd_per_day must be a number of dollars, or null for no limit" } }
+        limit = said_.as_f64()
+    }
+    limit
+}
+
+/// The workers whose messages keep the label of their run. The last file that speaks of it decides.
+pub fn load_carriers(p: Place) -> Vec<str> needs { std.sys.Fs } fails { Wrong } {
+    let mine = load("${p.out()}/config/organism.json")?
+    strs_in(if there(mine, "trust_carry") { mine } else { load("${p.root}/config/organism.json")? }, "trust_carry")
+}

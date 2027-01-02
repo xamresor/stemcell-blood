@@ -1,0 +1,80 @@
+/// The journal of Stem Cell (medium/src/sqlite-journal.ts) over the same file, events.sqlite, schema 1: one row for every
+/// step and one for every run. The event is kept whole as JSON; only the fields that are searched are columns.
+namespace stem
+
+pub const EVENTS_SCHEMA: i64 = 1
+
+pub struct Event { pub cell: str, pub step: str, pub kind: Option<str>, pub at_ms: i64, pub body: str }
+
+@derive(std.Json)
+pub struct StepLine {
+    pub ts: str,
+    @std.Json(rename: "runId") pub run_id: str,
+    pub cell: str,
+    pub step: str,
+    pub name: str,
+    pub executor: str,
+    pub ms: i64,
+    @std.Json(rename: "outputHash") pub output_hash: str,
+    pub status: str,
+}
+
+@derive(std.Json)
+pub struct Spend { @std.Json(rename: "costUsd") pub cost_usd: i64 }
+
+@derive(std.Json)
+pub struct RunLine {
+    pub ts: str,
+    pub kind: str,
+    pub step: str,
+    pub executor: str,
+    @std.Json(rename: "outputHash") pub output_hash: str,
+    pub status: str,
+    pub cell: str,
+    @std.Json(rename: "runId") pub run_id: str,
+    @std.Json(rename: "type") pub asked: str,
+    pub outcome: str,
+    pub ms: i64,
+    pub spend: Spend,
+    pub trace: str,
+    pub source: str,
+    pub emitted: Vec<str>,
+}
+
+/// The queue and the journal are two files, so the journal is a service of its own beside sql.Db of the queue.
+pub service Journal {
+    fn append(e: Event) fails { sql.Error }
+}
+
+/// Put it over the sql.Db of events.sqlite, and the sql.Db of the queue inside it.
+pub layer Journal.Live: Journal needs { sql.Db } {
+    fn append(e: Event) fails { sql.Error } {
+        let ts = stamp(e.at_ms)
+        let _ = sql"INSERT INTO events (ts, cell, step, kind, body) VALUES ($ts, ${e.cell}, ${e.step}, ${e.kind}, ${e.body})".exec()?
+    }
+}
+
+/// `2027-01-01T10:20:30.045Z`, as JavaScript writes it: always three digits after the point.
+pub fn stamp(ms: i64) -> str {
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: (ms - ms % 1000) * 1_000_000 })
+    let part = "${1000 + ms % 1000}"
+    "${whole[0..19]}.${part[1..4]}Z"
+}
+
+/// Sixteen letters of the SHA-256 of an output, the mark by which two answers of a step are compared.
+pub fn output_hash(json: str) -> str { std.enc.hex_str(std.crypto.sha256(json))[0..16].clone() }
+
+pub fn migrate_events() needs { sql.Db } fails { sql.Error, NewerSchema } {
+    let found = sql"PRAGMA user_version".scalar<i64>()?
+    if found > EVENTS_SCHEMA { fail NewerSchema { found, known: EVENTS_SCHEMA } }
+    if found == EVENTS_SCHEMA { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // asked again with the store in hand: another copy may have made the table meanwhile
+        if tx.scalar<i64>(sql"PRAGMA user_version")? < 1 {
+            let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, cell TEXT, step TEXT, kind TEXT, body TEXT NOT NULL)")?
+            let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS by_cell ON events(cell, seq)")?
+            let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS by_ts ON events(ts)")?
+            let _ = tx.exec(sql"PRAGMA user_version = 1")?
+        }
+    })?
+}

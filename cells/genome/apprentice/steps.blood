@@ -1,0 +1,379 @@
+/// apprentice: it watches what the owner does with letters, foretells it, and asks for a habit only after it was right often enough.
+/// The same rules and words as genome/apprentice/steps/*.ts of the release; what it says is in words.blood.
+namespace cells.apprentice
+
+priv const DAY: f64 = 86_400_000.0
+/// So many of a kind have to have been seen before anything is said about the next one; only the last ones count.
+priv const LEARN_FROM: u64 = 5
+priv const LAST: u64 = 20
+
+/// One thing on the owner's desk, or one that lay there, with what a rule can ask about it
+pub struct Thing { pub id: str, pub at: str, pub kinds: Vec<str>, pub title: str, pub place: Option<str>, pub read: bool, pub answered: bool, pub starred: bool, pub ours: bool, pub undone: bool, pub read_at: Option<str>, pub asked: Option<(str, str)> }
+
+pub struct Proof { pub kind: str, pub act: str, pub letters: u64, pub per_month: f64, pub guessed: u64, pub right: u64, pub right_at: Vec<str>, pub misses: Vec<Miss>, pub read_first: bool, pub open: Vec<Thing>, pub within: Vec<str> }
+
+priv struct Rules { now: f64, agree_at: f64, left_after: f64 }
+
+priv fn thing_of(t: std.json.Value) -> Thing {
+    let asked: Option<(str, str)> = .None
+    if cells.truthy(t, "asked") { let a = cells.child(t, "asked"); asked = .Some((cells.word(a, "to"), cells.word(a, "at"))) }
+    Thing {
+        id: cells.word(t, "id"), at: cells.word(t, "at"), kinds: cells.strs_in(t, "kinds"), title: cells.word(t, "title"), place: cells.str_in(t, "place"),
+        read: cells.truthy(t, "read"), answered: cells.truthy(t, "answered"), starred: cells.truthy(t, "starred"), ours: cells.truthy(t, "ours"), undone: cells.truthy(t, "undone"),
+        read_at: if cells.truthy(t, "readAt") { cells.str_in(t, "readAt") } else { .None }, asked,
+    }
+}
+
+/// How long ago, in milliseconds; no number for what is no date
+priv fn Rules.ago(r: Rules, iso: str) -> f64 { if cells.date_ms(iso) is .Some(ms) { r.now - ms.to_f64() } else { std.f64.NAN } }
+
+priv fn on_desk(t: Thing) -> bool { t.place == .Some("inbox") }
+
+/// What the owner did with it. None: nothing yet, or it was not the owner.
+priv fn Rules.fate(r: Rules, t: Thing) -> Option<str> {
+    if t.ours { return .None }
+    if t.answered { return .Some("answered") }
+    if !on_desk(t) { return t.place.clone() }
+    if r.ago(t.at) >= r.left_after { .Some("left") } else { .None }
+}
+
+/// Only what can be taken back is ever done for the owner. An answer is theirs.
+priv fn can_do(act: str) -> bool { act == "trash" || act == "junk" || act == "archive" || act.starts_with("folder:") }
+
+/// One in twenty is left on the desk, so that it is seen what the owner does with it.
+pub fn is_sample(id: str) -> bool {
+    let n: u64 = 0
+    let hex = cells.sha(id)
+    for i in 0..8u64 { let b = hex.byte(i); n = n * 16 + (if b >= 'a' { b - 'a' + 10 } else { b - '0' }).to_u64() }
+    n % 20 == 0
+}
+
+/// What was done with the last things of every kind
+priv struct Habits { fates: std.Map<str, Vec<str>>, agree_at: f64 }
+
+priv fn Habits.add(mut h: Habits, t: Thing, fate: str) {
+    for k in t.kinds {
+        let all = h.fates.get(k) ?? []
+        all.push(fate.clone())
+        if all.len() > LAST { all = all.slice(all.len() - LAST, all.len()) }
+        h.fates.insert(k.clone(), all)
+    }
+}
+
+/// The narrowest kind that has been seen often enough decides alone. When that one has no habit, there is none here: the shop
+/// whose offers are thrown away also sends a bill now and then, and the wider kind would throw that away as well.
+priv fn Habits.guess(h: Habits, kinds: Vec<str>) -> Option<str> {
+    for k in kinds {
+        let .Ok(all) = try h.fates.get(k) else { continue }
+        if all.len() < LEARN_FROM { continue }
+        let acts: Vec<str> = []
+        let many: Vec<u64> = []
+        for f in all {
+            let at: Option<u64> = .None
+            for i in 0..acts.len() { if acts[i] == f { at = .Some(i) } }
+            if at is .Some(i) { many[i] = many[i] + 1 } else { acts.push(f.clone()); many.push(1) }
+        }
+        let best: u64 = 0
+        for i in 0..many.len() { if many[i] > many[best] { best = i } }
+        return if many[best].to_f64() / all.len().to_f64() >= h.agree_at - 1.0e-9 { .Some(acts[best].clone()) } else { .None }
+    }
+    .None
+}
+
+priv struct Guess { act: str, fate: str, title: str, at: str }
+priv struct Kind { name: str, guesses: Vec<Guess>, letters: Vec<Thing>, open: Vec<Thing>, within: Vec<str> }
+priv struct Past { settled: i64, guessed: i64, right: i64, proofs: Vec<Proof>, habits: Habits }
+
+/// The proof: what this worker would have done in the owner's place, told before it looks at what the owner did.
+priv fn prove(things: Vec<Thing>, r: Rules) -> Past {
+    let kinds: Vec<Kind> = []
+    let place_of: std.Map<str, u64> = std.Map.new()
+    let habits = Habits { fates: std.Map.new(), agree_at: r.agree_at }
+    let (settled, guessed, right) = (0i64, 0i64, 0i64)
+    for t in things {
+        let about: Vec<u64> = []
+        for i in 0..t.kinds.len() {
+            let name = t.kinds[i].clone()
+            let at = place_of.get(name) ?? kinds.len()
+            if at == kinds.len() { place_of.insert(name.clone(), at); kinds.push(Kind { name, guesses: [], letters: [], open: [], within: [] }) }
+            for k in i + 1..t.kinds.len() { if !kinds[at].within.contains(t.kinds[k]) { kinds[at].within.push(t.kinds[k].clone()) } }
+            about.push(at)
+        }
+        let fate = r.fate(t)
+        for at in about { if on_desk(t) { kinds[at].open.push(t.clone()) } else { kinds[at].letters.push(t.clone()) } }
+        let .Some(done) = fate else { continue }
+        settled += 1
+        let guess = habits.guess(t.kinds) // before the next line, and never after it
+        habits.add(t, done)
+        let .Some(act) = guess else { continue }
+        if !can_do(act) { continue }
+        guessed += 1
+        if act == done { right += 1 }
+        for at in about { kinds[at].guesses.push(Guess { act: act.clone(), fate: done.clone(), title: t.title.clone(), at: t.at.clone() }) }
+    }
+    let proofs: Vec<Proof> = []
+    for k in kinds {
+        // two habits under one name: each has a narrower one
+        let .Some(act) = habits.guess([k.name.clone()]) else { continue }
+        if !can_do(act) { continue }
+        let right_at: Vec<str> = []
+        let misses: Vec<Miss> = []
+        let many: u64 = 0
+        // what was guessed otherwise would not have been touched on this yes
+        for g in k.guesses { if g.act == act { many += 1; if g.fate == act { right_at.push(g.at.clone()) } else { misses.push(Miss { title: g.title.clone(), did: g.fate.clone() }) } } }
+        if misses.len() > 3 { misses = misses.slice(misses.len() - 3, misses.len()) }
+        let went = k.letters.filter { t => t.place == .Some(act.clone()) }
+        let from = if went.len() > LAST { went.len() - LAST } else { 0 }
+        let read: u64 = 0
+        for i in from..went.len() { if went[i].read { read += 1 } }
+        let recent: u64 = 0
+        for t in k.letters { if r.ago(t.at) < 90.0 * DAY { recent += 1 } }
+        for t in k.open { if r.ago(t.at) < 90.0 * DAY { recent += 1 } }
+        proofs.push(Proof {
+            kind: k.name.clone(), act, guessed: many, right: right_at.len(), right_at, letters: k.letters.len() + k.open.len(), per_month: recent.to_f64() / 3.0,
+            misses, read_first: read.to_f64() > (went.len() - from).to_f64() * 0.1, open: k.open.clone(), within: k.within.clone(),
+        })
+    }
+    Past { settled, guessed, right, proofs, habits }
+}
+
+/// The last ones since the owner said yes that went another way: what it did, and the samples that were left for the owner
+priv fn went_wrong(things: Vec<Thing>, kind: str, h: std.json.Value, r: Rules) -> Vec<Miss> {
+    let act = cells.word(h, "act")
+    let since = cells.word(h, "since")
+    let looked: Vec<Option<Miss>> = []
+    for t in things {
+        if !t.kinds.contains(kind) { continue }
+        if t.asked is .Some(a) {
+            if a.0 != act || a.1 < since { continue }
+            // the owner was at it, so it never went
+            if t.undone { looked.push(.Some(Miss { title: t.title.clone(), did: t.place.clone() ?? "undefined" })) } else if t.ours { looked.push(.None) }
+            continue
+        }
+        if t.at < since || !is_sample(t.id) { continue }
+        if r.fate(t) is .Some(f) { if f == act { looked.push(.None) } else { looked.push(.Some(Miss { title: t.title.clone(), did: f.clone() })) } }
+    }
+    let wrong: Vec<Miss> = []
+    for i in (if looked.len() > LAST { looked.len() - LAST } else { 0 })..looked.len() { if looked[i] is .Some(m) { wrong.push(m.clone()) } }
+    wrong
+}
+
+priv fn has(list: Vec<str>, one: str) -> bool { list.contains(one) }
+
+/// The habits that are proven and not settled yet. Of several that say the same the widest is asked about: one question, not five.
+priv fn offers(past: Past, habits: std.json.Value, proof: f64, agree_at: f64) -> Vec<Proof> {
+    let good: Vec<Proof> = []
+    for p in past.proofs {
+        if !can_do(p.act) || !(p.guessed.to_f64() >= proof) || !(p.right.to_f64() / p.guessed.to_f64() >= agree_at - 1.0e-9) { continue }
+        let waits = false
+        for t in p.open { if !t.starred && !t.undone { waits = true } }
+        if !waits { continue }
+        let closed = false
+        let names: Vec<str> = [p.kind.clone()]
+        for w in p.within { names.push(w.clone()) }
+        for k in names {
+            if !cells.there(habits, k) { continue }
+            let h = cells.child(habits, k)
+            if cells.word(h, "state") != "watch" { closed = true; continue }
+            // after "not yet", or two mistakes, it has to be right for a while again, and each time that takes twice as long
+            let since = cells.word(h, "since")
+            let n: u64 = 0
+            for at in p.right_at { if at > since { n += 1 } }
+            if n.to_f64() < proof * std.f64.pow(2.0, cells.num_in(h, "times") ?? std.f64.NAN) { closed = true }
+        }
+        if !closed { good.push(p.clone()) }
+    }
+    let out: Vec<Proof> = []
+    for p in good { let wider = false; for w in good { if has(p.within, w.kind) && w.act == p.act { wider = true } }; if !wider { out.push(p.clone()) } }
+    out.sort_by({ a, b => if a.per_month > b.per_month { .Less } else if a.per_month < b.per_month { .Greater } else { a.kind.cmp(b.kind) } })
+    out
+}
+
+priv struct Move { id: str, to: str, kind: str }
+
+/// What lies on the desk and may go now, and the habit that allows it
+priv fn due(things: Vec<Thing>, past: Past, habits: std.json.Value, r: Rules) -> Vec<Move> {
+    let out: Vec<Move> = []
+    for t in things {
+        if !on_desk(t) || t.starred || t.answered || t.undone || t.asked.is_some() || is_sample(t.id) { continue }
+        for k in t.kinds {
+            let h = cells.child(habits, k)
+            if cells.str_in(h, "state") != .Some("on") { continue }
+            let act = cells.word(h, "act")
+            let read_first = true
+            for p in past.proofs { if p.kind == k { read_first = p.read_first } }
+            // something narrower may have a mind of its own; and what was just read is still being thought about
+            if past.habits.guess(t.kinds) == .Some(act.clone()) && (!read_first || r.ago(t.read_at ?? "") >= 45.0 * 60_000.0) { out.push(Move { id: t.id.clone(), to: act, kind: k.clone() }) }
+            break
+        }
+    }
+    out
+}
+
+/// A name that can be the name of a file: `mail`, `mail-2`
+priv fn is_source(s: str) -> bool {
+    if s.is_empty() || s.byte(0) < 'a' || s.byte(0) > 'z' { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    true
+}
+
+/// The things as they are now. What is older than a year is forgotten.
+priv fn merge(before: std.json.Value, items: Vec<std.json.Value>, r: Rules, now: str) -> std.json.Value {
+    let all = cells.Obj.of(before)
+    for t in items {
+        let .Some(id) = cells.str_in(t, "id") else { continue }
+        if !(cells.child(t, "kinds") is .List { .. }) || cells.str_in(t, "at").is_none() { continue }
+        let old = cells.child(before, id)
+        let o = cells.Obj.of(t)
+        if cells.truthy(t, "read") { o.text("readAt", cells.said(old, "readAt", now)) }
+        if cells.truthy(old, "asked") { o.set("asked", cells.child(old, "asked")) }
+        all.set(id, o.done())
+    }
+    let out = cells.Obj.new()
+    if all.done() is .Object { keys, values } { for i in 0..keys.len() { if !(r.ago(cells.word(values.get(i), "at")) > 366.0 * DAY) { out.set(keys.get(i), values.get(i).clone()) } } }
+    out.done()
+}
+
+priv fn send(to: str, words: str, key: str) -> std.json.Value {
+    let p = cells.Obj.new()
+    p.text("to", to)
+    p.text("text", words)
+    cells.letter("task.comms.send_requested", p.done(), key)
+}
+
+pub fn learn(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let ms = stem.Now.ms()
+    let now = stem.stamp(ms)
+    let r = Rules { now: ms.to_f64(), agree_at: cells.setting(ctx.config, "agreeAt", 0.9), left_after: cells.setting(ctx.config, "leftAfterDays", 7.0) * DAY }
+    let proof = cells.setting(ctx.config, "proof", 10.0)
+    let to = cells.said(ctx.config, "to", "owner")
+    let ru = cells.str_in(ctx.config, "language") == .Some("ru")
+    let decided = ctx.kind == "task.human.decided"
+    let habit = cells.child(ctx.input, "subject")
+    let o = cells.Obj.new()
+    if decided && !cells.truthy(habit, "habit") { o.set("emit", cells.list([])); return cells.Done { output: o.done() } } // a decision about something else
+    let about = cells.child(habit, "habit")
+    let from = if decided { about.clone() } else { ctx.input.clone() }
+    let source = cells.str_in(from, "source") ?? ""
+    if !is_source(source) { fail cells.Trouble.Person { message: "whoever sent this names no source of its own: ${if cells.there(from, "source") { std.json.encode(cells.child(from, "source")) } else { "undefined" }}" } }
+
+    let file = "${ctx.paths.cell_out}/$source.json"
+    let m = cells.Obj.new()
+    if cells.exists(file) { m = cells.Obj.of(cells.read_json(file)?) } else { m.set("things", cells.Obj.new().done()); m.set("habits", cells.Obj.new().done()) }
+    let last = cells.child(m.done(), "last")
+    if cells.str_in(last, "key") == .Some(ctx.message_key.clone()) { return cells.Done { output: cells.child(last, "output") } }
+
+    let habits = cells.Obj.of(cells.child(m.done(), "habits"))
+    if decided {
+        let kind = cells.word(about, "kind")
+        let chose = cells.str_in(ctx.input, "chose") ?? ""
+        if chose != "on" && chose != "watch" && chose != "never" { fail cells.Trouble.Person { message: "\"${cells.word(ctx.input, "chose")}\" is no answer to the question about $kind: on, watch, never" } }
+        let h = cells.Obj.new()
+        h.whole("times", 0)
+        if cells.child(habits.done(), kind) is .Object { keys, values } { for i in 0..keys.len() { h.set(keys.get(i), values.get(i).clone()) } }
+        h.text("act", cells.word(about, "act"))
+        h.text("state", chose)
+        h.text("since", now)
+        h.text("by", cells.said(ctx.input, "decidedBy", "?"))
+        h.set("lost", cells.truth(false))
+        habits.set(kind, h.done())
+    } else { m.set("things", merge(cells.child(m.done(), "things"), cells.list_in(ctx.input, "items"), r, now)) }
+
+    let emit: Vec<std.json.Value> = []
+    let things: Vec<Thing> = []
+    if cells.child(m.done(), "things") is .Object { keys, values } { for i in 0..keys.len() { things.push(thing_of(values.get(i))) } }
+    things.sort_by({ a, b => a.at.cmp(b.at) })
+    // while there is more to come, a habit may look like one only because the rest was not seen yet
+    if cells.bool_in(ctx.input, "more") != .Some(true) {
+        let past = prove(things, r)
+        if habits.done() is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let (kind, h) = (keys.get(i).clone(), values.get(i).clone())
+                if cells.str_in(h, "state") != .Some("on") { continue }
+                let wrong = went_wrong(things, kind, h, r)
+                if wrong.len() < 2 { continue }
+                habits.set(kind, cells.with(cells.with(cells.with(h, "state", cells.text("watch")), "lost", cells.truth(true)), "since", cells.text(now)))
+                emit.push(send(to, stopped(ru, kind, cells.word(h, "act"), wrong.slice(wrong.len() - 2, wrong.len())), "stopped:$source:$kind:${cells.word(h, "since")}"))
+            }
+        }
+        let go = due(things, past, habits.done(), r)
+        if !go.is_empty() {
+            let all = cells.Obj.of(cells.child(m.done(), "things"))
+            let places: Vec<str> = []
+            for g in go {
+                let a = cells.Obj.new()
+                a.text("to", g.to)
+                a.text("at", now)
+                all.set(g.id, cells.with(cells.child(all.done(), g.id), "asked", a.done()))
+                if !places.contains(g.to) { places.push(g.to.clone()) }
+            }
+            m.set("things", all.done())
+            // one message for each place: a folder that is gone stops its own letters only
+            for place in places {
+                let items: Vec<std.json.Value> = []
+                let kinds: Vec<str> = []
+                for g in go {
+                    if g.to != place { continue }
+                    let x = cells.Obj.new()
+                    x.text("id", g.id)
+                    x.text("to", g.to)
+                    items.push(x.done())
+                    if !kinds.contains(g.kind) { kinds.push(g.kind.clone()) }
+                }
+                let now_on = habits.done()
+                let rules = kinds.map { k => let h = cells.child(now_on, k); "$k → $place, a habit allowed by ${cells.said(h, "by", "?")} on ${cells.cut(cells.word(h, "since"), 10)}" }
+                let yes = cells.Obj.new()
+                yes.text("rule", std.text.join(rules, "; "))
+                let p = cells.Obj.new()
+                p.text("source", source)
+                p.set("items", cells.list(items))
+                p.set("approved", yes.done())
+                emit.push(cells.letter("task.habits.do_requested", p.done(), "do:${ctx.message_key}:$place"))
+            }
+        }
+
+        let waiting: f64 = 0.0
+        if habits.done() is .Object { values, .. } { for i in 0..values.len() { if cells.str_in(values.get(i), "state") == .Some("asked") { waiting += 1.0 } } }
+        let ask = offers(past, habits.done(), proof, r.agree_at)
+        if !cells.truthy(m.done(), "told") { emit.push(send(to, first(ru, past.settled, past.guessed, past.right, ask.len()), "first:$source")) }
+        m.set("told", cells.truth(true))
+        let room = std.f64.trunc(cells.setting(ctx.config, "askAtOnce", 3.0) - waiting)
+        for i in 0..ask.len() {
+            if !(i.to_f64() < room) { break }
+            let p = ask[i].clone()
+            let before = cells.child(habits.done(), p.kind)
+            let times = (cells.num_in(before, "times") ?? 0.0) + 1.0
+            let h = cells.Obj.new()
+            h.text("state", "asked")
+            h.text("act", p.act)
+            h.text("since", now)
+            h.set("times", cells.real(times))
+            habits.set(p.kind, h.done())
+            let name = "$source:${cells.js_number(times)}:${p.kind}"
+            let q = cells.Obj.new()
+            q.text("id", "habit:$name")
+            if question(p, ru, if before.is_null() { "" } else if cells.truthy(before, "lost") { "lost" } else { "again" }).done() is .Object { keys, values } { for k in 0..keys.len() { q.set(keys.get(k), values.get(k).clone()) } }
+            q.set("options", cells.texts(["on", "watch", "never"]))
+            q.whole("dueHours", 336) // nothing waits for this answer but the next question
+            q.text("askedBy", ctx.cell)
+            let x = cells.Obj.new()
+            x.text("source", source)
+            x.text("kind", p.kind)
+            x.text("act", p.act)
+            let s = cells.Obj.new()
+            s.set("habit", x.done())
+            q.set("subject", s.done())
+            emit.push(cells.letter("task.human.decision_requested", q.done(), "ask:$name"))
+        }
+    }
+    o.set("emit", cells.list(emit))
+    o.whole("things", things.len().to_i64())
+    m.set("habits", habits.done())
+    let l = cells.Obj.new()
+    l.text("key", ctx.message_key)
+    l.set("output", o.done())
+    m.set("last", l.done())
+    cells.write_text("$file.tmp", std.json.encode(m.done()))?
+    try { std.sys.Fs.rename("$file.tmp", file)? } catch { std.sys.IoError { kind, .. } => fail cells.Trouble.Failed { message: "$file: $kind" } }
+    cells.Done { output: o.done(), evidence: [file] }
+}

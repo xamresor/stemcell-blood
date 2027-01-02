@@ -1,0 +1,126 @@
+/// triage-lite: a complaint of a stranger becomes a short task. The model writes it, and code looks at it before anybody
+/// sees it. The same rules, words and page as genome/triage-lite/steps/*.ts of the release.
+namespace cells.triage_lite
+
+/// The first object of JSON in an answer, however the model has wrapped it.
+pub fn extract_object(answer: str) -> Result<std.json.Value, str> {
+    let .Ok(fence) = try regex.compile_pcre_with(r#"```[a-z]*\n?"#, case_insensitive: true) else { return .Err("") }
+    let t = answer.clone()
+    while fence.captures_at(t, 0) is .Some(c) { let .Some(all) = c[0] else { break }; t = "${t[0..all.lo]}${t[all.hi..t.len()]}" }
+    let depth: i64 = 0
+    let start: Option<u64> = .None
+    let in_text = false
+    let escaped = false
+    for i in 0..t.len() {
+        let ch = t.byte(i)
+        if in_text {
+            if escaped { escaped = false } else if ch == '\\' { escaped = true } else if ch == '"' { in_text = false }
+            continue
+        }
+        if ch == '"' { in_text = true }
+        else if ch == '{' { if depth == 0 { start = .Some(i) }; depth += 1 }
+        else if ch == '}' {
+            depth -= 1
+            if depth == 0 && start is .Some(from) {
+                let v: Option<std.json.Value> = try std.json.Value.parse(t[from..i + 1])
+                return match v { .Some(x) => .Ok(cells.normal(x)), .None => .Err("ответ похож на JSON, но не разбирается") }
+            }
+            if depth < 0 { depth = 0 }
+        }
+    }
+    .Err("в ответе нет ни одного объекта JSON")
+}
+
+priv fn short(v: std.json.Value, most: u64) -> str { if v.is_null() { "" } else { cells.cut(cells.strip(cells.shown(v)), most) } }
+
+priv fn points(o: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in cells.list_in(o, name) { let s = short(x, 200); if !s.is_empty() && out.len() < 6 { out.push(s) } }
+    out
+}
+
+/// The task, or why it is none. What the model says is not believed: what can be counted is counted.
+pub fn check_spec(answer: str, complaint: str) -> Result<std.json.Value, Vec<str>> {
+    let o = match extract_object(answer) { .Ok(v) => v, .Err(why) => return .Err([why]) }
+    let problems: Vec<str> = []
+    let clarity = std.text.lower(short(cells.child(o, "clarity"), 20))
+    if clarity != "clear" && clarity != "unclear" { problems.push("clarity = \"$clarity\", а должно быть clear или unclear") }
+    let title = short(cells.child(o, "title"), 60)
+    let what = short(cells.child(o, "what"), 600)
+    let acceptance = points(o, "acceptance")
+    let questions = points(o, "questions")
+    if cells.js_len(title) < 3 { problems.push("нет заголовка") }
+    if cells.js_len(what) < 20 { problems.push("нет описания того, что нужно сделать") }
+    if acceptance.is_empty() { problems.push("нет ни одного пункта приёмки — тогда «сделано» ничем не проверяется") }
+    if clarity == "unclear" && questions.is_empty() { problems.push("жалоба названа непонятной, но ни одного вопроса не задано") }
+    if !what.is_empty() && !complaint.is_empty() && cells.js_len(what) > cells.js_len(complaint) * 6 { problems.push("описание в разы длиннее самой жалобы — похоже на выдумывание") }
+    if !problems.is_empty() { return .Err(problems) }
+    let s = cells.Obj.new()
+    s.text("clarity", clarity)
+    s.text("title", title)
+    s.text("what", what)
+    s.set("acceptance", cells.texts(acceptance))
+    s.set("questions", cells.texts(questions))
+    s.text("instructionsSpotted", short(cells.child(o, "instructionsSpotted"), 300))
+    .Ok(s.done())
+}
+
+priv const HEAD: str = r#"<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>демо · разбор жалобы</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+@media (prefers-color-scheme: light){:root{--bg:#f6f8fa;--panel:#fff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76}}
+*{box-sizing:border-box}body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;max-width:900px}
+h1{font-size:17px;margin:0 0 12px}.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px}
+.row{display:grid;grid-template-columns:130px 1fr;gap:10px;padding:6px 0;border-top:1px solid var(--border)}
+.row:first-child{border-top:0}.row b{color:var(--muted);font-weight:400}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn span,.warn b{color:var(--warn)}
+.warn-pill{color:var(--warn);border:1px solid var(--warn);border-radius:6px;padding:1px 7px;font-size:12px}
+.muted{color:var(--muted)}
+</style></head><body>"#
+
+priv fn list_of(items: Vec<str>) -> str { std.text.join(items.map { a => "• ${cells.lead_log.esc(a)}" }, "<br>") }
+
+priv fn page(spec: std.json.Value, problems: Vec<str>, complaint: str, price: str, at: str) -> str {
+    let rows = ""
+    if !spec.is_null() {
+        rows.push("<div class=\"row\"><b>заголовок</b><span>${cells.lead_log.esc(cells.said(spec, "title", ""))}</span></div>")
+        rows.push("<div class=\"row\"><b>что сделать</b><span>${cells.lead_log.esc(cells.said(spec, "what", ""))}</span></div>")
+        rows.push("<div class=\"row\"><b>приёмка</b><span>${list_of(cells.strs_in(spec, "acceptance"))}</span></div>")
+        let asked = cells.strs_in(spec, "questions")
+        if !asked.is_empty() { rows.push("<div class=\"row\"><b>вопросы</b><span>${list_of(asked)}</span></div>") }
+        let command = cells.said(spec, "instructionsSpotted", "")
+        if !command.is_empty() { rows.push("<div class=\"row warn\"><b>в тексте была команда</b><span>${cells.lead_log.esc(command)}<br><i>её пересказали, а не выполнили — всё, что приходит снаружи, это данные</i></span></div>") }
+    }
+    if rows.is_empty() { rows = "<div class=\"muted\">постановки нет — смотри вердикт ниже</div>" }
+    let verdict = if problems.is_empty() { "<span class=\"ok\">проверка пройдена</span>" } else { "<span class=\"bad\">проверка не пропустила: ${cells.lead_log.esc(std.text.join(problems, "; "))}</span>" }
+    let clarity = if cells.str_in(spec, "clarity") == .Some("unclear") { "<span class=\"warn-pill\">задача непонятна — нужен человек</span>" } else { "" }
+    "$HEAD\n<h1>🎫 разбор жалобы <span class=\"muted\">— и чем он проверен</span></h1>\n<div class=\"card\"><div class=\"row\"><b>жалоба</b><span>${cells.lead_log.esc(complaint)}</span></div></div>\n<div class=\"card\">$rows</div>\n<div class=\"card\">\n  <div class=\"row\"><b>вердикт</b><span>$verdict $clarity</span></div>\n  <div class=\"row\"><b>стоило</b><span>$price</span></div>\n  <div class=\"row\"><b>когда</b><span>${cells.lead_log.esc(at)}</span></div>\n</div>\n<div class=\"muted\">мир этого демо выдуманный; текст, который вы прислали, хранится не дольше семи дней</div>\n</body></html>"
+}
+
+/// An answer that did not pass is no failure of the worker: the page shows what was stopped and why.
+pub fn verify(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let most = cells.num_in(ctx.config, "maxChars") ?? 1200.0
+    let complaint = cells.cut(cells.strip(cells.said(ctx.input, "text", "")), most.to_u64())
+    let draft = ctx.gave("draft")
+    let answer = draft.as_str() ?? cells.said(draft, "text", "")
+    let spec = std.json.Value.Null
+    let problems: Vec<str> = []
+    match check_spec(answer, complaint) { .Ok(s) => spec = s, .Err(p) => problems = p }
+    let at = stem.stamp(stem.Now.ms())
+    let price = if ctx.counted != 0.0 { "цена неизвестна, из бюджета взято до ${cells.dollars(std.text.fmt_f64_fixed(ctx.spent + ctx.counted, 2))}" } else { cells.dollars(std.text.fmt_f64_fixed(ctx.spent, 4)) }
+    let o = cells.Obj.new()
+    o.set("ok", cells.truth(problems.is_empty()))
+    if !spec.is_null() { o.set("spec", spec.clone()) }
+    o.set("problems", cells.texts(problems))
+    o.text("complaint", complaint)
+    o.set("costUsd", cells.real(ctx.spent))
+    if ctx.counted != 0.0 { o.set("countedUsd", cells.real(ctx.counted)) }
+    o.text("at", at)
+    let out = o.done()
+    let shown = "${ctx.paths.cell_out}/demo.html"
+    let last = "${ctx.paths.cell_out}/last.json"
+    cells.write_text(shown, page(spec, problems, complaint, price, at))?
+    cells.write_text(last, cells.pretty(out))?
+    cells.Done { output: out, evidence: [shown, last] }
+}

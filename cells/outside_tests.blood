@@ -1,0 +1,33 @@
+/// The parts of the way out that need no place outside.
+namespace cells
+
+test "a price is read strictly" {
+    let .Ok(p) = parse_price("input=1.25, output=10", "x") else { assert false; return }
+    assert p.input == 1.25 && p.cached == 1.25 && p.output == 10.0
+    assert parse_price("input=1.25", "x") is .Err(_)
+    assert parse_price("input=1,5 output=2", "x") is .Err(_)
+    assert price_of(1_000_000, 400_000, 100_000, Price { input: 1.0, cached: 0.5, output: 10.0 }) == 1.8
+}
+
+test "the address of Ollama is read as its own program reads it" {
+    assert ollama_url("") == .Ok("http://127.0.0.1:11434")
+    assert ollama_url("0.0.0.0:1234/") == .Ok("http://127.0.0.1:1234")
+    assert ollama_url("https://box") == .Ok("https://box:443")
+    let .Err(why) = ollama_url("ftp://me:secret@x") else { assert false; return }
+    assert !why.contains("secret")
+}
+
+test "the time of a mail" {
+    assert mail_time("Fri, 14 Aug 2026 11:43:57 +0300") == ms_of("2026-08-14T08:43:57Z")
+    assert mail_time("yesterday").is_none()
+}
+
+test "a table in words hides nothing" {
+    let v = std.json.Value.parse("{\"a\":\"x\\u200by\",\"b\":[1,{}],\"c\":\" y\"}") ?? std.json.Value.Null
+    assert in_words(v) == "a: \"x\\u{200b}y\"\nb:\n  - 1\n  - {}\nc: \" y\""
+}
+
+test "what is near may be reached without a lock" {
+    assert is_near("127.0.0.1") && is_near("192.168.1.5") && is_near("box") && is_near("box.local")
+    assert !is_near("example.com") && !is_near("8.8.8.8") && !is_near("127.0.0.1.example.com")
+}

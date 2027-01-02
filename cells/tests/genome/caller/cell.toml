@@ -1,0 +1,28 @@
+# A worker for the tests only: it looks something up in an outside service, and then does something there, once.
+name = "caller"
+domain = "test"
+workflow = "test-call"
+cell_contract_version = 1
+consumes = ["task.test.call"]
+produces = ["task.test.called"]
+max_runs_per_hour = 90
+needs = ["delivery", "journal", "clock", "tools"]
+effects = ["external.send"]
+
+[[steps]]
+name = "look"
+executor = "tool"
+when = "input.look > 0"
+server = "post"
+tool = "find"
+args = { q = "{{input.q}}", more = "{{input.more?}}" }
+record = "output"
+once = false
+
+[[steps]]
+name = "send"
+executor = "tool"
+server = "{{input.server}}"
+tool = "{{input.tool}}"
+args = { to = "{{input.to}}", text = "Hello, {{input.to}}!", urgent = "{{input.urgent}}", copy = "{{input.copy?}}", via = { tags = ["demo", "{{input.to}}"] } }
+once = true

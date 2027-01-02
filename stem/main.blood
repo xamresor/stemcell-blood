@@ -1,17 +1,35 @@
 /// `stem put DB CELL PREFIX N` puts N messages in; `stem work DB CELL WHO` takes and settles them until the queue has
 /// been empty for two seconds, and prints a line for each: number, worker, attempt, settled, when taken, when done. With
 /// HOLD it keeps each message that many milliseconds, as a worker that waits for a model. `stem depth DB CELL`.
+/// `stem track DB BOOK WHO` is the cell pipeline-tracker: it answers questions about the contact book in the folder BOOK
+/// and keeps the journal events.sqlite beside DB.
 namespace stem
 
 priv const IDLE_MS: i64 = 2000
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { sql.Error, NewerSchema, std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { sql.Error, NewerSchema, std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, BadBook } {
     let a = std.os.args()
     if a.len() < 3 {
-        std.sys.Stdio.eprintln("usage: stem put DB CELL PREFIX N | work DB CELL WHO [HOLD] | depth DB CELL")
+        std.sys.Stdio.eprintln("usage: stem put DB CELL PREFIX N | work DB CELL WHO [HOLD] | track DB BOOK WHO | depth DB CELL")
         return 2
     }
-    provide { std.sys.Host, sql.sqlite.Open(a[1], .{ busy_ms: 20_000 }), Now.Live } {
+    // `trusted`: the files are our own. Without it a writer proves the whole log from its start each time another process has
+    // written, and four workers are slower than one. With it only the new end is read and checked, as SQLite itself does.
+    if a[0] == "track" {
+        // the journal lies beside the queue, as in the release
+        let beside = if (try a[1].rfind("/")) is .Ok(i) { "${a[1][0..i]}/events.sqlite" } else { "events.sqlite" }
+        provide { std.sys.Host, sql.sqlite.Open(beside, .{ busy_ms: 20_000, trusted: true }), Journal.Live, Now.Live } {
+            sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+            migrate_events()?
+            provide { sql.sqlite.Open(a[1], .{ busy_ms: 20_000, trusted: true }) } {
+                sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+                migrate()?
+                track(a[2], a[3])?
+            }
+        }
+        return 0
+    }
+    provide { std.sys.Host, sql.sqlite.Open(a[1], .{ busy_ms: 20_000, trusted: true }), Now.Live } {
         // the adapter opens with NORMAL, which may forget the last commits when the power goes; Stem Cell lives with FULL
         sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
         migrate()?

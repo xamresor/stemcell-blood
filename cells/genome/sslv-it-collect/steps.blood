@@ -1,0 +1,217 @@
+/// sslv-it-collect: what is new among the vacancies of ss.lv. The same listings, files and words as
+/// genome/sslv-it-collect/steps/*.ts of the release.
+namespace cells.sslv_it_collect
+
+const US: str = "stem-cell/leads (+contact: the machine owner)"
+
+priv fn tag(block: str, name: str) -> str {
+    let .Some(f) = cells.find_in("<$name>([\\s\\S]*?)</$name>", block, true) else { return "" }
+    let s = f.parts[1].trim().clone()
+    if s.starts_with("<![CDATA[") { s = s[9..s.len()].clone() }
+    if s.ends_with("]]>") { s = s[0..s.len() - 3].clone() }
+    s.trim().clone()
+}
+
+/// The labels of ss.lv are a closed set: without them, is there any prose left?
+fn body_kind(text: str) -> str {
+    let s = text.clone()
+    for p in [r#"Kompānija:[^\n]*"#, r#"Darba dienas:[^\n]*"#, r#"Darba laiks:[^\n]*"#, "Apskatīt sludinājumu"] { s = cells.swap_all(p, s, "", true) }
+    if cells.js_len(cells.swap_all(r#"\s+"#, s, " ").trim()) >= 60 { "text" } else { "metadata-only" }
+}
+
+priv fn label(html: str, name: str, least: u64, most: u64) -> str {
+    match cells.find_in("$name:\\s*(?:<b>)*\\s*([^<\\n]{$least,$most})", html, true) { .Some(f) => f.parts[1].trim().clone(), .None => "" }
+}
+
+/// One feed as listings, or why it cannot be read: "nothing new" is never said about a feed that was not understood.
+fn parse_feed(feed: str, xml: str, most: i64) -> Result<Vec<std.json.Value>, str> {
+    let out: Vec<std.json.Value> = []
+    if xml.trim().is_empty() { return .Err("$feed: empty response") }
+    if cells.find_in(r#"<rss[\s>]|<channel[\s>]"#, xml, true).is_none() { return .Err("$feed: not an RSS document (${cells.js_len(xml)} bytes)") }
+    let blocks = cells.all_in(r#"<item>[\s\S]*?</item>"#, xml, true)
+    if blocks.is_empty() {
+        if cells.find_in(r#"<item[\s>]"#, xml, true).is_some() { return .Err("$feed: has items the parser did not recognise") }
+        return .Ok(out)
+    }
+    // ss.lv writes an empty category as one blank <item></item>
+    let blank = true
+    for b in blocks { if cells.find_in(r#"^<item>\s*</item>$"#, b.parts[0], true).is_none() { blank = false } }
+    if blank { return .Ok(out) }
+    for i in 0..blocks.len() {
+        if i.to_i64() >= most { break }
+        let block = blocks[i].parts[0].clone()
+        let url = tag(block, "link")
+        if url.is_empty() { continue }
+        let html = tag(block, "description")
+        let body = cells.text_of(html, true)
+        let days = label(html, "Darba dienas", 1, 60)
+        let hours = label(html, "Darba laiks", 1, 60)
+        let when_: Option<i64> = cells.mail_time(tag(block, "pubDate"))
+        let o = cells.Obj.new()
+        o.text("id", match cells.find_in(r#"/([^/]+)\.html?$"#, url.trim(), true) { .Some(f) => f.parts[1].clone(), .None => url.trim().clone() })
+        o.text("source", "ss.lv")
+        o.text("feed", feed)
+        o.text("url", url)
+        let title = cells.text_of(tag(block, "title"), true)
+        if title.ends_with("...") { title = title[0..title.len() - 3].trim_end().clone() }
+        o.text("title", title)
+        o.text("body", body)
+        o.text("company", label(html, "Kompānija", 2, 80))
+        o.text("schedule", if days.is_empty() { hours } else if hours.is_empty() { days } else { "$days · $hours" })
+        o.text("bodyKind", body_kind(body))
+        o.text("publishedIso", match when_ { .Some(ms) => stem.stamp(ms), .None => "" })
+        o.text("fullText", "")
+        out.push(o.done())
+    }
+    if out.is_empty() { return .Err("$feed: ${blocks.len()} items, none with a link") }
+    .Ok(out)
+}
+
+/// The advert's own words on its page, without the block of pictures inside it.
+fn page_body(html: str) -> Result<str, str> {
+    if cells.js_len(html) < 200 { return .Err("page too short (${cells.js_len(html)} bytes)") }
+    let .Some(inner) = cells.inside_of(html, r#"<div[^>]*id="msg_div_msg"[^>]*>"#) else { return .Err("no #msg_div_msg on the page — the listing layout changed") }
+    if cells.inside_of(inner, r#"<div[^>]*id="content_sys_div_msg"[^>]*>"#) is .Some(g) { if (try inner.find(g)) is .Ok(at) { inner = "${inner[0..at]} ${inner[at + g.len()..inner.len()]}" } }
+    let text = cells.text_of(inner, true)
+    if cells.js_len(text) < 40 { return .Err("#msg_div_msg held ${cells.js_len(text)} characters of text") }
+    .Ok(text)
+}
+
+priv fn gap(name: str, of: str, why: str) -> std.json.Value { let o = cells.Obj.new(); o.text(name, of); o.text("why", why); o.done() }
+
+pub fn fetch(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Clock, stem.Now, cells.Web } fails { cells.Trouble } {
+    let feeds = cells.strs_in(ctx.config, "feeds")
+    let listings: Vec<std.json.Value> = []
+    let unreachable: Vec<std.json.Value> = []
+    let per: Vec<std.json.Value> = []
+    let unread: Vec<str> = []
+    let folder = cells.pages_folder(ctx)
+    let base = cells.str_in(ctx.config, "baseUrl") ?? "https://www.ss.lv/lv/work/are-required"
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let pause = (cells.num_in(ctx.config, "minIntervalMs") ?? 1500.0).to_i64()
+    let most = (cells.num_in(ctx.config, "maxItemsPerFeed") ?? 40.0).to_i64()
+    for i in 0..feeds.len() {
+        let feed = feeds[i].clone()
+        let start = stem.Now.ms()
+        let got: Result<str, str> = if !folder.is_empty() {
+            let path = "$folder/$feed.xml"
+            if cells.exists(path) { .Ok(cells.read_text(path)?) } else { .Err("fixture missing: $path") }
+        } else {
+            if i > 0 && pause > 0 { std.time.sleep(std.time.millis(pause)) }   // one request at a time, with a gap: we are a guest here
+            cells.read_page("$base/$feed/rss/", [("user-agent", US), ("accept", "application/rss+xml, text/xml")])
+        }
+        let items = 0u64
+        let bytes = 0u64
+        match got {
+            .Err(why) => unreachable.push(gap("feed", feed, why))
+            .Ok(xml) => {
+                bytes = cells.js_len(xml)
+                match parse_feed(feed, xml, most) { .Ok(l) => { items = l.len(); for x in l { listings.push(x.clone()) } }, .Err(why) => unread.push(why.clone()) }
+            }
+        }
+        let o = cells.Obj.new()
+        o.text("feed", feed)
+        o.whole("items", items.to_i64())
+        o.whole("ms", stem.Now.ms() - start)
+        o.whole("bytes", bytes.to_i64())
+        per.push(o.done())
+    }
+    let o = cells.Obj.new()
+    o.set("listings", cells.list(listings))
+    o.set("unreachable", cells.list(unreachable))
+    o.set("perFeed", cells.list(per))
+    o.text("readAtIso", stem.stamp(stem.Now.ms()))
+    let person: Option<str> = if feeds.is_empty() { .Some("config.feeds is empty — this instance has no ss.lv categories to watch") }
+        else if !unread.is_empty() { .Some("ss.lv answered but the parser understood nothing: ${std.text.join(unread, "; ")} — the markup or the feed changed") }
+        else if unreachable.len() == feeds.len() { .Some("every feed was unreachable: ${std.text.join(unreachable.map { u => "${cells.said(u, "feed", "")} (${cells.said(u, "why", "")})" }, "; ")}") }
+        else { .None }
+    cells.Done { output: o.done(), person }
+}
+
+/// What is new, and nothing is written: the pages are read after this, and only then is a listing remembered.
+pub fn pick(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let f = ctx.gave("fetch")
+    if f.is_null() { return cells.Done { output: .Null, person: .Some("the fetch step produced nothing — nothing to pick from") } }
+    let file = cells.seen_file(ctx)
+    let seen = cells.read_seen(file)?
+    let fresh: Vec<std.json.Value> = []
+    let all = cells.list_in(f, "listings")
+    for l in all { let id = cells.said(l, "id", ""); if !seen.contains(id) { seen.push(id); fresh.push(l.clone()) } }
+    let o = cells.Obj.new()
+    o.set("fresh", cells.list(fresh))
+    o.whole("read", all.len().to_i64())
+    o.whole("alreadySeen", (all.len() - fresh.len()).to_i64())
+    o.text("seenFile", file)
+    for k in ["perFeed", "unreachable", "readAtIso"] { o.set(k, cells.child(f, k)) }
+    cells.Done { output: o.done() }
+}
+
+/// The advert's own page, for what is new and came with labels only. One that cannot be read goes on with its title and the reason.
+pub fn enrich(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Clock, stem.Now, cells.Web } fails { cells.Trouble } {
+    let p = ctx.gave("pick")
+    if p.is_null() { return cells.Done { output: .Null, person: .Some("the pick step produced nothing — nothing to enrich") } }
+    let fresh = cells.list_in(p, "fresh")
+    let failed: Vec<std.json.Value> = []
+    let start = stem.Now.ms()
+    let done: i64 = 0
+    let asked: i64 = 0
+    let off = cells.bool_in(ctx.config, "readPages") == .Some(false)
+    if !off {
+        let folder = cells.pages_folder(ctx)
+        let pause = (cells.num_in(ctx.config, "minIntervalMs") ?? 1500.0).to_i64()
+        let most = (cells.num_in(ctx.config, "maxPagesPerRun") ?? 25.0).to_i64()
+        for i in 0..fresh.len() {
+            if cells.str_in(fresh[i], "bodyKind") != .Some("metadata-only") || asked >= most { continue }
+            let id = cells.said(fresh[i], "id", "")
+            let html: Result<str, str> = if !folder.is_empty() {
+                if cells.exists("$folder/msg-$id.html") { .Ok(cells.read_text("$folder/msg-$id.html")?) } else { .Err("fixture missing: msg-$id.html") }
+            } else {
+                if asked > 0 && pause > 0 { std.time.sleep(std.time.millis(pause)) }
+                cells.read_page(cells.said(fresh[i], "url", ""), [("user-agent", US)])
+            }
+            asked += 1
+            let text: Result<str, str> = match html { .Ok(h) => page_body(h), .Err(why) => .Err(why.clone()) }
+            match text {
+                .Ok(t) => { let o = cells.Obj.of(fresh[i]); o.text("fullText", t); o.text("bodyKind", "text"); fresh[i] = o.done(); done += 1 }
+                .Err(why) => failed.push(gap("id", id, why))
+            }
+        }
+    }
+    let o = cells.Obj.of(p)
+    o.set("fresh", cells.list(fresh))
+    o.whole("enriched", done)
+    o.set("pagesFailed", cells.list(failed))
+    o.whole("pageMs", if off { 0 } else { stem.Now.ms() - start })
+    cells.Done { output: o.done() }
+}
+
+/// The only step that writes, and the last one.
+pub fn commit(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random } fails { cells.Trouble } {
+    let e = ctx.gave("enrich")
+    if e.is_null() { return cells.Done { output: .Null, person: .Some("the enrich step produced nothing — nothing to commit") } }
+    let file = cells.said(e, "seenFile", "")
+    let fresh = cells.list_in(e, "fresh")
+    cells.save_seen(file, fresh, (cells.num_in(ctx.config, "seenKeep") ?? 4000.0).to_i64())?
+    let per = cells.list_in(e, "perFeed")
+    let c = cells.Obj.new()
+    c.set("read", cells.child(e, "read"))
+    c.whole("fresh", fresh.len().to_i64())
+    c.set("alreadySeen", cells.child(e, "alreadySeen"))
+    c.whole("feeds", per.len().to_i64())
+    c.whole("unreachable", cells.list_in(e, "unreachable").len().to_i64())
+    c.set("enriched", cells.child(e, "enriched"))
+    c.whole("pagesFailed", cells.list_in(e, "pagesFailed").len().to_i64())
+    let feed_ms = 0.0
+    for f in per { feed_ms += cells.num_in(f, "ms") ?? 0.0 }
+    let t = cells.Obj.new()
+    t.set("pageMs", cells.child(e, "pageMs"))
+    t.set("feedMs", cells.real(feed_ms))
+    let o = cells.Obj.new()
+    o.text("source", "ss.lv")
+    o.set("fresh", cells.list(fresh))
+    o.set("counts", c.done())
+    for k in ["perFeed", "unreachable", "pagesFailed"] { o.set(k, cells.child(e, k)) }
+    o.set("timing", t.done())
+    o.set("readAtIso", cells.child(e, "readAtIso"))
+    cells.Done { output: o.done(), evidence: [file] }
+}

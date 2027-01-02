@@ -1,0 +1,172 @@
+/// revision-manifest: what the owner wrote about his system becomes numbered requirements, each with his own words.
+/// The same files and words as genome/revision-manifest/steps/*.ts of the release.
+namespace cells.revision_manifest
+
+priv const RULES: [(str, str, str); 10] = [
+    ("OPENAI_KEY", r"\bsk-[A-Za-z0-9_-]{16,}\b", ""),
+    ("ANTHROPIC_KEY", r"\bsk-ant-[A-Za-z0-9_-]{16,}\b", ""),
+    ("GITHUB_TOKEN", r"\bgh[pousr]_[A-Za-z0-9]{20,}\b", ""),
+    ("SLACK_TOKEN", r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b", ""),
+    ("TELEGRAM_BOT_TOKEN", r"\b\d{8,11}:[A-Za-z0-9_-]{30,}\b", ""),
+    ("AWS_KEY", r"\bAKIA[0-9A-Z]{16}\b", ""),
+    ("PRIVATE_KEY", r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", ""),
+    ("JWT", r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", ""),
+    ("PASSWORD", r#"((?:password|passwd|pwd|пароль|parole|secret|api[_ -]?key|token|токен)\s*[:=]\s*)(["']?)[^\s"']{4,}\2"#, "i"),
+    ("HEX_SECRET", r"\b[a-f0-9]{40,}\b", "i"),
+]
+
+/// What looks like a secret is gone before the text reaches the disk or a model. Its kind stays, so that the sentence can be read.
+pub fn redact(text: str) -> (str, std.json.Value) fails { cells.Trouble } {
+    let out = text.clone()
+    let found: Vec<std.json.Value> = []
+    for r in RULES {
+        let hits = cells.rx(r.1, r.2)?.all(out)
+        if hits.is_empty() { continue }
+        let next = ""
+        let done: u64 = 0
+        for h in hits { next.push(out[done..h.lo]); if r.0 == "PASSWORD" { next.push(h.groups[1]) }; next.push("[REDACTED:${r.0}]"); done = h.hi }
+        next.push(out[done..out.len()])
+        out = next
+        let o = cells.Obj.new()
+        o.text("kind", r.0)
+        o.whole("count", hits.len().to_i64())
+        found.push(o.done())
+    }
+    (out, cells.list(found))
+}
+
+priv fn next_version(folder: str) -> i64 needs { std.sys.Fs } {
+    let most: i64 = 0
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return 1 }
+    for e in all {
+        if !e.name.ends_with(".md") { continue }
+        let n: Option<u64> = try std.num.parse_u64(e.name[0..e.name.len() - 3])
+        if n is .Some(v) { most = std.num.max(most, v.to_i64()) }
+    }
+    most + 1
+}
+
+pub fn brief(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, stem.Now } fails { cells.Trouble } {
+    let raw = cells.trimmed(cells.said(ctx.input, "text", ""))
+    let by = cells.said(ctx.input, "by", cells.said(ctx.input, "from", "owner"))
+    let most = cells.setting(ctx.config, "maxTextChars", 20000.0)
+    let long = cells.js_len(raw)
+    if long.to_f64() > most { return cells.hand_over("the description is $long characters and this deployment's maxTextChars is ${cells.js_number(most)} — split it, or raise the cap; nothing was recorded") }
+    let sent = !raw.is_empty()
+    let version: i64 = 0
+    let file = ""
+    let (text, redactions) = redact(raw)?
+    if sent {
+        let folder = cells.path_in(ctx.paths.cell_out, "revisions")
+        version = next_version(folder)
+        file = "$folder/$version.md"
+        cells.write_text(file, "---\nversion: $version\nby: ${std.json.encode(cells.text(by))}\nts: \"${stem.stamp(stem.Now.ms())}\"\nredactions: ${std.json.encode(redactions)}\n---\n\n$text\n")?
+        cells.write_text("$folder/current.md", text)?
+    }
+    let o = cells.Obj.new()
+    o.whole("sent", if sent { 1 } else { 0 })
+    o.whole("version", version)
+    o.text("text", text)
+    o.text("by", by)
+    o.text("file", file)
+    o.set("redactions", redactions)
+    o.whole("chars", cells.js_len(text).to_i64())
+    cells.Done { output: o.done(), evidence: if sent { [file] } else { [] } }
+}
+
+priv fn squash(s: str) -> str {
+    let t = cells.squeezed(cells.lower(s), " ")
+    for sign in ["«", "»", "\"", "“", "”", "„", "'"] { t = t.replace(sign, "") }
+    cells.trimmed(t)
+}
+
+pub struct Rows { pub rows: Vec<std.json.Value>, pub problems: Vec<str>, pub implicit: i64 }
+
+/// The lines of the model that hold: a row whose words are not in the text is no row.
+pub fn parse_rows(answer: str, text: str) -> Rows {
+    let out = Rows { rows: [], problems: [], implicit: 0 }
+    let hay = squash(text)
+    let seen: Vec<str> = []
+    for l in answer.split("\n") {
+        let line = cells.trimmed(l)
+        if line.is_empty() || line.starts_with("```") { continue }
+        if !line.starts_with("{") { out.problems.push("a line that is not a row: ${cells.cut(line, 60)}"); continue }
+        let v: Option<std.json.Value> = try std.json.Value.parse(line)
+        let .Some(parsed) = v else { out.problems.push("unparseable line: ${cells.cut(line, 60)}"); continue }
+        let o = cells.normal(parsed)
+        let quote = cells.trimmed(cells.said(o, "quote", ""))
+        let requirement = cells.trimmed(cells.said(o, "requirement", ""))
+        let implicit = cells.bool_in(o, "implicit") == .Some(true)
+        let start = cells.cut(requirement, 60)
+        if cells.js_len(quote) < 3 { out.problems.push("a row without a quote: ${if start.is_empty() { "(empty)" } else { start }}"); continue }
+        if !hay.contains(squash(quote)) { out.problems.push("a quote that is not in the text: \"${cells.cut(quote, 60)}\""); continue }
+        if cells.js_len(requirement) < 5 { out.problems.push("\"${cells.cut(quote, 40)}\": no requirement sentence"); continue }
+        let key = squash(requirement)
+        if seen.contains(key) { out.problems.push("duplicate requirement: $start"); continue }
+        seen.push(key)
+        if implicit { out.implicit += 1 }
+        let n = seen.len()
+        let r = cells.Obj.new()
+        r.text("id", "R${if n < 10 { "0" } else { "" }}$n${if implicit { "i" } else { "" }}")
+        r.text("quote", quote)
+        r.text("requirement", requirement)
+        r.set("implicit", cells.truth(implicit))
+        r.text("status", if implicit { "question" } else { "open" })
+        out.rows.push(r.done())
+    }
+    out
+}
+
+priv fn manifest_page(version: str, rows: Vec<std.json.Value>, by: str) -> str {
+    let out = "---\nversion: $version\nby: ${std.json.encode(cells.text(by))}\nrows: ${rows.len()}\n---\n\n# Требования — ревизия $version\n\n| id | требование | слова владельца | статус |\n|---|---|---|---|\n"
+    for r in rows { out.push("| ${cells.word(r, "id")} | ${cells.word(r, "requirement").replace("|", "\\|")} | «${cells.word(r, "quote").replace("|", "\\|")}» | ${cells.word(r, "status")} |\n") }
+    out
+}
+
+priv fn manifest_out(version: std.json.Value, found: Rows, file: str, text: str, emit: Vec<std.json.Value>) -> std.json.Value {
+    let n = cells.Obj.new()
+    n.whole("rows", found.rows.len().to_i64())
+    n.whole("implicit", found.implicit)
+    n.whole("dropped", found.problems.len().to_i64())
+    let o = cells.Obj.new()
+    o.set("version", version.clone())
+    o.set("rows", cells.list(found.rows))
+    o.set("problems", cells.texts(found.problems))
+    o.set("counts", n.done())
+    o.text("file", file)
+    o.text("text", text)
+    o.set("emit", cells.list(emit))
+    o.done()
+}
+
+pub fn verify(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let b = ctx.gave("brief")
+    if b.is_null() { return cells.hand_over("brief produced nothing — nothing to verify") }
+    let version = cells.child(b, "version")
+    if cells.num_in(b, "sent") == .Some(0.0) { return cells.Done { output: manifest_out(version, Rows { rows: [], problems: [], implicit: 0 }, "", "", []) } }
+    let text = cells.said(b, "text", "")
+    let by = cells.said(b, "by", "")
+    let v = cells.shown(version)
+    let found = parse_rows(cells.answer_of(ctx.gave("atomise")), text)
+    let least = cells.setting(ctx.config, "minRows", 1.0)
+    let file = cells.path_in(ctx.paths.cell_out, "manifests/$v.md")
+    cells.write_text(file, manifest_page(v, found.rows, by))?
+    let kept = cells.Obj.new()
+    kept.set("version", version.clone())
+    kept.text("by", by)
+    let p = cells.Obj.of(kept.done())
+    kept.set("rows", cells.list(found.rows))
+    kept.set("problems", cells.texts(found.problems))
+    cells.write_text(cells.path_in(ctx.paths.cell_out, "manifests/$v.json"), cells.pretty(kept.done()))?
+    if found.rows.len().to_f64() < least {
+        let first: Vec<str> = []
+        for x in found.problems { if first.len() < 3 { first.push(x.clone()) } }
+        let why = if first.is_empty() { "the model returned nothing usable" } else { std.text.join(first, "; ") }
+        return cells.Done { output: manifest_out(version, found, file, text, []), person: .Some("the description produced ${found.rows.len()} usable requirement(s): $why"), evidence: [file] }
+    }
+    p.text("text", text)
+    p.set("rows", cells.list(found.rows))
+    p.set("problems", cells.texts(found.problems))
+    p.set("redactions", cells.child(b, "redactions"))
+    cells.Done { output: manifest_out(version, found, file, text, [cells.letter("task.revision.manifested", p.done(), "revision-manifested:$v")]), evidence: [file] }
+}

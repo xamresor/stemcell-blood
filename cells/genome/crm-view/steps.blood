@@ -1,0 +1,50 @@
+/// crm-view: the page of the contact book. It keeps the last state that crm-gather has sent and draws that one.
+/// The same rules and words as genome/crm-view/steps/*.ts of the release; the page itself is in page.blood.
+namespace cells.crm_view
+
+priv fn with_fresh(v: std.json.Value, fresh: bool) -> std.json.Value { cells.with(v, "fresh", cells.truth(fresh)) }
+
+pub fn keep(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs, std.sys.Random } fails { cells.Trouble } {
+    let path = "${ctx.paths.cell_out}/kept.json"
+    let sent = ctx.input
+    if cells.str_in(sent, "generatedAt").is_some() && cells.truthy(sent, "counts") && cells.child(sent, "candidacies") is .List { .. } {
+        cells.save_json(path, sent)?
+        return cells.Done { output: with_fresh(sent, true), evidence: [path] }
+    }
+    // a file that was cut off half way is right again after the next refresh: the page says that nothing is there yet
+    if (try cells.read_json(path)) is .Ok(kept) && kept.is_object() { return cells.Done { output: with_fresh(kept, false) } }
+    let o = cells.Obj.new()
+    o.set("fresh", cells.truth(false))
+    o.set("empty", cells.truth(true))
+    cells.Done { output: o.done() }
+}
+
+/// The state inside a script element: only the end of a script and two odd line ends have to be written another way.
+priv fn embed(v: std.json.Value) -> str fails { cells.Trouble } {
+    cells.embedded(v)?.replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let state = ctx.gave("keep")
+    let page = "${ctx.paths.cell_out}/crm.html"
+    let json = "${ctx.paths.cell_out}/crm.json"
+    let o = cells.Obj.new()
+    if state.is_null() || cells.truthy(state, "empty") {
+        let why = "картотека ещё не собрана — crm-gather не присылал состояния. Это не «нет кандидатов»."
+        cells.write_text(page, "<!doctype html><meta charset=\"utf-8\"><title>картотека</title><body style=\"font:14px ui-monospace;padding:20px\">$why</body>")?
+        o.set("empty", cells.truth(true))
+        let said = cells.Obj.of(o.done())
+        said.text("why", why)
+        cells.write_text(json, cells.pretty(said.done()))?
+        o.whole("people", 0)
+        return cells.Done { output: o.done(), evidence: [page, json] }
+    }
+    let office = if cells.truthy(ctx.config, "officeUrl") { "<a href=\"${cells.word(ctx.config, "officeUrl")}\">🏢 office</a>" } else { "" }
+    let html = "$HEAD${cells.said(ctx.config, "dashboardUrl", "/cell/dashboard/")}\">← organism</a>$office<a href=\"${cells.said(ctx.config, "inboxUrl", "/cell/human-inbox/")}$MIDDLE${embed(state)?}$TAIL"
+    cells.write_text(page, html)?
+    cells.write_text(json, cells.pretty(state))?
+    o.whole("bytes", cells.js_len(html).to_i64())
+    let many = cells.child(cells.child(state, "counts"), "people")
+    o.set("people", if many.is_null() { cells.whole(0) } else { many })
+    cells.Done { output: o.done(), evidence: [page, json] }
+}

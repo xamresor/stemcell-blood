@@ -1,0 +1,71 @@
+/// What a step is given and what it gives back. This is the whole contract of a step written in Blood.
+namespace cells
+
+pub struct Paths { pub cell_root: str, pub cell_out: str, pub cell_runs: str, pub instance: str, pub release: str = "" }
+
+pub struct Named { pub name: str, pub value: std.json.Value }
+
+pub struct Ctx {
+    pub run_id: str,
+    /// the same for every try of one message, so a step can recognise its own earlier try
+    pub message_key: str,
+    pub cell: str,
+    pub workflow: Option<str>,
+    /// the type of the message that started the run
+    pub kind: str,
+    pub trace: str,
+    pub source: str,
+    /// the run that sent the message, when a worker did
+    pub cause: Option<str> = .None,
+    pub input: std.json.Value,
+    /// what the steps before this one have given, in their order
+    pub state: Vec<Named>,
+    pub config: std.json.Value,
+    pub paths: Paths,
+    pub trust: Trust,
+    /// what the run has taken so far, and what was counted for answers without a price
+    pub spent: f64,
+    pub counted: f64,
+}
+
+/// What the step `name` has given in this run; null when it did not run.
+pub fn Ctx.gave(c: Ctx, name: str) -> std.json.Value {
+    for s in c.state { if s.name == name { return s.value.clone() } }
+    .Null
+}
+
+pub fn Ctx.state_value(c: Ctx) -> std.json.Value {
+    let o = Obj.new()
+    for s in c.state { o.set(s.name, s.value.clone()) }
+    o.done()
+}
+
+/// The result of a step. `Done { output: … }` is enough for most.
+pub struct Done {
+    pub output: std.json.Value,
+    /// files the step has made; the engine looks whether they are there
+    pub evidence: Vec<str> = [],
+    /// what it read, when that is worse than the message. It cannot make it better
+    pub trust: Option<Trust> = .None,
+    pub cost_usd: Option<f64> = .None,
+    /// a person has to look, and this is why: nothing is sent
+    pub person: Option<str> = .None,
+    /// the code is not sure, and this is why: the model is asked with the prompt of the step
+    pub ask_model: Option<str> = .None,
+    /// what it has done outside: `[deed("mail", …)]`. Each one gets a receipt
+    pub did: Option<Vec<std.json.Value>> = .None,
+    /// no output at all, which is not the same as null: the journal has another mark for it
+    pub empty: bool = false,
+}
+
+/// A message to send: put these under the name `emit` of the output.
+pub fn letter(kind: str, payload: std.json.Value, key: str) -> std.json.Value {
+    let o = Obj.new()
+    o.text("type", kind)
+    o.set("payload", payload.clone())
+    o.text("idempotency_key", key)
+    o.done()
+}
+
+/// A person has to look: nothing is sent.
+pub fn ask_person(why: str) -> Done { Done { output: std.json.Value.Null, person: .Some(why.clone()), empty: true } }

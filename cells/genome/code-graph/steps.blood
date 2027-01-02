@@ -1,0 +1,65 @@
+/// code-graph: the landing page of the map of the code, out of a graph that graphify has built before.
+/// The same rules and words as genome/code-graph/steps/*.ts of the release; the page itself is in page.blood.
+namespace cells.code_graph
+
+/// How often each word comes, the most frequent first; what is no word counts as «—».
+priv fn tally(words: Vec<str>, most: u64 = 18_446_744_073_709_551_615) -> std.json.Value {
+    let at: std.Map<str, u64> = std.Map.new()
+    let keys: Vec<str> = []
+    let many: Vec<f64> = []
+    for w in words {
+        let k = if w.is_empty() { "—" } else { w.clone() }
+        if (try at.get(k)) is .Ok(i) { many[i] = many[i] + 1.0 } else { at.insert(k.clone(), keys.len()); keys.push(k); many.push(1.0) }
+    }
+    let places: Vec<u64> = []
+    for i in 0..keys.len() { places.push(i) }
+    places.sort_by({ a, b => if many[a] > many[b] { .Less } else if many[a] < many[b] { .Greater } else { .Equal } })
+    let out: Vec<std.json.Value> = []
+    for i in places {
+        if out.len() >= most { break }
+        let o = cells.Obj.new()
+        o.text("key", keys[i])
+        o.set("count", cells.real(many[i]))
+        out.push(o.done())
+    }
+    cells.list(out)
+}
+
+/// The folder at the top: `genome`, or `cells/NAME`
+priv fn module_of(file: str) -> str {
+    let parts = file.split("/").map { p => p.clone() }
+    if parts[0] == "cells" && parts.len() > 1 && !parts[1].is_empty() { "cells/${parts[1]}" } else { parts[0].clone() }
+}
+
+priv fn words(items: Vec<std.json.Value>, name: str) -> Vec<str> { items.map { x => cells.str_in(x, name) ?? "" } }
+
+pub fn ask(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let path = cells.said(ctx.config, "graphPath", "")
+    let there = !path.is_empty() && cells.exists(path)
+    let g = if there { cells.read_json(path)? } else { cells.Obj.new().done() }
+    let nodes = cells.list_in(g, "nodes")
+    let links = cells.list_in(g, "links")
+    let s = cells.Obj.new()
+    s.text("graphPath", path)
+    s.set("exists", cells.truth(there))
+    if cells.there(g, "built_at_commit") { s.set("builtAtCommit", cells.child(g, "built_at_commit")) }
+    s.whole("nodeCount", nodes.len().to_i64())
+    s.whole("edgeCount", links.len().to_i64())
+    s.set("types", tally(words(nodes, "type")))
+    s.set("domains", tally(words(nodes.filter { n => cells.str_in(n, "type") != .Some("domain") }, "domain"), 18))
+    s.set("relations", tally(words(links, "relation")))
+    s.set("confidence", tally(words(links, "confidence")))
+    s.set("modules", tally(words(nodes, "source_file").map { f => module_of(f) }, 14))
+    let o = cells.Obj.new()
+    o.set("state", s.done())
+    cells.Done { output: o.done() }
+}
+
+pub fn draw(ctx: cells.Ctx) -> cells.Done needs { std.sys.Fs } fails { cells.Trouble } {
+    let s = cells.child(ctx.gave("ask"), "state")
+    let page = "${ctx.paths.cell_out}/map.html"
+    cells.write_text(page, "$HEAD${cells.said(ctx.config, "dashboardUrl", "/cell/dashboard/")}$MIDDLE${cells.embedded(s)?};\nconst QUERY_URL = ${cells.embedded(cells.text(cells.said(ctx.config, "queryUrl", "/cell/code-graph-query/")))?}$TAIL")?
+    let o = cells.Obj.new()
+    for x in [("nodes", "nodeCount"), ("edges", "edgeCount"), ("exists", "exists")] { o.set(x.0, cells.child(s, x.1)) }
+    cells.Done { output: o.done(), evidence: [page] }
+}

@@ -1,0 +1,41 @@
+# A worker for the tests only: it keeps what every view says, whole.
+name = "looker"
+domain = "test"
+cell_contract_version = 1
+consumes = ["task.test.look"]
+produces = []
+queue_limit = 10
+max_runs_per_hour = 90
+needs = ["delivery", "journal", "budget", "clock"]
+effects = []
+
+[[steps]]
+name = "inbox"
+executor = "observe"
+view = "inbox"
+record = "output"
+
+[[steps]]
+name = "codes"
+executor = "observe"
+view = "codes"
+record = "output"
+
+[[steps]]
+name = "organism"
+executor = "observe"
+view = "organism"
+record = "output"
+
+[[steps]]
+name = "cell"
+executor = "observe"
+view = "cell"
+record = "output"
+
+[[steps]]
+name = "report"
+executor = "observe"
+view = "report"
+args = { since = "{{input.since?}}" }
+record = "output"

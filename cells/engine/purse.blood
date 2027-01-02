@@ -1,0 +1,126 @@
+/// The budget of the whole installation, budget.sqlite, with the counting of medium/src/ledger.ts: money is put aside before
+/// a call and paid after it. Two limits, and the smaller one decides: the total, and what the last 24 hours took.
+namespace cells
+
+pub service Purse {
+    /// the mark of the sum put aside, or nothing when there is no money for it
+    fn put_aside(owner: str, cap: f64, life_ms: i64) -> Option<str> fails { sql.Error }
+    /// what it really cost; words when that is more than was allowed
+    fn paid(hold: str, cap: f64, actual: f64) -> Option<str> fails { sql.Error }
+    /// the call was made and nobody knows its price: the whole sum counts
+    fn guess(hold: str) fails { sql.Error }
+    fn give_back(hold: str) fails { sql.Error }
+    /// sums put aside for this work by a process that died
+    fn lost(owner: str) -> Vec<str> fails { sql.Error }
+    fn why_not(cap: f64) -> Option<str> fails { sql.Error }
+    /// what the pages show of it
+    fn totals() -> Totals fails { sql.Error }
+}
+
+@derive(Copy)
+pub struct Totals { pub spent: f64, pub assumed: f64, pub limit: f64, pub day: Option<f64> }
+
+priv const DAY_MS: i64 = 86_400_000
+/// three times $0.10 is a hair more than $0.30
+priv const HAIR: f64 = 1e-9
+
+priv struct Left { limit: f64, spent: f64, assumed: f64, held: f64, today: f64 }
+
+priv fn Left.total(l: Left) -> f64 { l.limit - l.spent - l.assumed - l.held }
+
+priv fn count_left(tx: sql.Tx, now: i64) -> Left needs { sql.Db } fails { sql.Error } {
+    heal(tx, now)?
+    let _ = tx.exec(sql"UPDATE holds SET status = 'expired' WHERE status = 'held' AND expires_at <= $now")?
+    let since = now - DAY_MS
+    Left {
+        limit: tx.scalar_opt<f64>(sql"SELECT v FROM meta WHERE k = 'limit'")? ?? 0.0,
+        spent: tx.scalar<f64>(sql"SELECT COALESCE(SUM(actual_usd), 0.0) FROM holds WHERE status = 'captured'")?,
+        assumed: tx.scalar<f64>(sql"SELECT COALESCE(SUM(cap_usd), 0.0) FROM holds WHERE status = 'assumed'")?,
+        held: tx.scalar<f64>(sql"SELECT COALESCE(SUM(cap_usd), 0.0) FROM holds WHERE status = 'held'")?,
+        today: tx.scalar<f64>(sql"SELECT COALESCE(SUM(actual_usd), 0.0) FROM holds WHERE status = 'captured' AND created_at > $since")? + tx.scalar<f64>(sql"SELECT COALESCE(SUM(cap_usd), 0.0) FROM holds WHERE status = 'assumed' AND created_at > $since")?,
+    }
+}
+
+/// A clock that stepped back must not keep a sum promised to nobody.
+priv fn heal(tx: sql.Tx, now: i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(seen) = tx.scalar_opt<i64>(sql"SELECT seen_at FROM clock_watermark WHERE id = 1")? else { let _ = tx.exec(sql"INSERT INTO clock_watermark (id, seen_at) VALUES (1, $now)")?; return }
+    let delta = seen - now
+    if delta > 1000 { let _ = tx.exec(sql"UPDATE holds SET expires_at = expires_at - $delta WHERE expires_at > $now")? }
+    if delta > 1000 || -delta >= 1000 { let _ = tx.exec(sql"UPDATE clock_watermark SET seen_at = $now WHERE id = 1")? }
+}
+
+/// Put it over the sql.Db of budget.sqlite. `day` is `budget_usd_per_day` of the settings; nothing there is no limit.
+pub layer Purse.Live(day: Option<f64>): Purse needs { sql.Db, stem.Now, std.sys.Random } {
+    fn put_aside(owner: str, cap: f64, life_ms: i64) -> Option<str> fails { sql.Error } {
+        let now = stem.Now.ms()
+        let id = new_id()
+        sql.tx_write(|mut tx: sql.Tx| -> Option<str> {
+            let l = count_left(tx, now)?
+            let today = match day { .Some(d) => d - l.today - l.held, .None => l.total() }
+            if cap > std.num.min(l.total(), today) + HAIR { return .None }
+            let until = now + life_ms
+            let _ = tx.exec(sql"INSERT INTO holds (id, owner, cap_usd, status, created_at, expires_at) VALUES ($id, $owner, $cap, 'held', $now, $until)")?
+            .Some(id.clone())
+        })?
+    }
+    fn paid(hold: str, cap: f64, actual: f64) -> Option<str> fails { sql.Error } {
+        // what it really cost, also above the cap: a sum made smaller would be a lie in the book
+        let _ = sql"UPDATE holds SET status = 'captured', actual_usd = $actual WHERE id = $hold".exec()?
+        if actual > cap { .Some("budget: actual ${js_number(actual)} exceeded cap ${js_number(cap)} on $hold (recorded; enforce the kill)") } else { .None }
+    }
+    fn guess(hold: str) fails { sql.Error } { let _ = sql"UPDATE holds SET status = 'assumed' WHERE id = $hold AND status IN ('held', 'expired')".exec()? }
+    fn give_back(hold: str) fails { sql.Error } { let _ = sql"UPDATE holds SET status = 'released' WHERE id = $hold AND status = 'held'".exec()? }
+    fn lost(owner: str) -> Vec<str> fails { sql.Error } { sql"SELECT id FROM holds WHERE owner = $owner AND status IN ('held', 'expired')".query_as<HoldId>()?.map { r => r.id.clone() } }
+    fn why_not(cap: f64) -> Option<str> fails { sql.Error } {
+        let now = stem.Now.ms()
+        let l = sql.tx_write(|mut tx: sql.Tx| -> Left { count_left(tx, now)? })?
+        if cap > l.total() + HAIR {
+            let taken = "${usd_in_ledger(l.spent)} spent"
+            if l.assumed != 0.0 { taken.push(", ${usd_in_ledger(l.assumed)} counted for calls whose price is not known") }
+            if l.held != 0.0 { taken.push(", ${usd_in_ledger(l.held)} held by calls that run now") }
+            let least = ((l.limit + cap - l.total()) * 100.0 - HAIR * 100.0).ceil() / 100.0
+            return .Some("the total budget is ${usd_in_ledger(l.limit)} ($taken) and this call may take ${usd_in_ledger(cap)}: STEM_CELL_BUDGET must be at least ${js_number(least)}")
+        }
+        if day is .Some(d) && cap > d - l.today - l.held + HAIR {
+            return .Some("the last 24 hours took ${usd_in_ledger(l.today + l.held)} of ${usd_in_ledger(d)} a day, and this call may take ${usd_in_ledger(cap)}: it goes on by itself as the day passes, or raise budget_usd_per_day")
+        }
+        .None
+    }
+    fn totals() -> Totals fails { sql.Error } {
+        Totals {
+            spent: sql"SELECT COALESCE(SUM(actual_usd), 0.0) FROM holds WHERE status = 'captured'".scalar<f64>()?,
+            assumed: sql"SELECT COALESCE(SUM(cap_usd), 0.0) FROM holds WHERE status = 'assumed'".scalar<f64>()?,
+            limit: sql"SELECT COALESCE(MAX(v), 0.0) FROM meta WHERE k = 'limit'".scalar<f64>()?,
+            day,
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct HoldId { priv id: str }
+
+/// Makes the file as the release does. `limit` is STEM_CELL_BUDGET; without it only a new file gets the five dollars.
+pub fn open_budget(limit: Option<f64>) needs { sql.Db } fails { sql.Error, stem.NewerSchema, Wrong } {
+    if limit is .Some(l) && !(l >= 0.0) { fail Wrong { message: "budget: the limit must be a number of dollars (STEM_CELL_BUDGET)" } }
+    climb([
+        "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v REAL NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS holds (id TEXT PRIMARY KEY, owner TEXT NOT NULL, cap_usd REAL NOT NULL, actual_usd REAL, status TEXT NOT NULL DEFAULT 'held', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS live ON holds(status, expires_at)",
+        "CREATE TABLE IF NOT EXISTS clock_watermark (id INTEGER PRIMARY KEY CHECK (id = 1), seen_at INTEGER NOT NULL)",
+    ])?
+    if limit is .Some(l) { let _ = sql"INSERT INTO meta (k, v) VALUES ('limit', $l) ON CONFLICT(k) DO UPDATE SET v = $l".exec()? }
+    else { let _ = sql"INSERT OR IGNORE INTO meta (k, v) VALUES ('limit', 5.0)".exec()? }
+}
+
+/// The first step of a store that has only one.
+pub fn climb(ddl: Vec<str>) needs { sql.Db } fails { sql.Error, stem.NewerSchema } {
+    let found = sql"PRAGMA user_version".scalar<i64>()?
+    if found > 1 { fail stem.NewerSchema { found, known: 1 } }
+    if found == 1 { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if tx.scalar<i64>(sql"PRAGMA user_version")? < 1 {
+            for d in ddl { let _ = tx.exec(sql.unsafe_raw(d))? }
+            let _ = tx.exec(sql"PRAGMA user_version = 1")?
+        }
+    })?
+}
